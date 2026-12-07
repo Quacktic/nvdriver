@@ -628,6 +628,7 @@ pub(crate) fn run(
     heap: Option<placement::InternalHeap<4>>,
     between: Option<&mut dyn Between>,
 ) -> Result<placement::InternalHeap<4>, i32> {
+    crate::rmapi_engine::RS_PATH_FLAGS.fetch_or(20, core::sync::atomic::Ordering::Relaxed);
     let notes = Notes(guard.pci_token());
     let entry = guard.read(PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);

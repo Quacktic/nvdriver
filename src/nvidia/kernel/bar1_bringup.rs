@@ -491,10 +491,14 @@ pub(crate) fn run(
     let master_was_on = match io.registers.read32(PCI_COMMAND) {
         Ok(cmd) if cmd != u32::MAX => cmd & PCI_BUS_MASTER != 0,
         _ => {
-            let _ = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush);
-            let _ = dma.unmap(&flush_backing, &flush_mapping);
-            let _ = dma.release(&flush_backing);
+            // Keep the new backing alive if the GPU may still name it.
+            let restored = io.registers.write32(FLUSH_ADDRESS_REGISTER, saved_flush).is_ok()
+                && io.registers.read32(FLUSH_ADDRESS_REGISTER).is_ok_and(|value| value == saved_flush);
+            if restored && dma.unmap(&flush_backing, &flush_mapping).is_ok()
+                && dma.release(&flush_backing).is_ok()
+            {
             let _ = dma.close_in_place();
+            }
             note(NOTE_STAGE, STAGE_INPUTS | 1);
             note(NOTE_RESULT, RESULT_INPUTS);
             return Err(-5);

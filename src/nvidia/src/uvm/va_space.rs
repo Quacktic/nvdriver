@@ -87,6 +87,14 @@ impl Environment {
         cpu_va_bits: 48,
         global_status: status::OK,
     };
+
+    /// The kernel module build with VA space MM support enabled.
+    pub const KERNEL_BUILD: Self = Self {
+        va_space_mm: true,
+        pageable_memory: true,
+        cpu_va_bits: 48,
+        global_status: status::OK,
+    };
 }
 
 /// `uvm_rm_user_object_t`: an RM object named by the caller.

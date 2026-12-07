@@ -7853,13 +7853,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
     fn channel_device(&mut self, object: &ObjectRef) -> Result<Entry, NvStatus> {
         // deviceGetByHandle of the constructors.
         let Some(device) = self.classes.ancestor_device(object.client, object.parent) else {
+            self.engine.gate_note(0x99, object.parent);
             return Err(status::INVALID_ARGUMENT);
         };
-        if !self
+        let boot0 = self
             .gpus
             .facts_mut(device.gpu_id)
-            .is_some_and(|facts| facts.boot0 != 0)
-        {
+            .map_or(0, |facts| facts.boot0);
+        if boot0 == 0 {
+            self.engine
+                .gate_note(0x9a, device.gpu_id | boot0 << 8 | object.class << 20);
             return Err(status::NOT_SUPPORTED);
         }
         Ok(device)

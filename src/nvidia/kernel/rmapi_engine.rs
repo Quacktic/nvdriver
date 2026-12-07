@@ -11,7 +11,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gv100_irq_service::{
-    StormGuardedServicer, PMC_BIT_PGRAPH, PMC_INTR_EN_SET_0, XVE_EOI,
+    StormGuardedServicer, PMC_BIT_PGRAPH, PMC_BIT_PFIFO, PMC_INTR_EN_SET_0, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
     self,
@@ -49,6 +49,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
@@ -92,6 +93,19 @@ unsafe extern "C" {
 }
 
 static GOLDEN_SCRATCH_INST: AtomicU64 = AtomicU64::new(0);
+
+/// Which activation code paths actually executed in this module session, as a bitmask:
+/// bit0 `LiveEngine::activate_legacy`, bit1 `pascal_fifo_load`, bit2 `LiveEngine::activate`,
+/// bit3 `LiveEnginePool::activate_legacy`, bit4 adapter-start pre-GSP PMC release.
+/// Printed by `runlist_submit` as note `0x4c47_011c` because `dmesg` shows no note from any
+/// of those paths on GP100 (build 62, 2026-12-06) while their register side effects are
+/// visible, so the question "did the code run, or is the print path dropping it" is open.
+pub(crate) static RS_PATH_FLAGS: AtomicU64 = AtomicU64::new(0);
+
+/// The bring-up level the adapter asked for, printed as note `0x4c47_011e` (levels 5..9 gate
+/// the Graphics level 7 that boots FECS; without FECS a graphics runlist update can never
+/// complete because only FECS performs the context switch).
+pub(crate) static RS_LEVEL: AtomicU64 = AtomicU64::new(0);
 
 /// Returns the scratch instance block VRAM physical address and global CB layout
 /// used to recreate golden GR state after an RC `NV_PMC_ENABLE` GR reset.
@@ -416,6 +430,16 @@ impl EngineArchMode {
     pub const fn is_pascal(self) -> bool {
         matches!(self, Self::Pascal(_))
     }
+
+    /// Diagnostic discriminant for `dmesg` notes (1 Maxwell, 2 Pascal, 3 Volta, 4 GspRm).
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Maxwell(c) => 0x100 | c as u32,
+            Self::Pascal(c) => 0x200 | c as u32,
+            Self::VoltaGv100 => 3,
+            Self::GspRm(_) => 4,
+        }
+    }
 }
 
 /// Computes `(vram_cursor, vram_floor, video_last)` from the GPU's real hardware usable VRAM
@@ -469,6 +493,27 @@ pub struct LiveEngine {
     pub runlist_active: u32,
     pub runlist_write_pos: u32,
     pub runlist_entries: u32,
+    /// Length of the list PFIFO currently holds per runlist (`_nv028181rm`), so the runlist
+    /// stop sequence can re-submit it. `_nv028101rm` (`tools/rea/claude-notes/fifo.md:158`)
+    /// documents stop as: submit length 0, preempt, **then resubmit the live list**. Omitting
+    /// the resubmit leaves `NV_PFIFO_ENG_RUNLIST` at 0, i.e. every channel unscheduled, which
+    /// is what left a live CUDA context with `ENG_RUNLIST0/6/7 = 0` on GP100 while the stock
+    /// driver shows `0xb/8/6` there.
+    pub runlist_len: [u32; MAX_RUNLISTS],
+    /// Pascal TSG headers waiting for their channel count. The header's length field
+    /// (`entry[0][31:26]`) is the number of channel entries that follow it, which is only
+    /// known once they are appended, so the header's buffer offset is recorded here and
+    /// patched just before `0x2270`/`0x2274`. Measured on GP100 (build 53, 2026-12-06): the
+    /// caller asked for length 8 while the list held one header plus seven channels, so
+    /// PFIFO waited for a ninth entry and `NV_PFIFO_ENG_RUNLIST` `PENDING` never cleared.
+    pub rl_hdr_pos: [u32; 16],
+    pub rl_hdr_nr: u8,
+    pub rl_channels: u32,
+    /// Whether the Pascal `_nv028025rm` FIFO-load register sequence has been run once for
+    /// this engine (measured build 60: the `activate_legacy` block carrying it never executed
+    /// on GP100 - notes `0x4c47_0112..0114` and the legacy bring-up stage notes `0x4c47_0002`,
+    /// `0x4c47_0009` were all absent from `dmesg`), so `runlist_submit` now guarantees it.
+    pub pascal_fifo_done: bool,
     /// Active PRAMIN window saved value during `instance_begin`..`instance_end`.
     pub saved_pramin: u32,
     pub pramin_depth: u32,
@@ -552,6 +597,11 @@ impl LiveEngine {
             runlist_active: 0,
             runlist_write_pos: 0,
             runlist_entries: 0,
+            runlist_len: [0; MAX_RUNLISTS],
+            rl_hdr_pos: [0; 16],
+            rl_hdr_nr: 0,
+            rl_channels: 0,
+            pascal_fifo_done: false,
             saved_pramin: 0,
             pramin_depth: 0,
             gr_ctx_sizes: [ContextBuffer {
@@ -752,7 +802,20 @@ impl LiveEngine {
             return;
         }
         self.disarm_pgraph_irq();
-        let mut servicer = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        // Legacy Maxwell/Pascal has no other completion path: PFIFO (`0x2100`/`0x2a00`)
+        // is the source that reports the runlist update and channel events, and the
+        // stock driver keeps it enabled on a live CUDA context (measured GP100
+        // `NV_PFIFO_INTR_EN_0 = 0x7b810101`). Arming PGRAPH only left every
+        // runlist `PENDING` bit set forever, so the first context switch never
+        // happened and CUDA's first launch spun in `poll()`.
+        let mut arm_mask = PMC_BIT_PGRAPH;
+        if matches!(
+            self.arch_mode,
+            EngineArchMode::Pascal(_) | EngineArchMode::Maxwell(_)
+        ) {
+            arm_mask |= PMC_BIT_PFIFO;
+        }
+        let mut servicer = StormGuardedServicer::new(arm_mask);
         let _ = StormGuardedServicer::mask_all(self);
         let _ = servicer.thread_service(self);
         self.irq_servicer = servicer;
@@ -2104,6 +2167,8 @@ impl LiveEngine {
     ) {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        RS_PATH_FLAGS.fetch_or(4, Ordering::Relaxed);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0119, 1) };
         self.arch_mode = EngineArchMode::VoltaGv100;
         let mut hw_pce_key = 0u64;
         for i in 0..9u64 {
@@ -2962,6 +3027,42 @@ impl LiveEngine {
                     if sched != u32::MAX {
                         self.wr32(SCHED_DISABLE_REG, sched & !self.used_runlists);
                     }
+                    // 3b. Re-submit the live lists we just emptied (`_nv028101rm`: stop is
+                    // submit-empty, preempt, then resubmit). Without this the runlists stay
+                    // empty and no channel is ever scheduled again.
+                    let mut resubmitted = 0u32;
+                    for rl in 0..MAX_RUNLISTS {
+                        let len = self.runlist_len[rl];
+                        if (self.used_runlists >> rl) & 1 == 0 || len == 0 {
+                            continue;
+                        }
+                        self.runlist_flip[rl] ^= 1;
+                        let idx = usize::from(self.runlist_flip[rl]);
+                        let buf = self.runlist_bufs[rl][idx];
+                        self.flush_bus();
+                        self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
+                        self.wr32(RUNLIST_SUBMIT_REG, (rl as u32) << 20 | len);
+                        resubmitted |= 1u32 << rl;
+                    }
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, 0x4c47_0124, resubmitted);
+                    }
+                    for rl in 0..MAX_RUNLISTS {
+                        if (resubmitted >> rl) & 1 == 0 {
+                            continue;
+                        }
+                        let reg = 0x2284 + 8 * rl as u64;
+                        for _ in 0..50_000 {
+                            let v = self.rd32(reg);
+                            if v == u32::MAX || v & (1 << 20) == 0 {
+                                break;
+                            }
+                            unsafe { nv_rs_os_busy_us(1) };
+                        }
+                        unsafe {
+                            nv_rs_bringup_note(self.pci, 0x4c47_0130 + rl as u32, self.rd32(reg));
+                        }
+                    }
                 }
             }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
@@ -3147,6 +3248,22 @@ impl LiveEngine {
                         ack_type: 1,
                         cache_level: 0,
                     });
+                if unsafe { nv_rs_pascal_tlb_ack() } != 0 {
+                    // `pascal_tlb_ack`: the same three writes, with the waits nouveau and the
+                    // BAR1 invalidate here use (space before, PRI_FIFO_EMPTY set after); the
+                    // legacy poll below waits for bit 15 clear, which an idle MMU never shows.
+                    if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_space) {
+                        return Err(status::TIMEOUT);
+                    }
+                    for op in &ops[..3] {
+                        self.exec_legacy_mmio_checked(*op)?;
+                    }
+                    if !self.poll_mmu_ctrl(mmu_v2_pascal::invalidate_done) {
+                        return Err(status::TIMEOUT);
+                    }
+                    self.flush_bus_checked()?;
+                    return Ok(());
+                }
                 for op in ops {
                     self.exec_legacy_mmio_checked(op)?;
                 }
@@ -3228,6 +3345,20 @@ impl LiveEngine {
                 Err(status::TIMEOUT)
             }
         }
+    }
+
+    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads, as the legacy poll).
+    fn poll_mmu_ctrl(&self, ready: fn(u32) -> bool) -> bool {
+        for _ in 0..10_000 {
+            let v = self.rd32(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL));
+            if v == u32::MAX {
+                return false;
+            }
+            if ready(v) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Executes one `legacy_hal::MmioOp` against this GPU's BAR0 space.
@@ -3620,11 +3751,40 @@ impl LiveEngine {
         use nv_rs_core::{fifo::load::BAR1_USERD_BASE, mmu::bar1_setup::BAR1_BLOCK};
 
         let binding = self.pascal_userd_bar1?;
-        (self.active
+        let block_now = self.read_pascal_register(BAR1_BLOCK);
+        let userd_now = self.read_pascal_register(BAR1_USERD_BASE);
+        let ok = self.active
             && binding.ready
-            && self.read_pascal_register(BAR1_BLOCK) == Some(binding.programmed_block)
-            && self.read_pascal_register(BAR1_USERD_BASE) == Some(binding.programmed_userd))
-            .then_some(binding)
+            && block_now == Some(binding.programmed_block)
+            && userd_now == Some(binding.programmed_userd);
+        if !ok {
+            // A Pascal channel-class allocation ends here: `pascal_userd_slot` maps this
+            // to NOT_SUPPORTED, which the client sees as CUDA error 801. Record which of
+            // the four conditions broke (`active/ready` in the low half, then the two
+            // register comparisons) together with the live register values.
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x4c47_0093,
+                    u32::from(self.active) | (u32::from(binding.ready) << 1)
+                        | (u32::from(block_now == Some(binding.programmed_block)) << 2)
+                        | (u32::from(userd_now == Some(binding.programmed_userd)) << 3),
+                );
+                nv_rs_bringup_note(self.pci, 0x4c47_0094, block_now.unwrap_or(0xdead_beef));
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x4c47_0095,
+                    binding.programmed_block,
+                );
+                nv_rs_bringup_note(self.pci, 0x4c47_0096, userd_now.unwrap_or(0xdead_beef));
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x4c47_0097,
+                    binding.programmed_userd,
+                );
+            };
+        }
+        ok.then_some(binding)
     }
 
     pub(crate) fn pascal_userd_offset(&self, address: u64, length: u64, block: u32) -> Option<u64> {
@@ -3673,6 +3833,39 @@ impl LiveEngine {
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
+    /// The original's FIFO-load register sequence for Maxwell/Pascal (`_nv028025rm`,
+    /// `analysis/closed-driver-580/fifo.md:145`, `:288`, `:416-417`): clear every latched
+    /// PFIFO source, arm every PFIFO interrupt source the chip has, arm `0x2528`, then per
+    /// PBDMA set `+0x10c = 0xfffff7ff`, `+0x14c = 0xffffffff` and clear bit 11 of `+0x13c`.
+    /// PBDMA i lives at `0x40000 + i*0x2000` (`fifoPbdmaGpBase_GM107`, `legacy_hal.rs:1669`).
+    /// Measured on GP100 with stock 580.178.04 and a live CUDA context: `0x2140 = 0x7b810101`.
+    /// With `0x2140` left at zero PFIFO raises no runlist event and every client that waits
+    /// for a context switch spins forever.
+    fn pascal_fifo_load(&mut self) {
+        RS_PATH_FLAGS.fetch_or(2, Ordering::Relaxed);
+        self.pascal_fifo_done = true;
+        self.wr32(0x2100, 0xffff_ffff);
+        self.wr32(0x2140, 0x7fff_ffff);
+        self.wr32(0x2528, 0x8000_0000);
+        for p in 0..14u64 {
+            let base = 0x4_0000 + p * 0x2000;
+            if self.rd32(base + 0x108) == u32::MAX {
+                break;
+            }
+            self.wr32(base + 0x10c, 0xffff_f7ff);
+            self.wr32(base + 0x14c, 0xffff_ffff);
+            let v = self.rd32(base + 0x13c);
+            if v != u32::MAX {
+                self.wr32(base + 0x13c, v & !0x800);
+            }
+        }
+        unsafe {
+            nv_rs_bringup_note(self.pci, 0x4c47_0112, self.rd32(0x2140));
+            nv_rs_bringup_note(self.pci, 0x4c47_0113, self.rd32(0x2528));
+            nv_rs_bringup_note(self.pci, 0x4c47_0114, self.rd32(0x2100));
+        }
+    }
+
     pub fn activate_legacy(
         &mut self,
         gpu_id: u32,
@@ -3684,6 +3877,8 @@ impl LiveEngine {
     ) -> Result<(), i32> {
         self.gpu_id = gpu_id;
         self.pci = pci;
+        RS_PATH_FLAGS.fetch_or(1, Ordering::Relaxed);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_011a, profile.id as u32) };
         self.arch_mode = if profile.id.is_maxwell() {
             EngineArchMode::Maxwell(profile.id)
         } else {
@@ -3741,6 +3936,16 @@ impl LiveEngine {
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
             self.pramin_zero(ctx_vram, main_sz);
             self.gr_ctx_vram = ctx_vram;
+        }
+        // Measured GP100 reference (2026-12-06, stock 580.178.04 with a live CUDA
+        // context on the same card): `NV_PFIFO_INTR_EN_0` reads `0x7b810101` and
+        // `NV_PGRAPH_DBGR_INT_HIE` reads `0x000e0002`. With `0x2140` left at zero
+        // PFIFO raises no runlist event, so the engine never sees the first
+        // context switch and every client that waits for one spins forever.
+        // The transient host bring-up load writes `0x61810101` here
+        // (`fifo_bringup`) and restores 0 on unload, so nothing else does.
+        if profile.id.is_pascal() {
+            self.pascal_fifo_load();
         }
         self.active = true;
         Ok(())
@@ -4234,7 +4439,24 @@ fn preempt_wait_loop(
 
 impl Engine for LiveEngine {
     fn present(&self, gpu: u32) -> bool {
-        self.active && self.gpu_id == gpu
+        let found = self.active && self.gpu_id == gpu;
+        if !found {
+            // Both channel-class constructors (`group_alloc`, `channel_alloc`) answer
+            // NOT_SUPPORTED from this single call, and the client sees CUDA error 801.
+            // Record the identity mismatch instead of leaving it to be guessed.
+            unsafe {
+                nv_rs_bringup_note(
+                    self.pci,
+                    0x4c47_0098,
+                    u32::from(self.active) | (u32::from(self.gpu_id) << 8) | ((gpu & 0xff) << 20),
+                );
+            };
+        }
+        found
+    }
+
+    fn gate_note(&mut self, stage: u32, value: u32) {
+        unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0000 | stage, value) };
     }
 
     fn kernel_ids(&mut self, _gpu: u32) -> KernelIds {
@@ -4695,6 +4917,8 @@ impl Engine for LiveEngine {
         self.runlist_active = runlist;
         self.runlist_write_pos = 0;
         self.runlist_entries = 0;
+        self.rl_hdr_nr = 0;
+        self.rl_channels = 0;
         if self.scrub_ce.active && runlist == SCRUB_RUNLIST {
             if let Ok(words) =
                 nv_rs_core::fifo::single_channel_runlist(nv_rs_core::fifo::RunlistChannel {
@@ -4780,6 +5004,10 @@ impl Engine for LiveEngine {
             };
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
+            if self.arch_mode.is_pascal() && self.rl_hdr_nr < 16 {
+                self.rl_hdr_pos[usize::from(self.rl_hdr_nr)] = self.runlist_write_pos;
+                self.rl_hdr_nr += 1;
+            }
             self.runlist_write_pos += 8;
         } else {
             for (i, &w) in header.iter().enumerate() {
@@ -4818,6 +5046,9 @@ impl Engine for LiveEngine {
             self.pramin_write32(base, v1[0]);
             self.pramin_write32(base + 4, v1[1]);
             self.runlist_write_pos += 8;
+            if self.arch_mode.is_pascal() {
+                self.rl_channels += 1;
+            }
         } else {
             for (i, &w) in entry.iter().enumerate() {
                 self.pramin_write32(base + 4 * (i as u64), w);
@@ -4833,27 +5064,145 @@ impl Engine for LiveEngine {
         if rl >= MAX_RUNLISTS {
             return status::INVALID_ARGUMENT;
         }
+        // Guarantee the FIFO-load sequence before PFIFO is asked to parse a runlist, whatever
+        // activation path published this engine (see `pascal_fifo_done`).
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_011b,
+                (self.arch_mode.code() << 1) | u32::from(self.pascal_fifo_done),
+            );
+        }
+        if self.arch_mode.is_pascal() && !self.pascal_fifo_done {
+            self.pascal_fifo_load();
+        }
         self.used_runlists |= 1u32 << rl;
         let idx = usize::from(self.runlist_flip[rl]);
         let buf = self.runlist_bufs[rl][idx];
         self.flush_bus();
+        // Patch each TSG header's length field to the channel entries that actually follow
+        // it, derived from the headers recorded while building and what was written.
+        if self.arch_mode.is_pascal() && self.rl_hdr_nr > 0 {
+            let hdrs = usize::from(self.rl_hdr_nr);
+            for n in 0..hdrs {
+                let start = self.rl_hdr_pos[n];
+                let end = if n + 1 < hdrs {
+                    self.rl_hdr_pos[n + 1]
+                } else {
+                    self.runlist_write_pos
+                };
+                let len = (end - start) / 8 - 1;
+                let addr = buf + u64::from(start);
+                let cur = self.pramin_read32(addr);
+                self.pramin_write32(addr, (cur & !0xfc00_0000) | ((len.min(63) as u32) << 26));
+            }
+            self.rl_hdr_nr = 0;
+            self.rl_channels = 0;
+        }
+        // Read our own runlist entries back before PFIFO parses them, to compare the
+        // 8-byte Pascal header/channel encoding with what the stock driver leaves in its
+        // buffer (measured GP100, live CUDA context: `0600e002 00000000`, then
+        // `00000002 003fda54`, then `22012007 00000000` above eight channel entries).
+        if self.arch_mode.is_pascal() && self.runlist_entries <= 64 {
+            for n in 0..self.runlist_entries.min(6) {
+                let at = buf + u64::from(n) * 8;
+                let w0 = self.pramin_read32(at);
+                let w1 = self.pramin_read32(at + 4);
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x4c47_0140 + n * 2, w0);
+                    nv_rs_bringup_note(self.pci, 0x4c47_0141 + n * 2, w1);
+                }
+            }
+        }
         self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
         self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+        // One note per submit: which runlist, how many entries. A submit with length 0 is
+        // what leaves `NV_PFIFO_ENG_RUNLIST` empty and every channel unscheduled.
+        unsafe {
+            nv_rs_bringup_note(
+                self.pci,
+                0x4c47_0150,
+                (rl as u32) << 24 | self.runlist_entries,
+            );
+            nv_rs_bringup_note(self.pci, 0x4c47_011c, RS_PATH_FLAGS.load(Ordering::Relaxed) as u32);
+            nv_rs_bringup_note(self.pci, 0x4c47_011d, self.gpu_id);
+            nv_rs_bringup_note(self.pci, 0x4c47_011e, RS_LEVEL.load(Ordering::Relaxed) as u32);
+            // FECS liveness at submit time: on GP100 the graphics runlist cannot finish
+            // unless FECS is running (it executes the context switch), and the host cannot
+            // start it through BAR0 (measured: `0x409100`/`0x409104` ignore writes).
+            nv_rs_bringup_note(self.pci, 0x4c47_0083, self.rd32(0x40_9100));
+            nv_rs_bringup_note(self.pci, 0x4c47_0084, self.rd32(0x40_9800));
+        }
+        self.runlist_len[rl] = self.runlist_entries;
+        // `_nv027771rm` (`analysis/closed-driver-580/fifo.md:150`): the runlist change writes
+        // `0x2270`/`0x2274` **twice** and then preempts the runlist (`W 0x2638 = 1 << rl`,
+        // reading `0x2638` until the bit clears). Measured on GP100 (build 59, 2026-12-06):
+        // without the second submit and the preempt, the compute runlists 6/7 finish on their
+        // own but the graphics runlist 0, which has a context loaded, keeps
+        // `NV_PFIFO_ENG_RUNLIST0` `PENDING` set forever.
+        if self.arch_mode.is_pascal() {
+            self.flush_bus();
+            self.wr32(RUNLIST_BASE_REG, (buf >> 12) as u32);
+            self.wr32(RUNLIST_SUBMIT_REG, (runlist << 20) | self.runlist_entries);
+            self.wr32(RUNLIST_PREEMPT_REG, 1u32 << rl);
+            let mut acked = false;
+            for _ in 0..50_000_u32 {
+                let v = self.rd32(RUNLIST_PREEMPT_REG);
+                if v == u32::MAX {
+                    break;
+                }
+                if v & (1u32 << rl) == 0 {
+                    acked = true;
+                    break;
+                }
+                unsafe { nv_rs_os_busy_us(1) };
+            }
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_0123, self.rd32(RUNLIST_PREEMPT_REG));
+                nv_rs_bringup_note(self.pci, 0x4c47_0128, acked as u32);
+            }
+        }
         // `_nv028101rm` (slot +0x1e0): wait for NV_PFIFO_ENG_RUNLIST(rl) PENDING (bit 20) to
         // clear before returning, so subsequent CCSR unbind (`0x800000 + 8*ch = 0`) never races
         // with PFIFO runlist parsing and raises NV_PFIFO_INTR_0_BIND_ERROR (0x2100 bit 0).
         let eng_rl_reg = 0x2284u64 + 8 * u64::from(runlist);
         let mut cleared = false;
-        for _ in 0..50_000 {
+        let mut waited = 0u32;
+        for step in 0..200_000_u32 {
             let v = self.rd32(eng_rl_reg);
             if v == u32::MAX {
                 break;
             }
             if v & (1 << 20) == 0 {
                 cleared = true;
+                waited = step;
                 break;
             }
-            unsafe { nv_rs_os_busy_us(1) };
+            // `_nv028258rm` + `_nv028263rm` (`analysis/closed-driver-580/fifo.md:290`, `:372`):
+            // a submit raises the runlist event (`0x2100` bit 30) and PFIFO only finishes the
+            // acquire once `0x2a00` is read and written back with the same value. Measured on
+            // GP100 (build 54, 2026-12-06): without the acknowledge `ENG_RUNLIST` stayed at
+            // `0x00100009` (PENDING) for every submit and the CUDA context creation failed.
+            if self.arch_mode.is_pascal() && step % 2_000 == 1_999 {
+                let fifo = self.rd32(0x2100);
+                if fifo & 0x4000_0000 != 0 {
+                    let rl_evt = self.rd32(0x2a00);
+                    self.wr32(0x2a00, rl_evt);
+                    self.wr32(0x2100, 0x4000_0000);
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, 0x4c47_0126, fifo);
+                        nv_rs_bringup_note(self.pci, 0x4c47_0127, rl_evt);
+                    }
+                }
+            }
+            unsafe { nv_rs_os_busy_us(if step < 50_000 { 1 } else { 10 }) };
+        }
+        if self.arch_mode.is_pascal() {
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4c47_0120, (runlist << 24) | waited);
+                nv_rs_bringup_note(self.pci, 0x4c47_0121, self.rd32(eng_rl_reg));
+                nv_rs_bringup_note(self.pci, 0x4c47_0122, self.rd32(0x2100));
+            }
         }
         if cleared {
             self.runlist_pending[rl] = [false; 2];
@@ -4869,6 +5218,36 @@ impl Engine for LiveEngine {
                 unsafe {
                     nv_rs_bringup_note(self.pci, 0x4c47_00de, runlist);
                     nv_rs_bringup_note(self.pci, 0x4c47_00df, pending);
+                }
+                // Snapshot the state PFIFO had when it gave up: the CCSR binding of every
+                // channel in the list (`0x800000 + 8*ch`), what `0x2a00`/`0x2640` report, and
+                // whether PGRAPH/FECS are alive at all. Stock (live CUDA, `dev/liveref.py`)
+                // reads `lo=803fdb81 hi=00000001`; the enable write `|= 0x400` is expected to
+                // leave bit 0 set (`analysis/closed-driver-580/fifo.md:370`).
+                for n in 0..self.runlist_entries.min(4) {
+                    let w0 = self.pramin_read32(buf + u64::from(n) * 8);
+                    let w1 = self.pramin_read32(buf + u64::from(n) * 8 + 4);
+                    let chid = w0 & 0x0fff;
+                    // Skip TSG header entries: they carry the control bit 13 and no instance.
+                    if w0 & 0x2000 != 0 {
+                        continue;
+                    }
+                    let lo = self.rd32(CCSR_BASE + 8 * u64::from(chid));
+                    let hi = self.rd32(CCSR_BASE + 4 + 8 * u64::from(chid));
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, 0x4c47_0160 + n * 4, w1);
+                        nv_rs_bringup_note(self.pci, 0x4c47_0161 + n * 4, chid);
+                        nv_rs_bringup_note(self.pci, 0x4c47_0162 + n * 4, lo);
+                        nv_rs_bringup_note(self.pci, 0x4c47_0163 + n * 4, hi);
+                    }
+                }
+                unsafe {
+                    nv_rs_bringup_note(self.pci, 0x4c47_0170, self.rd32(0x2a00));
+                    nv_rs_bringup_note(self.pci, 0x4c47_0171, self.rd32(0x2100));
+                    nv_rs_bringup_note(self.pci, 0x4c47_0172, self.rd32(0x2640));
+                    nv_rs_bringup_note(self.pci, 0x4c47_0173, self.rd32(0x400100));
+                    nv_rs_bringup_note(self.pci, 0x4c47_0174, self.rd32(0x409614));
+                    nv_rs_bringup_note(self.pci, 0x4c47_0175, self.rd32(0x409800));
                 }
             }
             NvStatus(0x65) // NV_ERR_TIMEOUT
@@ -5239,6 +5618,7 @@ impl LiveEnginePool {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        RS_PATH_FLAGS.fetch_or(8, Ordering::Relaxed);
         if self.by_gpu(gpu_id).is_some() {
             return Ok(());
         }
@@ -6094,7 +6474,20 @@ impl LiveEnginePool {
 
 impl Engine for LiveEnginePool {
     fn present(&self, gpu: u32) -> bool {
-        self.by_gpu(gpu).is_some()
+        let found = self.by_gpu(gpu).is_some();
+        if !found {
+            let entry = self
+                .engines
+                .iter()
+                .find(|engine| engine.gpu_id == gpu)
+                .map_or(u32::MAX, |engine| engine.active as u32);
+            unsafe { nv_rs_bringup_note(core::ptr::null_mut(), 0x4c47_0110, entry) };
+        }
+        found
+    }
+
+    fn gate_note(&mut self, stage: u32, value: u32) {
+        unsafe { nv_rs_bringup_note(core::ptr::null_mut(), 0x4c47_0000 | stage, value) };
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {

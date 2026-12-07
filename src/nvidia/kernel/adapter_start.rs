@@ -1296,6 +1296,7 @@ impl<'a> StageOwner<'a> {
         let outcome = self.mc_load_status.unwrap_or(Err(NvStatus::NOT_SUPPORTED));
         // Levels 7 to 9 keep BAR2 bound until their own end, so levels 5 and
         // up run inside the BAR2 step (`upper_levels`); otherwise they follow it.
+        crate::rmapi_engine::RS_LEVEL.store(u64::from(self.level), core::sync::atomic::Ordering::Relaxed);
         let mut upper = Upper {
             firmware: self.firmware.as_ref(),
             level: self.level,
@@ -1705,6 +1706,16 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// GP100 GR non-secure boot phases (`boot_gp100_gr_nonsecure`): 1 = netlist decoded,
+/// 2 = PFIFO/CE up, 3 = GR programmed, 4 = FECS booted + golden size discovered;
+/// 0x5e = engine halt failed on a boot error, 0x5f = PFIFO/CE reset restore failed.
+const NOTE_LEGACY_GR_RELEASE: u32 = 0x4c47_000f;
+const NOTE_LEGACY_GR_BOOT: u32 = 0x4c47_000e;
+
+/// GP100 GR netlist image in `gp100.fw` (`_nv033633rm` DMEM/IMEM + non-secure context
+/// source; 87,776 B decoded, regions 0..7 = FECS/GPCCS DMEM/IMEM + `sw_*` programs).
+const GP100_NETLIST_DESCRIPTOR: u32 = 0x114_7e20;
+const GP100_NETLIST_MAX_BYTES: usize = 0x1_8000;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -1875,6 +1886,1012 @@ fn run_legacy_acr_hs_falcon(
         unsafe { nv_rs_os_busy_us(1) };
     }
     guard.read(falcon_base + 0x040)
+}
+
+/// PCIe bus-loss / PRI error sentinel test (same rule as `gr_golden::is_pri_error`,
+/// which is `pub(crate)` to the core crate).
+#[inline]
+fn legacy_pri_error(v: u32) -> bool {
+    v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
+}
+
+struct Gp100NetlistScratch {
+    ws: nv_rs_core::gpu::firmware_unpack::Workspace,
+    decoded: [u8; GP100_NETLIST_MAX_BYTES],
+}
+
+/// Netlist decode scratch plus the probed GP100 floorsweep geometry. The scratch is
+/// clock-store allocated (like [`LegacyAcrScratch`]) because the decoded image is
+/// ~86 KB and the bring-up thread runs on a 16 KB kernel stack.
+struct Gp100NetlistAlloc {
+    ptr: *mut Gp100NetlistScratch,
+    decoded_len: usize,
+    gpc_tpc_counts: [u8; 32],
+    gpc_count: u8,
+    #[allow(dead_code)] // topology/golden-region plumbing lands with the context save/load path
+    max_gpc_count: u8,
+    tpc_count: u8,
+    #[allow(dead_code)]
+    max_tpc_per_gpc_count: u8,
+}
+
+impl Gp100NetlistAlloc {
+    fn alloc() -> Option<Self> {
+        unsafe extern "C" {
+            fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+        }
+        let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<Gp100NetlistScratch>()) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(Self {
+            ptr: ptr.cast::<Gp100NetlistScratch>(),
+            decoded_len: 0,
+            gpc_tpc_counts: [0; 32],
+            gpc_count: 0,
+            max_gpc_count: 0,
+            tpc_count: 0,
+            max_tpc_per_gpc_count: 0,
+        })
+    }
+}
+
+impl Drop for Gp100NetlistAlloc {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe extern "C" {
+                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+            }
+            let _ = unsafe { nv_rs_clock_store_free(self.ptr.cast()) };
+            self.ptr = core::ptr::null_mut();
+        }
+    }
+}
+
+/// Non-secure DMEM + IMEM load with auto-increment & tag writes (`_nv027341rm` /
+/// `_nv029616rm`): `base + 0x1c0/0x1c4` DMEM, `base + 0x180/0x184/0x188` IMEM with the
+/// block tag re-written every 64 words; `imem_size_reg` reports the IMEM block count.
+#[inline(never)]
+fn load_legacy_falcon_dmem_imem(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    imem_size_reg: u32,
+    dmem: &[u8],
+    imem: &[u8],
+) -> Result<(), i32> {
+    let imem_cap = guard.read(imem_size_reg)?;
+    if legacy_pri_error(imem_cap) {
+        return Err(-5);
+    }
+    let imem_blocks = imem_cap & 0xff;
+    let imem_limit_bytes = (imem_blocks as usize) << 8;
+    if imem_limit_bytes == 0 || imem.len() > imem_limit_bytes {
+        return Err(-22);
+    }
+
+    guard.write(base + 0x1c0, 0x0100_0000)?;
+    let dmem_words = dmem.len() / 4;
+    for idx in 0..dmem_words {
+        let off = idx * 4;
+        let w = u32::from_le_bytes([dmem[off], dmem[off + 1], dmem[off + 2], dmem[off + 3]]);
+        guard.write(base + 0x1c4, w)?;
+    }
+    // probe9 `dmem()`: zero-pad DMEM to the `0x108` capacity field (`(cap & 0x3FE00) >> 1`
+    // bytes / 4 = words), or 256 words past the image when the field reads smaller — the
+    // Falcon's DMEM shadow otherwise keeps stale words past the image tail.
+    let caps108 = guard.read(base + 0x108).unwrap_or(0);
+    let dmem_limit_words = if legacy_pri_error(caps108) {
+        dmem_words
+    } else {
+        ((((caps108 & 0x0003_FFE00) >> 1) / 4) as usize).max(dmem_words)
+    };
+    let pad_end = if dmem_limit_words > dmem_words {
+        dmem_limit_words
+    } else {
+        dmem_words.saturating_add(256)
+    };
+    for _ in dmem_words..pad_end {
+        guard.write(base + 0x1c4, 0)?;
+    }
+
+    // `_nv027341rm` counts code words with a shift (`len >> 2`): a partial trailing
+    // word is dropped, then zero padding runs to `((code_bytes & !0xff) + 0x200)`
+    // capped at the IMEM limit — the code-byte count, not the raw length, is the
+    // rounding base.
+    let code_words = imem.len() / 4;
+    let code_bytes = code_words * 4;
+    let padded_bytes = ((code_bytes & !0xff) + 0x200).min(imem_limit_bytes);
+    let padded_words = padded_bytes / 4;
+
+    guard.write(base + 0x180, 0x0100_0000)?;
+    for idx in 0..padded_words {
+        if (idx & 0x3f) == 0 {
+            guard.write(base + 0x188, (idx >> 6) as u32)?;
+        }
+        let w = if idx < code_words {
+            let off = idx * 4;
+            u32::from_le_bytes([imem[off], imem[off + 1], imem[off + 2], imem[off + 3]])
+        } else {
+            0
+        };
+        guard.write(base + 0x184, w)?;
+    }
+    Ok(())
+}
+
+/// Wait until `cpu_ctl` reports the Falcon running (`CPUCTL` bit 5), up to ~3 s.
+/// GP100's FECS/GPCCS post a spontaneous MB0 boot message (`0x0014_0900`) instead of
+/// the GM107 `MB0 == 1` handshake, and GPCCS transiently reads as clock-gated
+/// (`0xbadf_1200`) mid-boot, so read errors and PRI sentinels are tolerated while
+/// polling — only bit 5 counts (probe9, P100).
+#[inline(never)]
+fn wait_legacy_falcon_running(guard: &mut LockedGpuRegisters, cpu_ctl: u32) -> bool {
+    for _ in 0..600_000 {
+        if let Ok(v) = guard.read(cpu_ctl) {
+            if !legacy_pri_error(v) && (v & 0x20) != 0 {
+                return true;
+            }
+        }
+        unsafe { nv_rs_os_busy_us(5) };
+    }
+    false
+}
+
+/// Poll the FECS mailbox `0x409800` until `bits` are set (method response), up to ~2 s.
+/// PRI sentinels are tolerated while polling (clock-gate transients); a timeout maps
+/// to `-110`.
+#[inline(never)]
+fn poll_legacy_fecs_mb0(guard: &mut LockedGpuRegisters, bits: u32) -> Result<u32, i32> {
+    for _ in 0..400_000 {
+        if let Ok(mb0) = guard.read(0x40_9800) {
+            if !legacy_pri_error(mb0) && (mb0 & bits) != 0 {
+                return Ok(mb0);
+            }
+        }
+        unsafe { nv_rs_os_busy_us(5) };
+    }
+    Err(-110)
+}
+
+/// Writes `pmc` to `NV_PMC_ENABLE` and confirms via readback (rejecting `u32::MAX` and
+/// `0xbad0_xxxx` PRI sentinels).
+#[inline(never)]
+fn restore_legacy_pmc_enable(guard: &mut LockedGpuRegisters, pmc: u32) -> bool {
+    guard.write(0x200, pmc).is_ok()
+        && {
+            unsafe { nv_rs_os_busy_us(20) };
+            matches!(
+                guard.read(0x200),
+                Ok(rb) if rb == pmc && !legacy_pri_error(rb)
+            )
+        }
+}
+
+/// Halts FECS/GPCCS, disables GRFIFO, and holds PGRAPH in reset (`NV_PMC_ENABLE` bit 12 = 0)
+/// after a boot failure so neither Falcon stays running. Returns `true` only when both
+/// Falcons halt and the `NV_PMC_ENABLE` write + readback confirm bit 12 is clear.
+#[inline(never)]
+fn halt_legacy_gr_engines(guard: &mut LockedGpuRegisters) -> bool {
+    let Ok(pmc_cur) = guard.read(0x200) else {
+        return false;
+    };
+    if legacy_pri_error(pmc_cur) {
+        return false;
+    }
+    if (pmc_cur & (1u32 << 12)) != 0 {
+        if guard.write(0x40_9614, 0x70).is_err() {
+            return false;
+        }
+        if let Ok(ctl) = guard.read(0x40_0500) {
+            if !legacy_pri_error(ctl) {
+                let _ = guard.write(0x40_0500, ctl & !0x0001_0001);
+            }
+        }
+        let mut halted = false;
+        for _ in 0..20 {
+            let fecs_ok = matches!(
+                guard.read(0x40_9100),
+                Ok(v) if !legacy_pri_error(v) && (v & 0x10) != 0
+            );
+            let gpccs_ok = matches!(
+                guard.read(0x41_a100),
+                Ok(v) if !legacy_pri_error(v) && (v & 0x10) != 0
+            );
+            if fecs_ok && gpccs_ok {
+                halted = true;
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(5) };
+        }
+        if !halted {
+            return false;
+        }
+    }
+    if guard.write(0x200, pmc_cur & !(1u32 << 12)).is_err() {
+        return false;
+    }
+    unsafe { nv_rs_os_busy_us(20) };
+    let Ok(rb) = guard.read(0x200) else {
+        return false;
+    };
+    !legacy_pri_error(rb) && (rb & (1u32 << 12)) == 0
+}
+
+/// Probes whether the GP100 GR ucode is already running, and if so takes it over.
+///
+/// Measured on the P100 (probe14/probe15, stock 580.196.07 loaded): the Falcon control
+/// registers (`CPUCTL 0x100`, `BOOTVEC 0x104`, `DMACTL 0x10c`, `ENGINE 0x3c0`, the
+/// `0x180`/`0x1c0` IMEM/DMEM control words, the `0x840` mailbox-clear and the `0x88c`
+/// clock-force words) do not latch host BAR0 writes on GP100 — only the data ports
+/// (`0x184`/`0x1c4`), `0x188`, the mailbox `0x800`, `METHOD_DATA 0x500`, `0x110`, `0x040`,
+/// `0x048`, `0x050`, `0x084`, `0x614`, `0xc24` do. So a host driver cannot start or reset
+/// FECS/GPCCS on GP100 through BAR0: the original driver runs that step through SEC2/ACR.
+/// When FECS is nevertheless already alive (booted earlier by another agent, e.g. the
+/// stock driver, which boots GR lazily on the first graphics context), the mailbox method
+/// interface does answer, so the main-context size can be discovered without loading the
+/// images. Detection: `CPUCTL` running (bit 6) with `BOOTVEC` at the self-written
+/// `0x5e00` (a host write to it never latches, so that value can only come from the
+/// running ucode). On a failed takeover `*takeover_failed` is set so the caller does not
+/// load the images into, or halt, a Falcon that is executing somebody else's image.
+fn probe_gp100_gr_alive(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut core::ffi::c_void,
+    takeover_failed: &mut bool,
+) -> Option<(u64, Gp100NetlistAlloc)> {
+    let fctl = guard.read(0x40_9100).ok()?;
+    let fvec = guard.read(0x40_9104).ok()?;
+    let fmb0 = guard.read(0x40_9800).ok()?;
+    // CPUCTL bit 6 (ALIAS/running) with BOOTVEC at the self-written `0x5e00`. `0x104`
+    // ignores host writes (measured on GP100), so that BOOTVEC can only have been written
+    // by executing ucode. CPUCTL drops from `0x60` to `0x40` when the last graphics
+    // context goes away, so bit 6 (not the exact value) is the liveness test.
+    let alive = !legacy_pri_error(fctl)
+        && (fctl & 0x40) != 0
+        && fvec == 0x5e00
+        && !legacy_pri_error(fmb0);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_007d, fctl);
+        nv_rs_bringup_note(pci, 0x4c47_007e, fmb0);
+        // PMU and SEC2 are the other two falcons on GP100; the GR fuc code can wait on
+        // them, so a cold card has to record their state next to FECS (0x113000 reads
+        // `badf1100` when SEC2 is clock-gated).
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0085,
+            guard.read(0x10_a100).unwrap_or(0xdead_beef),
+        );
+        nv_rs_bringup_note(
+            pci,
+            0x4c47_0086,
+            guard.read(0x11_3100).unwrap_or(0xdead_beef),
+        );
+    };
+    if !alive {
+        return None;
+    }
+    *takeover_failed = true;
+    // Somebody else's ucode is running. Even if its mailbox interface does not answer, we
+    // must NOT load images into or halt it: the GP100 GR context switch that clears the
+    // runlist-0 PENDING bit is executed by FECS, so keeping it running still beats
+    // destroying it. `GP100_FECS_MAIN_CTX_SIZE` is the value this exact card's FECS reported
+    // to the stock driver's discovery method (`0x409500 = 0x3ff_ffff`, `0x409504 = 0x10` ->
+    // `MB0 = 0x000b0f00`, measured by `/home/quack/dev/probe9.py` on the live card), so
+    // using it when the running ucode is stock's own is sound: FECS sizes the guest context
+    // itself during the switch, and a wrong size shows up as a switch fault, not silently.
+    macro_rules! alive_fallback {
+        () => {{
+            *takeover_failed = false;
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 5);
+                nv_rs_bringup_note(pci, 0x4c47_0067, GP100_FECS_MAIN_CTX_SIZE);
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_0080,
+                    guard.read(0x40_9100).unwrap_or(0xdead_beef),
+                );
+            };
+            Gp100NetlistAlloc::alloc().map(|alloc| (GP100_FECS_MAIN_CTX_SIZE as u64, alloc))
+        }};
+    }
+    // `_nv033527rm` watchdog, `_nv033345rm` ctxsw init, then the size discovery. The GP100
+    // mailbox is read/write, so it is cleared by writing 0 (`0x840` ignores host writes).
+    guard.write(0x40_9800, 0).ok()?;
+    // probe11/probe12 measured that a fresh host load of FECS answers methods, while the
+    // takeover of stock's running ucode did not. Try the interrupt-enable words the stock
+    // live card carries (`HOST_IER 0x409c24 = 0xe0002`, `0x409a20 = 0x80000002`) before the
+    // first method, in case the running ucode waits on its own interrupt instead of polling.
+    let ier = guard.read(0x40_9c24).unwrap_or(0);
+    let _ = guard.write(0x40_9c24, ier | 0x000e_0002);
+    let _ = guard.write(0x40_9a20, 0x8000_0002);
+    guard.write(0x40_9500, 0x3fff_ffff).ok()?;
+    guard.write(0x40_9504, 0x21).ok()?;
+    if poll_legacy_fecs_mb0(guard, 1).is_err() {
+        let mb = guard.read(0x40_9800).unwrap_or(0xdead_beef);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_007f, mb) };
+        // Second attempt with the ctxsw-init method first (`_nv033345rm` order on a cold
+        // card is watchdog-then-init, but probe11 saw neither answer a takeover).
+        guard.write(0x40_9800, 0).ok()?;
+        guard.write(0x40_9500, 0).ok()?;
+        guard.write(0x40_9504, 0x0c).ok()?;
+        if poll_legacy_fecs_mb0(guard, 1).is_err() {
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_0083,
+                    guard.read(0x40_9800).unwrap_or(0xdead_beef),
+                )
+            };
+            return alive_fallback!();
+        }
+        guard.write(0x40_9800, 0).ok()?;
+        guard.write(0x40_9500, 0x3fff_ffff).ok()?;
+        guard.write(0x40_9504, 0x21).ok()?;
+        if poll_legacy_fecs_mb0(guard, 1).is_err() {
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_0084,
+                    guard.read(0x40_9800).unwrap_or(0xdead_beef),
+                )
+            };
+            return alive_fallback!();
+        }
+    }
+    guard.write(0x40_9800, 0).ok()?;
+    guard.write(0x40_9500, 0).ok()?;
+    guard.write(0x40_9504, 0x0c).ok()?;
+    if poll_legacy_fecs_mb0(guard, 1).is_err() {
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_007f, guard.read(0x40_9800).unwrap_or(0xdead_beef))
+        };
+        return alive_fallback!();
+    }
+    guard.write(0x40_9800, 0).ok()?;
+    guard.write(0x40_9504, 0x10).ok()?;
+    let img_sz = match poll_legacy_fecs_mb0(guard, u32::MAX) {
+        Ok(v) if v >= 0x1000 => v,
+        _ => {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_007f, guard.read(0x40_9800).unwrap_or(0xdead_beef))
+            };
+            return None;
+        }
+    };
+    let alloc = Gp100NetlistAlloc::alloc()?;
+    *takeover_failed = false;
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 5);
+        nv_rs_bringup_note(pci, 0x4c47_0067, img_sz);
+        // Did the takeover survive our own PFIFO/PGRAPH bringup that follows?
+        nv_rs_bringup_note(pci, 0x4c47_0080, guard.read(0x40_9100).unwrap_or(0xdead_beef));
+    };
+    Some((u64::from(img_sz), alloc))
+}
+
+/// GP100 non-secure FECS + GPCCS GR boot from the netlist image `0x1147e20` in `gp100.fw`
+/// (PR #645 GM107 recipe `_nv033664rm` PFIFO/CE StateLoad → `_nv033298rm` GR StateLoad →
+/// `_nv033633rm` Falcon DMEM/IMEM load + method `0x10` golden image size). The GP100 GR
+/// context switch that clears the runlist-0 `ENG_RUNLIST` PENDING bit is executed by FECS,
+/// so without this the primary-context retain hangs. Returns the golden context image size
+/// and the netlist allocation (carrying the probed floorsweep topology). On any failure the
+/// engines are halted / held in reset and the phase note records where it stopped.
+/// Main-context size (`NV_PGRAPH_FECS_MB0_MAIN_CTX_SIZE`) this GP100's own FECS ucode
+/// reports to the stock driver's size-discovery method; see `alive_fallback`.
+const GP100_FECS_MAIN_CTX_SIZE: u32 = 0x000b_0f00;
+
+#[inline(never)]
+fn boot_gp100_gr_nonsecure(
+    guard: &mut LockedGpuRegisters,
+    pci: *mut core::ffi::c_void,
+    pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
+) -> Result<(u64, Gp100NetlistAlloc), i32> {
+    use nv_rs_core::gpu::firmware_unpack::{self, Limits};
+    use nv_rs_core::gpu::gr_netlist;
+
+    // A Falcon the host cannot restart (see `probe_gp100_gr_alive`) is worth taking over
+    // before anything is loaded: writing IMEM of a running Falcon destroys its image.
+    //
+    // Warm the GR fabric FIRST (probe9 `gr_power()` ladder, minus the Falcon halt). On the
+    // shielded stock->rs handover (shield6 rs8) FECS was alive (`CPUCTL 0x60`, `MB0 1`,
+    // `BOOTVEC 0x5e00`) but the takeover still timed out on the watchdog method
+    // (`4c47007f = 0`): with the card idle the GR clock-force bits are not held, so the
+    // mailbox interface does not answer. The same ladder is what made probe9's mailbox
+    // interface answer on a warm stock card, and every register it touches matches the
+    // stock-live value (`0x409614 = 0x770`) or is a force bit, so it is safe to run while
+    // somebody else's ucode is executing.
+    let mut dance_fs = 0u32;
+    for _ in 0..6u32 {
+        let _ = guard.write(0x40_4170, 0x12);
+        unsafe { nv_rs_os_busy_us(10_000) };
+        let _ = guard.write(0x40_4170, 0x10);
+        unsafe { nv_rs_os_busy_us(10_000) };
+        if let Ok(fs) = guard.read(0x40_9604) {
+            dance_fs = fs;
+            if fs != 0 && fs != 0xbadf_1200 {
+                break;
+            }
+        }
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_006f, dance_fs) };
+    for (note_pre, reg) in [
+        (0x4c47_008du32, 0x40_988cu32),
+        (0x4c47_008e, 0x41_a88cu32),
+        (0x4c47_008f, 0x40_8a14u32),
+    ] {
+        let pre = guard.read(reg).unwrap_or(0xdead_beef);
+        let _ = guard.write(reg, pre | 0x10);
+        let post = guard.read(reg).unwrap_or(0xdead_beef);
+        unsafe { nv_rs_bringup_note(pci, note_pre, pre) };
+        unsafe { nv_rs_bringup_note(pci, note_pre + 3, post) };
+    }
+    if let Ok(therm) = guard.read(0x2_0200) {
+        if !legacy_pri_error(therm) {
+            let _ = guard.write(0x2_0200, therm & !0xf);
+        }
+    }
+    let _ = guard.write(0x40_9614, 0x770);
+    unsafe { nv_rs_os_busy_us(10) };
+
+    let mut takeover_failed = false;
+    if let Some(taken) = probe_gp100_gr_alive(guard, pci, &mut takeover_failed) {
+        return Ok(taken);
+    }
+    if takeover_failed {
+        // Somebody else's ucode is executing and it did not answer the mailbox interface.
+        // Loading our images or halting it now would destroy a running Falcon and buy
+        // nothing, so stop here and let the caller fall back to the default GR context size.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 6) };
+        return Err(-110);
+    }
+
+    let rec = pack.descriptor(GP100_NETLIST_DESCRIPTOR).ok_or(-2)?;
+    let decoded_len = rec.header.decoded_size as usize;
+    if decoded_len == 0 || decoded_len > GP100_NETLIST_MAX_BYTES {
+        return Err(-22);
+    }
+    let mut alloc = Gp100NetlistAlloc::alloc().ok_or(-12)?;
+    let scratch = unsafe { &mut *alloc.ptr };
+    firmware_unpack::unpack(
+        rec.header,
+        rec.stored,
+        &mut scratch.decoded[..decoded_len],
+        &mut scratch.ws,
+        Limits {
+            max_output: decoded_len,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .map_err(|_| -22)?;
+    alloc.decoded_len = decoded_len;
+
+    let decoded = unsafe { &(&*alloc.ptr).decoded[..decoded_len] };
+    let parsed = gr_netlist::Netlist::parse(
+        decoded,
+        gr_netlist::Limits {
+            max_bytes: decoded_len,
+            max_regions: 256,
+        },
+    )
+    .map_err(|_| -22)?;
+    let fecs_dmem = parsed.get(0).ok_or(-22)?.bytes;
+    let fecs_imem = parsed.get(1).ok_or(-22)?.bytes;
+    let gpccs_dmem = parsed.get(2).ok_or(-22)?.bytes;
+    let gpccs_imem = parsed.get(3).ok_or(-22)?.bytes;
+    let bundle_init = parsed.get(4).ok_or(-22)?.bytes;
+    let ctx_load = parsed.get(5).ok_or(-22)?.bytes;
+    let non_ctx_load = parsed.get(6).ok_or(-22)?.bytes;
+    let method_init = parsed.get(7).ok_or(-22)?.bytes;
+    // `_nv027341rm`/`_nv029616rm` floor the word counts (`len >> 2`), so the falcon
+    // image regions carry no %4 alignment requirement; the `sw_*` programs are
+    // word-pair/word-triple/word-indexed replays and keep their checks.
+    if fecs_dmem.is_empty()
+        || fecs_imem.is_empty()
+        || gpccs_dmem.is_empty()
+        || gpccs_imem.is_empty()
+        || bundle_init.is_empty()
+        || bundle_init.len() % 8 != 0
+        || ctx_load.is_empty()
+        || ctx_load.len() % 12 != 0
+        || non_ctx_load.is_empty()
+        || non_ctx_load.len() % 8 != 0
+        || method_init.is_empty()
+        || method_init.len() % 8 != 0
+    {
+        return Err(-22);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 1) };
+
+    // 1. OBJMC + OBJFIFO::StateLoad (`_nv043609rm`, `_nv028308rm`, `_nv017752rm`,
+    //    `_nv027982rm`, `_nv027979rm`, `_nv027753rm`): discover PTOP CE reset bits, reset
+    //    and enable PFIFO (bit 8) + copy engines in NV_PMC_ENABLE (0x200), program BIF FIFO
+    //    BAR1 shadow (0x12d0), clear/enable PFIFO & PBDMA interrupts, program
+    //    context-switch/PBDMA timeouts, and clear NV_PFIFO_SCHED_DISABLE (0x2630).
+    let pmc = guard.read(0x200)?;
+    if legacy_pri_error(pmc) {
+        return Err(-5);
+    }
+    let mut ce_reset_mask = 0u32;
+    let mut cur_reset: Option<u32> = None;
+    let mut cur_type: Option<u32> = None;
+    for idx in 0..64u32 {
+        let w = guard.read(0x2_2700 + idx * 4).unwrap_or(0);
+        if w == 0 || w == u32::MAX || (w >> 20) == 0xbad {
+            continue;
+        }
+        match w & 3 {
+            2 if (w & 0x08) != 0 => cur_reset = Some((w >> 9) & 0x1f),
+            3 => cur_type = Some((w >> 2) & 0x1fff_ffff),
+            _ => {}
+        }
+        if (w >> 31) == 0 {
+            if matches!(cur_type, Some(1..=3 | 0x13)) {
+                if let Some(bit) = cur_reset {
+                    ce_reset_mask |= 1u32 << bit;
+                }
+            }
+            cur_reset = None;
+            cur_type = None;
+        }
+    }
+    // Reset PFIFO (bit 8) and the copy engines FIRST (exact `OBJFIFO::StateLoad` order),
+    // then initialize PFIFO before PGRAPH (bit 12) comes out of reset so PFIFO is already
+    // up when the GRFIFO initializes host credits.
+    let fifo_ce_mask = (1u32 << 8) | ce_reset_mask;
+    guard.write(0x200, pmc & !fifo_ce_mask)?;
+    let _ = guard.read(0x200);
+    unsafe { nv_rs_os_busy_us(20) };
+    let pfifo_res: Result<(), i32> = (|| {
+        guard.write(0x200, pmc | fifo_ce_mask | (1u32 << 16))?;
+        let _ = guard.read(0x200);
+        unsafe { nv_rs_os_busy_us(20) };
+
+        // `_nv017752rm`: BIF FIFO BAR1 shadow (`0x12d0`) from PCI BAR1 config shadow.
+        let bar1_lo = guard.read(0x8_8014)?;
+        let bar1_hi = guard.read(0x8_8018)?;
+        guard.write(0x12d0, (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6))?;
+
+        // `_nv027982rm` & `_nv027979rm`: PFIFO and per-PBDMA interrupt clear/enable.
+        guard.write(0x2528, 0)?;
+        guard.write(0x2100, u32::MAX)?;
+        guard.write(0x2140, u32::MAX)?;
+        let pbdma_raw = guard.read(0x2004)?;
+        if legacy_pri_error(pbdma_raw) {
+            return Err(-5);
+        }
+        let pbdma_count = (pbdma_raw & 0xff).min(16);
+        if pbdma_count > 0 {
+            let pmc_pbdma = guard.read(0x204)?;
+            if legacy_pri_error(pmc_pbdma) {
+                return Err(-5);
+            }
+            let pbdma_mask = (1u32 << pbdma_count) - 1;
+            guard.write(0x204, pmc_pbdma | pbdma_mask)?;
+        }
+        for p in 0..pbdma_count {
+            let base = 0x4_0000 + p * 0x2000;
+            let cfg = guard.read(base + 0x13c)?;
+            if legacy_pri_error(cfg) {
+                return Err(-5);
+            }
+            guard.write(base + 0x13c, cfg & 0xffff_f7ff)?;
+            guard.write(base + 0x108, u32::MAX)?;
+            guard.write(base + 0x10c, 0xffff_f7ff)?;
+            guard.write(base + 0x148, u32::MAX)?;
+            guard.write(base + 0x14c, u32::MAX)?;
+        }
+
+        // `_nv027980rm` (`0x2350 + 4*i = 0x1000_0010`), `_nv027658rm` (`0x2a04 |= 0x3fff_ffff`),
+        // `_nv027665rm` (`0x4012c + p*0x2000 = 0x3fff_ffff`).
+        guard.write(0x2630, 0)?;
+        for p in 0..pbdma_count {
+            guard.write(0x2350 + p * 4, 0x1000_0010)?;
+        }
+        let tmo_base = guard.read(0x2a04)?;
+        if legacy_pri_error(tmo_base) {
+            return Err(-5);
+        }
+        guard.write(0x2a04, tmo_base | 0x3fff_ffff)?;
+        for p in 0..pbdma_count {
+            guard.write(0x4_012c + p * 0x2000, 0x3fff_ffff)?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = pfifo_res {
+        // Hold PFIFO (bit 8) and the copy engines cleanly in reset on every failure exit
+        // after PFIFO/CE enable so PFIFO is never left running with partial programming.
+        if !restore_legacy_pmc_enable(guard, pmc & !fifo_ce_mask) {
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 0x5f) };
+        }
+        return Err(err);
+    }
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 2) };
+
+    // 2. `_nv033664rm` -> `_nv033298rm` (`OBJGR::StateLoad`) -> `_nv033633rm` AFTER PFIFO
+    //    is up: reset PGRAPH (bit 12), release FECS/GPCCS ctxsw resets (`0x409614 = 0x770`),
+    //    disable GRFIFO, mirror GPC MMU, replay `sw_non_ctx_load`, program floorsweep & LTC,
+    //    enable GRFIFO (`0x400500 = 0x10001`), load/boot FECS & GPCCS, then arm GR
+    //    interrupts/HWW ESRs and `_nv033426rm` (`0x400054 = 0x2c35_0f63`).
+    let boot_res: Result<u64, i32> = (|| {
+        let pmc_post_fifo = guard.read(0x200)?;
+        if legacy_pri_error(pmc_post_fifo) {
+            return Err(-5);
+        }
+        guard.write(0x200, pmc_post_fifo & !(1u32 << 12))?;
+        let _ = guard.read(0x200);
+        unsafe { nv_rs_os_busy_us(20) };
+        guard.write(0x200, pmc_post_fifo | (1u32 << 12))?;
+        let _ = guard.read(0x200);
+        unsafe { nv_rs_os_busy_us(20) };
+
+        // probe9 `gr_power()` dance: toggle `0x404170` (GR ctxsw user state: 0x12 halt /
+        // 0x10 release) until `0x409604` answers with something other than the clock-gate
+        // sentinel — without it the P100 GR fabric absorbs the Falcon doorbell writes.
+        let mut dance_fs = 0u32;
+        for _ in 0..6u32 {
+            let _ = guard.write(0x40_4170, 0x12);
+            unsafe { nv_rs_os_busy_us(10_000) };
+            let _ = guard.write(0x40_4170, 0x10);
+            unsafe { nv_rs_os_busy_us(10_000) };
+            if let Ok(fs) = guard.read(0x40_9604) {
+                dance_fs = fs;
+                if fs != 0 && fs != 0xbadf_1200 {
+                    break;
+                }
+            }
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0060, dance_fs) };
+
+        // probe4 finding: on a cold card the per-Falcon clock-force bits (FECS
+        // `0x40988c`, GPCCS `0x41a88c`, BE `0x408a14`, bit 4) must be set before the
+        // doorbell or the Falcon absorbs `STARTCPU` — probe9 only saw `CPUCTL = 0x60`
+        // because it ran on a warm card whose stock-driver session had forced the clocks.
+        // Notes: 0x75/0x76/0x77 = pre-force values, 0x78/0x79/0x7a = readbacks.
+        for (note_pre, reg) in [
+            (0x4c47_0075u32, 0x40_988cu32),
+            (0x4c47_0076, 0x41_a88cu32),
+            (0x4c47_0077, 0x40_8a14u32),
+        ] {
+            let pre = guard.read(reg).unwrap_or(0xdead_beef);
+            let _ = guard.write(reg, pre | 0x10);
+            let post = guard.read(reg).unwrap_or(0xdead_beef);
+            unsafe { nv_rs_bringup_note(pci, note_pre, pre) };
+            unsafe { nv_rs_bringup_note(pci, note_pre + 3, post) };
+        }
+
+        let therm_gate0 = guard.read(0x2_0200).unwrap_or(0);
+        guard.write(0x2_0200, therm_gate0 & !0xf)?;
+
+        // Release FECS/GPCCS/SYS/GPC ctxsw resets cleanly BEFORE writing any PGRAPH state.
+        guard.write(0x40_9614, 0x770)?;
+        unsafe { nv_rs_os_busy_us(10) };
+        let _ = guard.read(0x40_9614);
+
+        // probe9 `halt_dance()`: drive both Falcons to a known HALTED state before any
+        // image load — clear `+0x048` bits 1:0, write the `+0x014` halt word, wait for
+        // `+0x10c` bits 2:1 to drop, re-enable `+0x048` bit 0, wait for `CPUCTL` bit 4.
+        for base in [0x40_9000u32, 0x41_a000] {
+            if let Ok(v) = guard.read(base + 0x048) {
+                let _ = guard.write(base + 0x048, v & !3);
+            }
+            let _ = guard.write(base + 0x014, u32::MAX);
+        }
+        for _ in 0..400_000u32 {
+            let f = guard.read(0x40_910c).unwrap_or(0);
+            let g = guard.read(0x41_a10c).unwrap_or(0);
+            if f & 6 == 0 && g & 6 == 0 {
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(5) };
+        }
+        for base in [0x40_9000u32, 0x41_a000] {
+            if let Ok(v) = guard.read(base + 0x048) {
+                let _ = guard.write(base + 0x048, v | 1);
+            }
+        }
+        for _ in 0..400_000u32 {
+            let f = guard.read(0x40_9100).unwrap_or(0);
+            let g = guard.read(0x41_a100).unwrap_or(0);
+            if !legacy_pri_error(f)
+                && !legacy_pri_error(g)
+                && (f & 0x10) != 0
+                && (g & 0x10) != 0
+            {
+                break;
+            }
+            unsafe { nv_rs_os_busy_us(5) };
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0061, guard.read(0x40_9100).unwrap_or(0)) };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0062, guard.read(0x41_a100).unwrap_or(0)) };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0068, guard.read(0x40_9604).unwrap_or(0)) };
+
+        // probe9 live-exact delta (stock-live state on the P100): FECS `+0x084 = 1`,
+        // GPCCS `+0x084 = 0`.
+        guard.write(0x40_9084, 1)?;
+        guard.write(0x41_a084, 0)?;
+
+        let grfifo_ctl = guard.read(0x40_0500).unwrap_or(0);
+        guard.write(0x40_0500, grfifo_ctl & !0x0001_0001)?;
+
+        // `_nv033207rm` + `_nv032955rm` (GPC MMU mirror of HUB MMU control).
+        let hub_mmu_ctrl = guard.read(0x10_0c80)?;
+        guard.write(0x41_8880, hub_mmu_ctrl & 0xf000_007f)?;
+        guard.write(0x41_8890, 0)?;
+        guard.write(0x41_8894, 0)?;
+
+        // Apply netlist region 6 (`sw_non_ctx_load`: 8-byte `(addr, data)` pairs).
+        for off in (0..non_ctx_load.len()).step_by(8) {
+            let addr = u32::from_le_bytes([non_ctx_load[off], non_ctx_load[off + 1], non_ctx_load[off + 2], non_ctx_load[off + 3]]);
+            let data = u32::from_le_bytes([non_ctx_load[off + 4], non_ctx_load[off + 5], non_ctx_load[off + 6], non_ctx_load[off + 7]]);
+            guard.write(addr, data)?;
+        }
+
+        // Read live GPC/TPC floorsweeping geometry (`0x22430`, `0x22434`, `0x21c1c`,
+        // `0x21c38`), rejecting transport errors and PRI/bus-loss sentinels instead of
+        // substituting guesses.
+        let read_fuse = |guard: &mut LockedGpuRegisters, reg: u32| -> Result<u32, i32> {
+            let v = guard.read(reg)?;
+            if legacy_pri_error(v) {
+                return Err(-5);
+            }
+            Ok(v)
+        };
+        let num_gpcs_raw = read_fuse(guard, 0x2_2430)? & 0x1f;
+        let max_tpc_raw = read_fuse(guard, 0x2_2434)? & 0x1f;
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_0069, num_gpcs_raw | (max_tpc_raw << 8))
+        };
+        if num_gpcs_raw == 0 || max_tpc_raw == 0 || max_tpc_raw > 16 {
+            return Err(-5);
+        }
+        let num_gpcs = num_gpcs_raw.min(32);
+        let max_tpc_per_gpc = max_tpc_raw;
+        let opt_gpc = read_fuse(guard, 0x2_1c1c)?;
+        let tpc_mask_all = (1u32 << max_tpc_per_gpc) - 1;
+        let mut gpc_count = 0u8;
+        let mut tpc_count = 0u8;
+        for g in 0..num_gpcs {
+            if (opt_gpc & (1u32 << g)) != 0 {
+                continue;
+            }
+            let opt_tpc = read_fuse(guard, 0x2_1c38 + g * 4)?;
+            let active_tpcs = ((!opt_tpc) & tpc_mask_all).count_ones() as u8;
+            if active_tpcs > 0 {
+                alloc.gpc_tpc_counts[usize::from(gpc_count)] = active_tpcs;
+                gpc_count += 1;
+                tpc_count = tpc_count.saturating_add(active_tpcs);
+            }
+        }
+        if gpc_count == 0 || tpc_count == 0 {
+            return Err(-5);
+        }
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_006a,
+                u32::from(gpc_count) | (u32::from(tpc_count) << 8),
+            )
+        };
+        alloc.gpc_count = gpc_count;
+        alloc.max_gpc_count = num_gpcs as u8;
+        alloc.tpc_count = tpc_count;
+        alloc.max_tpc_per_gpc_count = max_tpc_per_gpc as u8;
+
+        // Floorsweep (`_nv033278rm`, `_nv033643rm`, `_nv033289rm`, `_nv033291rm`,
+        // `_nv033280rm`, `_nv033393rm`).
+        if gpc_count > 0 && tpc_count > 0 {
+            let ppc0 = guard.read(0x50_3018).unwrap_or(0);
+            guard.write(0x50_3018, ppc0 | 1)?;
+            let total = u32::from(tpc_count);
+            let share = (1u32 << 23).div_ceil(total) & 0xff_ffff;
+            let mut tile_word = 0u32;
+            let mut tile_idx = 0u32;
+            for g in 0..usize::from(gpc_count) {
+                let cnt = u32::from(alloc.gpc_tpc_counts[g]);
+                let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
+                guard.write(gpc_base + 0x914, ((max_tpc_per_gpc & 0xf) << 8) | (cnt & 0xf))?;
+                guard.write(gpc_base + 0x910, (total & 0x1ff) | ((cnt & 0xf) << 16))?;
+                guard.write(gpc_base + 0x918, share)?;
+                for local_tpc in 0..cnt {
+                    if tile_idx < 8 {
+                        tile_word |= (local_tpc & 7) << (tile_idx * 4);
+                    }
+                    tile_idx += 1;
+                }
+            }
+            guard.write(0x41_8980, tile_word)?;
+            guard.write(0x41_bfd4, share)?;
+        }
+        let fbhub_ltcs = guard.read(0x10_0800).unwrap_or(0);
+        if fbhub_ltcs != 0 {
+            guard.write(0x41_88ac, fbhub_ltcs)?;
+        }
+        let fbhub_ltcs2 = guard.read(0x10_0804).unwrap_or(0);
+        guard.write(0x41_833c, fbhub_ltcs2)?;
+        let ltc_cnt = if (fbhub_ltcs & 0xf) != 0 {
+            fbhub_ltcs & 0xf
+        } else {
+            guard.read(0x12_006c).unwrap_or(0) & 0xf
+        };
+        if ltc_cnt != 0 {
+            let crop = guard.read(0x40_8850).unwrap_or(0);
+            guard.write(0x40_8850, (crop & 0xffff_fff0) | ltc_cnt)?;
+            let zrop = guard.read(0x40_8958).unwrap_or(0);
+            guard.write(0x40_8958, (zrop & 0xffff_fff0) | ltc_cnt)?;
+        }
+        if gpc_count > 0 {
+            let mut gpc_pes_mask = 0u32;
+            for g in 0..usize::from(gpc_count) {
+                let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
+                let w = guard.read(gpc_base + 0xc50).unwrap_or(0);
+                gpc_pes_mask |= (w & 0xf) << ((4 * g) & 31);
+            }
+            guard.write(0x41_81d0, gpc_pes_mask)?;
+        }
+
+        // `_nv033298rm` (`640ed5`): enable PGRAPH GRFIFO BEFORE `_nv033633rm` FECS/GPCCS boot.
+        guard.write(0x40_0500, 0x0001_0001)?;
+        let fecs_engctl = guard.read(0x40_9044).unwrap_or(0);
+        guard.write(0x40_9044, fecs_engctl & 0x7fff_ffff)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_006b, guard.read(0x41_a100).unwrap_or(0)) };
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 3) };
+
+        // `_nv033633rm`: load & start FECS and GPCCS non-secure DMEM/IMEM (no `0x409614 = 0x70`
+        // reset here — that only runs during the `_nv031734rm` ctxsw reset).
+        // The PMC `0x260` gate is held off across the DMEM/IMEM loads (probe9 live-exact).
+        guard.write(0x260, 0)?;
+        load_legacy_falcon_dmem_imem(guard, 0x40_9000, 0x40_9620, fecs_dmem, fecs_imem)?;
+        load_legacy_falcon_dmem_imem(guard, 0x41_a000, 0x41_a620, gpccs_dmem, gpccs_imem)?;
+        guard.write(0x260, 1)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_006c, guard.read(0x41_a100).unwrap_or(0)) };
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_006d, guard.read(0x40_9100).unwrap_or(0)) };
+
+        // Start GPCCS then FECS with the probe9 live-exact doorbell: mailboxes/BOOTVEC
+        // cleared, `DMACTL = 0`, `+0x040 = 0xcafebeef` hook, `CPUCTL = STARTCPU`, then
+        // the `+0x048` delta (GPCCS = 3, FECS = 2). On the P100 both Falcons then sit
+        // at `CPUCTL = 0x60` (running).
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x41_a800, 0)?;
+        guard.write(0x40_9104, 0)?;
+        guard.write(0x41_a104, 0)?;
+        guard.write(0x41_a10c, 0)?;
+        guard.write(0x41_a040, 0xcafe_beef)?;
+        guard.write(0x41_a100, 2)?;
+        guard.write(0x41_a048, 3)?;
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_006e, guard.read(0x41_a100).unwrap_or(0)) };
+        // GP100's Falcons post a spontaneous MB0 boot message (`0x0014_0900`) instead of
+        // the GM107 `MB0 == 1` handshake, so "booted" = `CPUCTL` bit 5 (running).
+        if !wait_legacy_falcon_running(guard, 0x41_a100) {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0063, guard.read(0x41_a100).unwrap_or(0xffff_ffff))
+            };
+            return Err(-110);
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0063, guard.read(0x41_a100).unwrap_or(0)) };
+        guard.write(0x40_910c, 0)?;
+        guard.write(0x40_9040, 0xcafe_beef)?;
+        guard.write(0x40_9100, 2)?;
+        guard.write(0x40_9048, 2)?;
+        if !wait_legacy_falcon_running(guard, 0x40_9100) {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0064, guard.read(0x40_9100).unwrap_or(0xffff_ffff))
+            };
+            return Err(-110);
+        }
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0064, guard.read(0x40_9100).unwrap_or(0)) };
+
+        // `_nv033527rm`: SET_WATCHDOG_TIMEOUT (method `0x21`, data `0x3fff_ffff`), poll
+        // the response bit before the next method push.
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0x3fff_ffff)?;
+        guard.write(0x40_9504, 0x21)?;
+        if poll_legacy_fecs_mb0(guard, 1).is_err() {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0065, guard.read(0x40_9800).unwrap_or(0xdead_beef))
+            };
+            return Err(-110);
+        }
+
+        // `_nv033345rm`: FECS method `0x0c` (init ctxsw state), poll `0x409800 == 1`.
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0)?;
+        guard.write(0x40_9504, 0x0c)?;
+        if poll_legacy_fecs_mb0(guard, 1).is_err() {
+            unsafe {
+                nv_rs_bringup_note(pci, 0x4c47_0066, guard.read(0x40_9800).unwrap_or(0xdead_beef))
+            };
+            return Err(-110);
+        }
+
+        // FECS method `0x10` (`DISCOVER_IMAGE_SIZE`), poll `0x409800 != 0`
+        // (probe9: the P100 answers `0x000b_0f00`).
+        guard.write(0x40_9800, 0)?;
+        guard.write(0x40_9500, 0)?;
+        guard.write(0x40_9504, 0x10)?;
+        let img_sz = match poll_legacy_fecs_mb0(guard, u32::MAX) {
+            Ok(v) => v,
+            Err(_) => {
+                unsafe {
+                    nv_rs_bringup_note(pci, 0x4c47_0067, guard.read(0x40_9800).unwrap_or(0xdead_beef))
+                };
+                return Err(-110);
+            }
+        };
+        let main_ctx_size = if img_sz >= 0x1000 {
+            u64::from(img_sz)
+        } else {
+            return Err(-110);
+        };
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 4) };
+
+        // `_nv033298rm` (`64055f`..`6410ef`): AFTER `_nv033633rm`, clear/route GR interrupts,
+        // arm per-unit HWW ESRs, and write `_nv033426rm` (`0x400054 = 0x2c35_0f63`).
+        guard.write(0x40_0100, 0xffff_ffff)?;
+        guard.write(0x40_013c, 0xffff_ffff)?;
+        guard.write(0x40_0124, 2)?;
+        guard.write(0x40_9c24, 0x000e_0000)?;
+        let ds_esr2 = guard.read(0x40_584c).unwrap_or(0);
+        guard.write(0x40_584c, ds_esr2 | 2)?;
+        for reg in [
+            0x40_4000, 0x40_4600, 0x40_8030, 0x40_6018, 0x40_4490, 0x40_5840,
+        ] {
+            guard.write(reg, 0xc000_0000)?;
+        }
+        guard.write(0x40_7020, 0x4000_0000)?;
+        guard.write(0x40_5844, 0x00ff_ffff)?;
+        for g in 0..usize::from(gpc_count) {
+            let gpc_base = 0x50_0000 + (g as u32) * 0x8000;
+            guard.write(gpc_base + 0x3038, 0xc000_0000)?;
+            guard.write(gpc_base + 0x0420, 0xc000_0000)?;
+            guard.write(gpc_base + 0x0900, 0xc000_0000)?;
+            guard.write(gpc_base + 0x1028, 0xc000_0000)?;
+            guard.write(gpc_base + 0x0824, 0xc000_0000)?;
+            for t in 0..u32::from(alloc.gpc_tpc_counts[g]) {
+                let tpc_base = gpc_base + 0x4000 + t * 0x800;
+                guard.write(tpc_base + 0x508, 0xffff_ffff)?;
+                guard.write(tpc_base + 0x50c, 0xffff_ffff)?;
+                guard.write(tpc_base + 0x084, 0xc000_0000)?;
+                guard.write(tpc_base + 0x430, 0xc000_0000)?;
+                guard.write(tpc_base + 0x644, 0x00df_fffe)?;
+                guard.write(tpc_base + 0x64c, 5)?;
+            }
+            guard.write(gpc_base + 0x2c90, 0xffff_ffff)?;
+            guard.write(gpc_base + 0x2c94, 0xffff_ffff)?;
+        }
+        for i in 0..ltc_cnt {
+            let be = 0x41_0144 + i * 0x400;
+            guard.write(be, 0x4000_0000)?;
+            guard.write(be - 0xd4, 0x4000_0000)?;
+            guard.write(be + 0xc0, 0xffff_ffff)?;
+            guard.write(be + 0xc4, 0xffff_ffff)?;
+        }
+        for reg in [
+            0x40_0108, 0x40_0138, 0x40_0118, 0x40_0130, 0x40_011c, 0x40_0134,
+        ] {
+            guard.write(reg, 0xffff_ffff)?;
+        }
+        // `_nv033426rm` (slot `+0x10b0`); slot `+0x1230` (`_nv033718rm`) is a no-op here.
+        guard.write(0x40_0054, 0x2c35_0f63)?;
+        Ok(main_ctx_size)
+    })();
+    match boot_res {
+        Ok(main_ctx_size) => Ok((main_ctx_size, alloc)),
+        Err(err) => {
+            // A takeover that failed leaves the foreign image loaded and the Falcon
+            // running: neither halting it nor re-loading IMEM is safe there.
+            if takeover_failed {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 0x5d) };
+                return Err(err);
+            }
+            // Halt-before-reset order: PGRAPH bit 12 is cleared only when both Falcons
+            // confirm halted; on a failed halt the phase note records it for the next REA pass.
+            if !halt_legacy_gr_engines(guard) {
+                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, 0x5e) };
+            }
+            let _ = restore_legacy_pmc_enable(guard, pmc & !fifo_ce_mask);
+            Err(err)
+        }
+    }
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -2252,6 +3269,181 @@ impl PascalFlushPage {
     }
 }
 
+/// `NV_PMC_ENABLE` (`0x200`): a bit **set** enables that block, a bit clear holds it in reset.
+/// A pre-GSP session can do nothing while PFIFO (bit 8) or PGRAPH (bit 12) are clear: every PRI
+/// read of the block answers the gated pattern (`NV_PFIFO_INTR` `0x0bad0da00`,
+/// `NV_PGRAPH_STATUS` `0x0badf1201`), so `fifo::loadHost` and the BAR1/USERD bind never run and
+/// `RS_ALLOC` of a Pascal GPFIFO channel answers `NV_ERR_NOT_SUPPORTED` (CUDA error 801).
+/// Measured on Tesla P100 PCIe (10de:15f8) 2026-12-06: our bring-up sees `0x42002020` (PFIFO and
+/// PGRAPH clear) while NVIDIA 580.196.07 idles at `0x1fecf1f1` (both set); with the latter value
+/// `0x2100` reads `0x00000000` instead of `0xbad0da00`.
+const PMC_ENABLE: u32 = 0x0000_0200;
+const NOTE_LEGACY_PMC: u32 = 0x4c47_0009;
+/// Blocks every pre-GSP session drives: PFIFO (host) and PGRAPH.
+const PMC_ENABLE_HOST_GRAPHICS: u32 = (1 << 8) | (1 << 12);
+/// Every block NVIDIA 580.196.07 leaves enabled on GP10x (measured idle value, see above).
+const PMC_GOLDEN_GP10X: u32 = 0x1fec_f1f1;
+const PFIFO_INTR_REG: u32 = 0x0000_2100;
+const PGRAPH_STATUS_REG: u32 = 0x0040_0100;
+const PRAMIN_WINDOW: u32 = 0x0000_1700;
+const PRAMIN_APERTURE: u32 = 0x0070_0000;
+/// Framebuffer sizes to try on a GP100 whose geometry registers answer 0. The largest
+/// candidate that verifies is the size, so a 12 GiB part is never mistaken for 16 GiB.
+const PASCAL_VRAM_CANDIDATE_GIB: [u64; 5] = [16, 12, 8, 6, 4];
+
+/// A PRI read of a block that is powered down or does not answer.
+#[inline]
+fn pri_gated(value: u32) -> bool {
+    value == u32::MAX || value >> 20 == 0xbad
+}
+
+/// Enable the blocks a pre-GSP session drives, and prove it by reading a register inside each
+/// one. Fail bring-up instead of continuing onto a gated PFIFO.
+#[inline(never)]
+fn release_pre_gsp_resets(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    timer: unsafe extern "C" fn(u32),
+    golden: bool,
+    gp100: bool,
+) -> Result<(), i32> {
+    crate::rmapi_engine::RS_PATH_FLAGS.fetch_or(16, core::sync::atomic::Ordering::Relaxed);
+    let entry = guard.read(PMC_ENABLE).map_err(|_| -5)?;
+    let want = entry | PMC_ENABLE_HOST_GRAPHICS | if golden { PMC_GOLDEN_GP10X } else { 0 };
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PMC, entry) };
+    let write_failed = if want != entry {
+        guard.write(PMC_ENABLE, want).is_err()
+    } else {
+        false
+    };
+    unsafe { timer(1000) };
+    let after = guard.read(PMC_ENABLE).map_err(|_| -5)?;
+    // Measured on the P100 (2026-12-06, cycle grboot2): with PMC already at the stock
+    // golden 0x1fecf1f1, `NV_PGRAPH_STATUS` still answers the gated pattern `0xbadf1201`.
+    // Bits 8/12 in `NV_PMC_ENABLE` are necessary but not sufficient — a card left with
+    // GR dark (earlier RS probes, runtime-suspend leftovers) needs the PGRAPH reset
+    // cycle `boot_gp100_gr_nonsecure` performs, plus the FECS/GPCCS/BE force-clock
+    // bits (`gr_golden.rs` ctxsw_reset). Same sequence, best effort, with readback
+    // notes so a stuck GR is diagnosable instead of an opaque -5.
+    let mut gr_reset_done = false;
+    if golden && gp100 && pri_gated(guard.read(PGRAPH_STATUS_REG).unwrap_or(0xbadf_1201)) {
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_GR_RELEASE, 0);
+        }
+        // Notes: 1/2/3 = FECS/GPCCS/BE force-clk readbacks, 4 = PMC readback after the
+        // PGRAPH reset cycle, 5 = PGRAPH_STATUS after, 0x5f = still gated (bring-up aborts).
+        for (reg, note_id) in [
+            (0x0040_988cu32, 1u32),
+            (0x0041_a88cu32, 2),
+            (0x0040_8a14u32, 3),
+        ] {
+            let v = guard.read(reg).unwrap_or(u32::MAX);
+            let back = guard
+                .write(reg, v | 0x10)
+                .and_then(|()| guard.read(reg))
+                .unwrap_or(u32::MAX);
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_LEGACY_GR_RELEASE, note_id);
+                nv_rs_bringup_note(pci, NOTE_LEGACY_GR_RELEASE + 0x100, back);
+            }
+        }
+        let pmc_now = guard.read(PMC_ENABLE).unwrap_or(entry);
+        let _ = guard.write(PMC_ENABLE, pmc_now & !(1 << 12));
+        unsafe { timer(20) };
+        let _ = guard.write(PMC_ENABLE, pmc_now | (1 << 12));
+        unsafe { timer(20) };
+        gr_reset_done = true;
+        let rb = guard.read(PMC_ENABLE).unwrap_or(0);
+        let g = guard.read(PGRAPH_STATUS_REG).unwrap_or(u32::MAX);
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_GR_RELEASE + 1, rb);
+            nv_rs_bringup_note(pci, NOTE_LEGACY_GR_RELEASE + 2, g);
+        }
+    }
+    let host = guard.read(PFIFO_INTR_REG).map_err(|_| -5)?;
+    let graph = guard.read(PGRAPH_STATUS_REG).map_err(|_| -5)?;
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PMC + 1, after);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PMC + 2, host);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PMC + 3, graph);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_PMC + 4, write_failed as u32);
+    }
+    if write_failed
+        || after & PMC_ENABLE_HOST_GRAPHICS != PMC_ENABLE_HOST_GRAPHICS
+        || pri_gated(host)
+        || pri_gated(graph)
+    {
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_LEGACY_GR_RELEASE, 0x5f);
+        }
+        return Err(-5);
+    }
+    let _ = gr_reset_done;
+    Ok(())
+}
+
+/// Verify one framebuffer physical page through the PRAMIN window: read it, write a marker,
+/// read the marker back, restore it, read the restore back. `Err` means it is not framebuffer.
+#[inline(never)]
+fn pramin_verify_page(guard: &mut LockedGpuRegisters, phys: u64, marker: u32) -> Result<(), i32> {
+    let saved = guard.read(PRAMIN_WINDOW).map_err(|_| -5)?;
+    let window = (phys >> 16) as u32;
+    let word = PRAMIN_APERTURE + (phys as u32 & 0xffff);
+    let result = (|| -> Result<(), i32> {
+        guard.write(PRAMIN_WINDOW, window).map_err(|_| -5)?;
+        if guard.read(PRAMIN_WINDOW).map_err(|_| -5)? != window {
+            return Err(-5);
+        }
+        let original = guard.read(word).map_err(|_| -5)?;
+        if pri_gated(original) {
+            return Err(-5);
+        }
+        guard.write(word, marker).map_err(|_| -5)?;
+        if guard.read(word).map_err(|_| -5)? != marker {
+            return Err(-5);
+        }
+        guard.write(word, original).map_err(|_| -5)?;
+        if guard.read(word).map_err(|_| -5)? != original {
+            return Err(-5);
+        }
+        Ok(())
+    })();
+    let _ = guard.write(PRAMIN_WINDOW, saved);
+    result
+}
+
+/// GP100 HBM2 publishes no usable `NV_PFB_FBB_PER` (`0x100ce0` reads `0` on a Tesla P100 even
+/// with NVIDIA 580.196.07 fully initialized, measured 2026-12-06) and the FBM block answers the
+/// gated pattern, so measure the framebuffer: take the largest candidate whose top window page
+/// and a page 4 MiB below it both verify as writable memory.
+#[inline(never)]
+fn pascal_probe_vram_bytes(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Option<u64> {
+    const MIB: u64 = 1 << 20;
+    let mut found = None;
+    let mut failure = 0u32;
+    for gib in PASCAL_VRAM_CANDIDATE_GIB {
+        let top = gib * 1024 * MIB;
+        let probe = pramin_verify_page(guard, top - 4096, 0x4e56_5200 + gib as u32).and_then(
+            |_| pramin_verify_page(guard, top - 5 * MIB, 0x4e56_5280 + gib as u32),
+        );
+        match probe {
+            Ok(()) => {
+                found = Some(top);
+                break;
+            }
+            Err(_) => failure = gib as u32,
+        }
+    }
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_00fe, (found.unwrap_or(0) >> 20) as u32);
+        nv_rs_bringup_note(pci, 0x4c47_00ff, failure);
+    }
+    found
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2288,6 +3480,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+    // 00. Nothing behind PFIFO, PTIMER or PGRAPH answers until those blocks leave reset, and
+    //     every step below (BAR1/USERD bind, PRAMIN, the engine pool) depends on them.
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id.is_pascal() {
+        release_pre_gsp_resets(
+            pci,
+            &mut guard,
+            nv_rs_os_busy_us,
+            matches!(
+                profile.id,
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100
+                    | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+            ),
+            profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100,
+        )?;
+    }
+
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
@@ -2308,9 +3517,26 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     } else {
         None
     };
+    // GP100 HBM2 geometry registers answer 0, so measure the framebuffer instead of assuming a
+    // size. Without a probed size `init_pascal_userd_bar1` is skipped, `live_pascal_userd()`
+    // stays None, and every `RS_ALLOC` of a Pascal GPFIFO channel answers
+    // `NV_ERR_NOT_SUPPORTED` (CUDA error 801).
+    #[cfg(not(nv_rs_edu_guest))]
+    let measured_vram = {
+        if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+            pascal_probe_vram_bytes(pci, &mut guard)
+        } else {
+            None
+        }
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let measured_vram: Option<u64> = None;
     let probed_vram_bytes = posted_vram.or_else(|| {
         nv_rs_core::mmu::vram::read_vram_bytes_for_family(family, |reg| guard.read(reg).ok())
-    });
+    })
+    // GP100 answers 0 in every geometry register (`0x100ce0`, CSTATUS, `0x22700`), so the
+    // register read gives nothing there and the measured size is the only value available.
+    .or(measured_vram);
     // Capacity admission precedes every dependent hardware setup (PCIe and HBM
     // restore/tune below): a cold GP100 with no physical probe fails here with
     // -5 before any NEW obligation is created. Pre-existing retained state is
@@ -2421,9 +3647,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
-    let init_res: Result<u64, i32> = (|| {
+    let init_res: Result<(u64, Option<Gp100NetlistAlloc>), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
+        // GP100 GR boot results (set in the ACR arm's `boot_gp100_gr_nonsecure` call).
+        let mut gp100_ctx_size: Option<u64> = None;
+        let mut gp100_netlist: Option<Gp100NetlistAlloc> = None;
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
@@ -2441,6 +3670,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             plan.falcon_base,
                         ) {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                        }
+                    }
+                }
+                // GP100: non-secure FECS/GPCCS GR boot from the netlist image `0x1147e20`
+                // in `gp100.fw` (PR #645 GM107 recipe). The GR context switch that clears
+                // the runlist-0 PENDING bit is executed by FECS, so without this the
+                // primary-context retain hangs; the boot also discovers the golden context
+                // size directly via the method `0x10` mailbox. Non-fatal: on failure step 4
+                // falls back to the legacy mailbox probe and the synthetic context size.
+                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100 {
+                    if let Ok(loaded) = &legacy_fw {
+                        if let Ok(pack) = loaded.pack() {
+                            match boot_gp100_gr_nonsecure(&mut guard, pci, &pack) {
+                                Ok((sz, alloc)) => {
+                                    gp100_ctx_size = Some(sz);
+                                    gp100_netlist = Some(alloc);
+                                }
+                                Err(err) => unsafe {
+                                    nv_rs_bringup_note(pci, NOTE_LEGACY_GR_BOOT, err.unsigned_abs())
+                                },
+                            }
                         }
                     }
                 }
@@ -2468,30 +3718,42 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
-        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let fecs_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-        let main_ctx_size = if fecs_size >= 0x1000
-            && fecs_size != u32::MAX
-            && (fecs_size & 0xffff_0000) != 0xbadf_0000
-        {
-            // Trigger golden GR context save via FECS when FECS responded with a valid image size.
-            let save_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
-            u64::from(fecs_size)
-        } else {
-            0x18_0000
+        // 4. FECS golden context size discovery. When the GP100 GR boot above brought
+        //    FECS up, `boot_gp100_gr_nonsecure` already discovered the size via the method
+        //    `0x10` mailbox; otherwise fall back to the legacy mailbox push (which times
+        //    out on a dead FECS) and finally to the synthetic 0x18_0000.
+        let main_ctx_size = match gp100_ctx_size {
+            Some(sz) => sz,
+            None => {
+                let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
+                    pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                    0,
+                );
+                let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+                if fecs_size >= 0x1000
+                    && fecs_size != u32::MAX
+                    && (fecs_size & 0xffff_0000) != 0xbadf_0000
+                {
+                    // Trigger golden GR context save via FECS when FECS responded.
+                    let save_ops = pre_gsp_boot::fecs_method_push_mmio(
+                        pre_gsp_boot::FECS_METHOD_GOLDEN_IMAGE_SAVE,
+                        0,
+                    );
+                    let _ = exec_legacy_mmio_ops(&mut guard, &save_ops);
+                    u64::from(fecs_size)
+                } else {
+                    0x18_0000
+                }
+            }
         };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        Ok(main_ctx_size)
+        Ok((main_ctx_size, gp100_netlist))
     })();
-    let main_ctx_size = match init_res {
-        Ok(sz) => sz,
+    let (main_ctx_size, gp100_netlist) = match init_res {
+        Ok(res) => res,
         Err(err) => {
             if let Some(base) = lease.gp100_hbm_baseline() {
                 if restore_gp100_hbm_baseline(pci, &mut guard, base) {
@@ -2506,6 +3768,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             return Err(err);
         }
     };
+    // The GP100 netlist allocation is only needed during boot (topology/golden-region
+    // plumbing lands later); release the clock-store scratch right away.
+    drop(gp100_netlist);
 
     drop(guard);
 

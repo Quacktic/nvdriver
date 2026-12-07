@@ -98,6 +98,26 @@ LEGACY_FAMILY_BUNDLES = {
     "gp10x": (0x1143150, 0x1143308, 0x1143768, 0x11432e0),  # GP104 Devinit PMU loader
 }
 
+# Direct (non-bundled) firmware records appended per legacy family, AFTER the bundle
+# records so an existing container keeps its prefix. Each entry is the address of the
+# record header ({decoded_size, stored_bytes, ..., flags}) and must be a raw payload
+# (flags bit 0 clear, decoded == stored), which the container parser requires.
+#
+#   GM107 (`gm20x.fw`): netlist image `0x1147e08` (71,624 B decoded, 32 regions:
+#     FECS/GPCCS non-secure DMEM/IMEM + sw_bundle_init + sw_ctx_load + sw_non_ctx_load
+#     + sw_method_init) - recovered by PR #645 for the GM107 FECS/GPCCS boot.
+#   GP100 (`gp100.fw`): netlist image `0x1147e20` (87,776 B decoded, 32 regions;
+#     `sw_bundle_init` 7,664 B and `sw_method_init` 11,928 B byte-identical to the
+#     stock 580 gp100 firmware files - [measured 2026-12-06 scan_netlist_records.py]).
+#     GP100 boots FECS/GPCCS non-secure the same way GM107 does (`_nv033633rm` loads
+#     DMEM/IMEM straight from the netlist regions; a GP100 has no ACR/WPR image path
+#     for them), and the GR context switch needs FECS to be running, so this record
+#     is what the P100 runlist-0 context switch was missing.
+LEGACY_FAMILY_DIRECT = {
+    "gm20x": (0x1147e08,),
+    "gp100": (0x1147e20,),
+}
+
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_stat = None
@@ -132,6 +152,11 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 def _parse_elf_regions(source: bytes):
     e_shoff, = struct.unpack_from("<Q", source, 40)
     e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", source, 58)
+    # The object carries an extended section numbering escape (`e_shnum == 0`
+    # with the real counts in the last two entries of `.sh_info`), so the counts
+    # are read from `sh_info` first and only then from the header.
+    if e_shnum == 0 or e_shstrndx == 0xFFFF:
+        e_shnum, e_shstrndx = struct.unpack_from("<HH", source, e_shoff + (e_shnum - 1) * e_shentsize)
 
     def _sh(idx):
         return struct.unpack_from("<IIQQQQIIQQ", source, e_shoff + idx * e_shentsize)
@@ -325,6 +350,7 @@ def main(argv=None) -> int:
     def build_legacy_pack(family_name):
         fam_records = []
         fam_seen = {}
+        direct_records = []
         for bundle in LEGACY_FAMILY_BUNDLES[family_name]:
             for index in range(word(bundle)):
                 entry = bundle + 8 + 16 * index
@@ -334,6 +360,19 @@ def main(argv=None) -> int:
                 rec = descriptor(desc_addr, bundle, word(entry))
                 fam_records.append(rec)
                 fam_seen[desc_addr] = rec
+        # The direct records must be raw payloads: the container's parser rejects a
+        # packed record because its decoded size is used as the payload length.
+        for offset in LEGACY_FAMILY_DIRECT.get(family_name, ()):
+            rec = descriptor(offset)
+            if rec["flags"] & 1:
+                raise SystemExit(
+                    f"{family_name} direct descriptor {offset:#x} is packed "
+                    f"(decoded {rec['decoded_size']} != stored {rec['stored_bytes']})"
+                )
+            if rec["descriptor"] in fam_seen:
+                raise SystemExit(f"{family_name} direct descriptor {offset:#x} repeats a bundle record")
+            fam_records.append(rec)
+            direct_records.append(offset)
         blob = pack_container(fam_records)
         out_path = arguments.out.parent / f"{family_name}.fw"
         if arguments.check:
@@ -341,6 +380,9 @@ def main(argv=None) -> int:
                 raise SystemExit(f"the {family_name}.fw firmware container is missing or stale: {out_path}")
         else:
             _atomic_write_bytes(out_path, blob)
+        print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
+              f"sha256 {hashlib.sha256(blob).hexdigest()}" + (
+                  f" (direct {', '.join(f'{o:#x}' for o in direct_records)})" if direct_records else ""))
         print(f"{family_name}.fw: {len(fam_records)} records, {len(blob)} bytes, "
               f"sha256 {hashlib.sha256(blob).hexdigest()}")
 

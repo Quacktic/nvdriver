@@ -5732,6 +5732,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
+    unsigned long ctl_start = jiffies;
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count);
@@ -5755,11 +5756,18 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             u32 hclass = *(u32 *)(top + 12);
             u32 st = request.size >= 0x30 ? *(u32 *)(top + 40) : *(u32 *)(top + 28);
             if (st != 0)
-                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x\n", hclass, st);
+                pr_info_ratelimited("nvidia_rs: rt RM_ALLOC class=0x%x status=0x%x parent=0x%x root=0x%x\n",
+                                    hclass, st, *(u32 *)(top + 4), *(u32 *)(top + 0));
         } else if (request.command == 0x2a && request.size >= 0x20) {
             u32 cmd = *(u32 *)(top + 8);
             u32 size = *(u32 *)(top + 24);
             u32 st = *(u32 *)(top + 28);
+            unsigned long spent = jiffies - ctl_start;
+            /* A control that blocks in-kernel for over a second is the CUDA hang signature;
+             * the ratelimited status print below cannot show it because the status is 0. */
+            if (spent > HZ)
+                pr_info("nvidia_rs: rt RM_CONTROL cmd=0x%x status=0x%x spent=%lu\n", cmd, st,
+                        spent);
             /* paramsSize (NVOS54 offset 24) shows a caller that sends another release's struct size. */
             if (st != 0 && cmd != 0x2080182a && cmd != 0x00de0001 &&
                 cmd != 0x2080a637 && cmd != 0x20808165)

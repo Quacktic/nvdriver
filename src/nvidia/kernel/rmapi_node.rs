@@ -247,6 +247,8 @@ mod kernel_alloc {
     }
 }
 
+pub(crate) use kernel_alloc::KernelAlloc;
+
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
 static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();

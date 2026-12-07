@@ -66,6 +66,7 @@ impl Architecture {
         ) {
             (0x14, 0, 0, 0) => 0x23, // GV100
             (0x13, 6, 0, 0) => 0x20, // GP106
+            (0x13, 0, 0, 0) => 0x1d, // GP100
             _ => return Err(NvStatus::NOT_SUPPORTED),
         };
         base.get().checked_add(0x98).ok_or(NvStatus(0x40))?;

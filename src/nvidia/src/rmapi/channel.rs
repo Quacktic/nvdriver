@@ -249,6 +249,10 @@ pub trait Engine {
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
 
+    /// Diagnostic only: a channel-class constructor refused the request before it could
+    /// reach `present`, so the client's NOT_SUPPORTED has no other trace.
+    fn gate_note(&mut self, _stage: u32, _value: u32) {}
+
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
     /// `pChidMgr->channelGrpMgr.pHwIdInUse`). No hardware access. Level 6.
@@ -1904,6 +1908,7 @@ impl<A: RmAlloc> Table<A> {
         }
         if !engine.present(request.gpu) {
             cleanup_rm_group(self, engine);
+            engine.gate_note(0x9f, request.gpu);
             return status::NOT_SUPPORTED;
         }
         let (veid, space, share_handle) = if share_handle != 0 {
@@ -2001,6 +2006,7 @@ impl<A: RmAlloc> Table<A> {
         } else if !space.space.externally_owned {
             let Some(pdb) = engine.default_page_dir(request.gpu) else {
                 cleanup_rm_group(self, engine);
+                engine.gate_note(0x9b, request.gpu);
                 return status::NOT_SUPPORTED;
             };
             PageDir {
@@ -2010,6 +2016,7 @@ impl<A: RmAlloc> Table<A> {
             }
         } else {
             cleanup_rm_group(self, engine);
+            engine.gate_note(0x9c, request.gpu);
             return status::NOT_SUPPORTED;
         };
         // kchannelAllocHwID.
@@ -2048,6 +2055,7 @@ impl<A: RmAlloc> Table<A> {
                 (base, userd, Aperture::Video, 0, 0, None)
             } else {
                 cleanup_rm_group(self, engine);
+                engine.gate_note(0x9d, request.class);
                 return status::NOT_SUPPORTED;
             }
         } else {
@@ -2112,6 +2120,7 @@ impl<A: RmAlloc> Table<A> {
                 _ => {
                     cleanup_rm_group(self, engine);
                     // USERD in system memory (except GV11B unified sysmem) or non-contiguous video memory is not supported.
+                    engine.gate_note(0x9e, request.class);
                     return status::NOT_SUPPORTED;
                 }
             }

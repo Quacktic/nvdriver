@@ -28,7 +28,7 @@ impl LegacyHal {
     }
     /// Shared original006656 root metadata, with an actually registered HAL.
     pub fn selected(base: NonZeroU64, index: u32) -> Result<Self, NvStatus> {
-        if !matches!(index, 0x20 | 0x23) {
+        if !matches!(index, 0x1d | 0x20 | 0x23) {
             return Err(NvStatus::NOT_SUPPORTED);
         }
         base.get().checked_add(0x50).ok_or(NvStatus(0x40))?;
@@ -756,6 +756,23 @@ pub mod mmu_v2_pascal {
     pub const NV_PFB_PRI_MMU_INVALIDATE_PDB: u32 = 0x0010_0cb8;
     pub const NV_PFB_PRI_MMU_INVALIDATE: u32 = 0x0010_0cbc;
     pub const NV_PFB_PRI_MMU_INVALIDATE_UPPER_PDB: u32 = 0x0010_0cec;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_SPACE` (23:16): room for a new invalidate.
+    pub const MMU_CTRL_PRI_FIFO_SPACE: u32 = 0x00ff_0000;
+    /// `NV_PFB_PRI_MMU_CTRL_PRI_FIFO_EMPTY` (15): 1 once the invalidates sent are done. An
+    /// idle P100 reads `0x0020_8001` (space 0x20, empty set).
+    pub const MMU_CTRL_PRI_FIFO_EMPTY: u32 = 1 << 15;
+
+    /// A TLB invalidate may be sent: the PRI FIFO has space (as nouveau's
+    /// `gf100_vmm_invalidate` and NVIDIA's open RM wait before the writes).
+    pub const fn invalidate_space(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_SPACE != 0
+    }
+
+    /// The invalidates sent are done: the PRI FIFO is empty again (`PRI_FIFO_EMPTY` set, as
+    /// nouveau waits for after the trigger).
+    pub const fn invalidate_done(ctrl: u32) -> bool {
+        ctrl != u32::MAX && ctrl & MMU_CTRL_PRI_FIFO_EMPTY != 0
+    }
 
     /// Pascal fault interrupt control via `NV_PMC_INTR_EN_SET(0)` / `NV_PMC_INTR_EN_CLEAR(0)`
     /// (`_nv040696rm` / `_nv040684rm`), vs Volta `NV_PFB_PRI_MMU_FAULT_BUFFER_*` (`0x100a2c`/`0x100a34`).
@@ -2646,5 +2663,31 @@ mod tests {
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x130), 0xc1b0);
         assert_eq!(VideoEngine::Nvdec0.class_id_for_arch(0x132), 0xc2b0);
         assert_eq!(VideoEngine::Nvdec0.base_for_arch(0x172), 0x0084_8000);
+    }
+
+    /// The recorded idle `NV_PFB_PRI_MMU_CTRL` of a P100 (`0x0020_8001`) has space and an
+    /// empty PRI FIFO: an invalidate is sent and found done at once. The legacy poll of
+    /// `encode_tlb_invalidate_mmio` (bit 15 clear) never matches it, so it always runs out.
+    #[test]
+    fn pascal_invalidate_done_is_pri_fifo_empty_set() {
+        use mmu_v2_pascal::{invalidate_done, invalidate_space};
+        let idle = 0x0020_8001;
+        assert!(invalidate_space(idle) && invalidate_done(idle));
+        assert!(!invalidate_space(0x0000_8001) && !invalidate_done(0x0020_0001));
+        assert!(!invalidate_space(u32::MAX) && !invalidate_done(u32::MAX));
+        let ops = mmu_v2_pascal::encode_tlb_invalidate_mmio(mmu_v2_pascal::TlbInvalidateParams {
+            pdb_phys: 0x1000,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: true,
+            replay_mode: 0,
+            sys_membar: true,
+            ack_type: 1,
+            cache_level: 0,
+        });
+        let MmioOp::Poll32 { mask, expect, .. } = ops[3] else {
+            panic!("the fourth op is the poll");
+        };
+        assert_ne!(idle & mask, expect);
     }
 }

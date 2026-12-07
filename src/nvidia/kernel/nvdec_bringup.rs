@@ -959,6 +959,7 @@ pub(crate) fn run(
     guard: &mut LockedGpuRegisters,
     firmware: &Result<LoadedPack, firmware_pack::Error>,
 ) -> Result<(), i32> {
+    crate::rmapi_engine::RS_PATH_FLAGS.fetch_or(19, core::sync::atomic::Ordering::Relaxed);
     let notes = Notes(guard.pci_token());
     let entry = guard.read(hs::PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);

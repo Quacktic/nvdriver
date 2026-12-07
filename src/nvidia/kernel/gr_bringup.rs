@@ -935,6 +935,7 @@ impl Between for Level<'_> {
 
 /// Level 7 was asked for but the host load of level 6 did not complete.
 pub(crate) fn not_run(pci: *mut c_void) {
+    crate::rmapi_engine::RS_PATH_FLAGS.fetch_or(18, core::sync::atomic::Ordering::Relaxed);
     Notes(pci).note(NOTE_STAGE, STAGE_NOT_RUN);
 }
 
@@ -945,6 +946,7 @@ pub(crate) fn run(
     guard: &mut LockedGpuRegisters,
     records: &[EngineRecord],
 ) -> Result<(), i32> {
+    crate::rmapi_engine::RS_PATH_FLAGS.fetch_or(16, core::sync::atomic::Ordering::Relaxed);
     let notes = Notes(guard.pci_token());
     let entry = guard.read(PMC_ENABLE)?;
     notes.note(NOTE_PMC_ENTRY, entry);
@@ -953,6 +955,7 @@ pub(crate) fn run(
         return Err(-5);
     }
     if entry & PMC_ENABLE_GRAPHICS == 0 {
+        crate::rmapi_engine::RS_PATH_FLAGS.fetch_or(17, core::sync::atomic::Ordering::Relaxed);
         notes.note(NOTE_STAGE, STAGE_GRAPHICS_DISABLED);
         return Err(-95);
     }
