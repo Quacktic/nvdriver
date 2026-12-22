@@ -7638,7 +7638,7 @@ mod recovery_tests {
             // The earlier session's stop is not confirmed, so the pool refuses the next one.
             assert!(!deactivate_runtime_gpu(GPU, engines));
             let error = engines
-                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false)
+                .activate_legacy(GPU, core::ptr::null_mut(), profile, 0, 8 << 30, false, None)
                 .unwrap_err();
             assert_eq!(
                 LegacyActivationFailure::from_engines(error, engines, GPU),
@@ -11244,7 +11244,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
     main_ctx_size: u64,
     vram_bytes: u64,
     vram_probed: bool,
-    channels_closed: bool,
+    signed_gr: Option<&crate::gp100_signed_gr::SignedGr>,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
 ) -> Result<(), LegacyActivationFailure> {
     if profile.id.is_kepler() {
@@ -11267,6 +11267,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         // The caller measured this size and clamped it to `vram_limit_mb`.
         let total_vram = vram_bytes;
+        let regions = signed_gr.map(|gr| gr.golden_regions());
+        let graphics = match (&regions, signed_gr) {
+            (Some(regions), Some(gr)) => Some(crate::rmapi_engine::SignedGraphics {
+                regions,
+                pascal: &gr.topology().pascal,
+            }),
+            _ => None,
+        };
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         if let Err(error) = engines.activate_legacy(
             gpu_id,
@@ -11275,6 +11283,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             main_ctx_size,
             total_vram,
             vram_probed,
+            graphics.as_ref(),
         ) {
             return Err(LegacyActivationFailure::from_engines(error, engines, gpu_id));
         }
@@ -11282,7 +11291,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .by_gpu_mut(gpu_id)
             .and_then(|engine| engine.gp100_pes_masks());
         // Before the node lock is dropped, so before a client sees the engine.
-        if let (true, Some(engine)) = (channels_closed, engines.by_gpu_mut(gpu_id)) {
+        if let (true, Some(engine)) = (signed_gr.is_some(), engines.by_gpu_mut(gpu_id)) {
             engine.channels_closed = true;
         }
         let (_legacy_cursor, legacy_floor, legacy_video_last) =

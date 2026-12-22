@@ -8,6 +8,8 @@ use core::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     firmware_pack::{MAGIC, VERSION},
+    pascal_sm_order::MAX_GPCS,
+    gr_golden::PascalTopology,
     legacy_hal::chip::ChipId,
     registers::RegisterIo,
     stage::GPU_IS_LOST,
@@ -56,12 +58,32 @@ pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
     (result, RETIRED.get())
 }
 
+/// Six GPCs of five TPCs, as on a full GP100.
+fn test_topology() -> Topology {
+    Topology {
+        pascal: PascalTopology {
+            ppc_tpc_counts: [[3, 2, 0]; 6],
+            ppc_tpc_masks: [[0x15, 0x0a, 0]; 6],
+            ppc_masks: [3; 6],
+            max_tpc_per_ppc: 3,
+            min_tpc_per_ppc: 2,
+            gpc_max: 6,
+            tpc_max: 5,
+        },
+        tpcs: [5; MAX_GPCS],
+        gpc_count: 6,
+        tpc_count: 30,
+        rop_count: 8,
+    }
+}
+
 /// What [`start`] returns, without anything behind it on the card.
 pub(super) fn running(firmware: Firmware) -> SignedGr {
     let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
     SignedGr {
         ctx_size: sizes.main,
         sizes,
+        topology: test_topology(),
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
