@@ -6333,7 +6333,7 @@ impl Backend for KernelUvmBackend {
             // (`add_user_channel`)
             return Ok(NvStatus(st));
         }
-        let (runlist_id, group_id, _chid, _inst_addr, ctx_vram, ctx_size) =
+        let (runlist_id, group_id, _chid, _inst_addr, graphics, ctx_vram, ctx_size) =
             match unsafe { rmapi_node::lookup_channel(channel.client, channel.object) } {
                 Ok(found) => found,
                 Err(st) => return Ok(st),
@@ -6357,7 +6357,7 @@ impl Backend for KernelUvmBackend {
         out.token = retained_tok;
         out.runlist_id = runlist_id;
         out.tsg = Some(group_id);
-        if runlist_id == 0 && ctx_vram != 0 && ctx_size != 0 {
+        if graphics && ctx_vram != 0 && ctx_size != 0 {
             out.resources[0] = ChannelResource {
                 id: 0,
                 descriptor: ctx_vram,

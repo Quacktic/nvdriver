@@ -2828,7 +2828,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
                 let has_lookup = ch_lookup.is_some();
                 // A GSP-hosted channel has no RMAPI table record; fall back
                 // to its GSP object-table submission values instead of
@@ -2861,16 +2861,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                 // `gsp_channel_submission`), so its instance stays valid
                 // and uniquely matchable by fault lookups until the
                 // matching unpin on release.
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
                     if let Some(v) = ch_lookup {
                         v
-                    } else if let Some((_, e, _)) = gsp_submission {
-                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, 0, 0)
+                    } else if let Some((_, e, gr)) = gsp_submission {
+                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, gr, 0, 0)
                     } else {
-                        (0, 0, 0, 0, 0, 0)
+                        (0, 0, 0, 0, true, 0, 0)
                     };
-                let gr = gsp_submission.map_or(runlist_id == 0, |(_, _, gr)| gr);
-                let engine_type = if gr { 1u32 } else { 2u32 };
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 // The rest of a GSP-hosted channel's identity. An RMAPI channel leaves these outputs
                 // untouched, so the caller's defaults stand.
                 if let Some((_, e, _)) = gsp_submission {
@@ -2905,10 +2904,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = if graphics { ctx_vram } else { 0 };
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = if graphics { ctx_size } else { 0 };
                 }
                 // Publish the submission fields only on a successful RMAPI
                 // lookup or a GSP-hosted fallback. A 580 retain that found

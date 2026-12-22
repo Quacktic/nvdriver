@@ -13056,6 +13056,11 @@ impl LiveEngine {
         saved
     }
 
+    /// Whether channels run on a GP100 whose FECS and GPCCS this driver started.
+    pub(crate) fn has_signed_gr(&self) -> bool {
+        self.signed_gr
+    }
+
     /// Configures MIG hardware capability based on GPU architecture family:
     /// Ampere (`GA100`+), Hopper (`GH100`), Blackwell (`GB100`+) support MIG;
     /// Volta (`GV100`), Maxwell, Pascal remain hardware-faithfully disabled.
@@ -37998,7 +38003,7 @@ mod tests {
                 Ok(())
             );
         });
-        assert!(eng.active && eng.signed_gr);
+        assert!(eng.active && eng.has_signed_gr());
         // The RC reset path of GV100 must not take the scratch context of a GP100.
         assert_eq!(GOLDEN_SCRATCH_INST.load(Ordering::Acquire), scratch);
         mock.with(|m| {
@@ -38041,7 +38046,7 @@ mod tests {
             Ok((vram, size))
         );
         assert!(eng.deactivate());
-        assert!(!eng.signed_gr);
+        assert!(!eng.has_signed_gr());
         eng.clear_and_free();
     }
 
@@ -38076,7 +38081,7 @@ mod tests {
             Ok(())
         );
         let eng = pool.by_gpu_mut(81).unwrap();
-        assert!(!eng.signed_gr);
+        assert!(!eng.has_signed_gr());
         assert_eq!((eng.gr_ctx_count, eng.gr_ctx_sizes[0].size), (2, 0x2600));
         let golden = eng.gr_ctx_vram;
         mock.with(|m| {
