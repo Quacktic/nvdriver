@@ -275,6 +275,16 @@ pub const fn channel_resource_pte(id: u32, phys: u64, is_video: bool) -> u64 {
     make_pte_4k_kind(phys, is_video, prot, true, PTE_KIND_PITCH) | PTE_PRIVILEGE_TRUE
 }
 
+/// Returns `PTE_PRIVILEGE_TRUE` when `privileged` is true, or `0` otherwise.
+#[inline]
+pub const fn pte_privilege_flag(privileged: bool) -> u64 {
+    if privileged {
+        PTE_PRIVILEGE_TRUE
+    } else {
+        0
+    }
+}
+
 /// Exact `make_pte_pascal` (`uvm_pascal_mmu.c:244`) with `NV_MMU_PTE_KIND_PITCH`.
 #[inline]
 pub const fn make_pte_4k(phys: u64, is_video: bool, prot: Protection, cached: bool) -> u64 {

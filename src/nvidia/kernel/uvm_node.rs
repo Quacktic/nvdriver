@@ -4732,7 +4732,12 @@ fn map_peer_bar1(
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry; a page
 /// that could not be unmapped quarantines the tree ([`SysmemPageTree::clear_channel_range`]).
 #[inline(never)]
-fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+fn map_global_ctx_buffers_with_flags(
+    tree: &mut SysmemPageTree,
+    globals: &[(u64, u64, u64); 3],
+    privileged: bool,
+) -> bool {
+    let priv_flag = mmu_v2::pte_privilege_flag(privileged);
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
@@ -4744,7 +4749,7 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
                     Protection::ReadWriteAtomic,
                     true,
                     mmu_v2::PTE_KIND_PITCH,
-                )
+                ) | priv_flag
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
@@ -4757,6 +4762,11 @@ fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64);
         }
     }
     true
+}
+
+#[cfg(test)]
+fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    map_global_ctx_buffers_with_flags(tree, globals, false)
 }
 
 fn alloc_tree(
@@ -6486,8 +6496,14 @@ impl Backend for KernelUvmBackend {
             // promoting the channel context so OOM leaves channel state untouched and
             // fails the current bind while preserving retry on a later bind.
             if !resources.is_empty() && !tree.globals_mapped {
-                let globals = unsafe { rmapi_node::global_ctx_buffers_phys(gpu_id) };
-                if !map_global_ctx_buffers(tree, &globals) {
+                // SAFETY: UVM channel bind holds `nv_rs_rmapi_node_lock`.
+                let (globals, privileged) = unsafe {
+                    (
+                        rmapi_node::global_ctx_buffers_phys(gpu_id),
+                        rmapi_node::gpu_global_ctx_privileged(gpu_id),
+                    )
+                };
+                if !map_global_ctx_buffers_with_flags(tree, &globals, privileged) {
                     tree.flush_rollback_tlb();
                     return Ok(status::NO_MEMORY);
                 }
@@ -22669,28 +22685,36 @@ mod tests {
         });
         {
             let t = find_tree_mut(TOKEN).unwrap();
-            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
-            let (p0, i0) = t.pde0_of(chan_va).unwrap();
-            let sp = t.find_child(p0, i0).unwrap();
-            for &(gva, gphys, gsize) in &globals {
-                let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
-                for i in 0..(gsize / PAGE_4K) {
-                    assert_eq!(
-                        t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
-                        mmu_v2::make_pte_4k_kind(
-                            gphys + i * PAGE_4K,
-                            true,
-                            Protection::ReadWriteAtomic,
-                            true,
-                            mmu_v2::PTE_KIND_PITCH,
-                        )
-                    );
+            let assert_global_ptes = |t: &SysmemPageTree, priv_flag: u64| {
+                let (p0, i0) = t.pde0_of(chan_va).unwrap();
+                let sp = t.find_child(p0, i0).unwrap();
+                for &(gva, gphys, gsize) in &globals {
+                    let start_ip = ((gva - chan_va) / PAGE_4K) as u32;
+                    for i in 0..(gsize / PAGE_4K) {
+                        assert_eq!(
+                            t.read64(sp, (start_ip + i as u32) * 8).unwrap(),
+                            mmu_v2::make_pte_4k_kind(
+                                gphys + i * PAGE_4K,
+                                true,
+                                Protection::ReadWriteAtomic,
+                                true,
+                                mmu_v2::PTE_KIND_PITCH,
+                            ) | priv_flag
+                        );
+                    }
                 }
-            }
+            };
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
+            assert_global_ptes(t, 0);
+            // Privileged mode sets `PTE_PRIVILEGE_TRUE` on every mapped global-buffer PTE.
+            assert!(locked(|| map_global_ctx_buffers_with_flags(t, &globals, true)));
+            assert_global_ptes(t, mmu_v2::PTE_PRIVILEGE_TRUE);
+            // Restore unprivileged control mappings for subsequent assertions.
+            assert!(locked(|| map_global_ctx_buffers(t, &globals)));
         }
         fake_vid_mem::with(|f| {
             assert_eq!(f.scalar_writes, 0);
-            assert_eq!(f.batch_writes, 3);
+            assert_eq!(f.batch_writes, 9);
         });
 
         // 3. semaphore_pool_map_user (32 pages) -> 1 write64_batch; unmap -> 1 zero64_batch.

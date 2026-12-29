@@ -270,6 +270,74 @@ pub fn ramfc_from_parameters(
     emit_ramfc_words(|offset| words.word(offset), parameters, sink)
 }
 
+/// Pre-Volta RAMFC variant for architectures with legacy 8-byte runlists:
+/// - [`PreVoltaRamfc::Maxwell`] (`GM107`–`GM206`, `0xb06f`): stock `_nv027966rm` is a no-op, so
+///   RAMFC `+0xf4` is not written even when `flag_3f9` / `privileged` is set.
+/// - [`PreVoltaRamfc::Pascal`] (`GP100`–`GP108`, `0xc06f`): stock `_nv027965rm` writes
+///   `+0xf4 = 0x100` when `flag_3f9` / `privileged` is set (else `0`), without Volta's `0x1000`
+///   PBENTRY trap bit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreVoltaRamfc {
+    Maxwell,
+    Pascal,
+}
+
+/// Pre-Volta (Maxwell `0xb06f` & Pascal `0xc06f`) RAMFC slot image matching stock 580.178.04:
+/// `0x30 = fifo::acquire_word(*parameters)` (`0x7fff_f902` when timeout is disabled),
+/// Pascal-only `0xf4 = 0x100` when `flag_3f9` / privileged else `0` (omitted on Maxwell per
+/// `_nv027966rm`) — never setting Volta's `0x1000` bit, which arms Pascal's PBDMA `PBENTRY`
+/// trap — leaving `0xac`/`0xb8`/`0xfc` at `0` and omitting Volta-only `0x218` (VEID) and
+/// `0x220`/`0x224` (fault method buffer). Returns `(slots, len)` where `len` is `10` on Maxwell
+/// and `11` on Pascal.
+pub fn ramfc_pre_volta_slots(
+    parameters: &RamfcParameters,
+    layout: PreVoltaRamfc,
+) -> Result<([(u32, u32); 11], usize), NvStatus> {
+    if parameters.channel_id >= 4096
+        || parameters.default_device >= 32
+        || !parameters.gpfifo_entries.is_power_of_two()
+    {
+        return Err(status::INVALID_ARGUMENT);
+    }
+    let mask = if parameters.device_mask == 0 {
+        1u32 << parameters.default_device
+    } else {
+        parameters.device_mask
+    };
+    let gp_base_hi = ((parameters.gpfifo_va >> 32) as u32 & 0xff)
+        | (parameters.gpfifo_entries.trailing_zeros() << 16);
+    let slots = [
+        (0x10, 0xface),
+        (0x30, crate::fifo::acquire_word(*parameters)),
+        (0x48, parameters.gpfifo_va as u32),
+        (0x4c, gp_base_hi),
+        (0x84, 0x2040_0000),
+        (0x94, 0x3000_0000 | (mask & 0xfff)),
+        (0x9c, 0x100),
+        (0xe4, if parameters.privileged { 0x20 } else { 0 }),
+        (0xe8, u32::from(parameters.channel_id)),
+        (0xf8, 0x1000_3080),
+        (0xf4, if parameters.flag_3f9 { 0x100 } else { 0 }),
+    ];
+    let len = match layout {
+        PreVoltaRamfc::Maxwell => 10,
+        PreVoltaRamfc::Pascal => 11,
+    };
+    Ok((slots, len))
+}
+
+/// Emits [`ramfc_pre_volta_slots`] through `sink` for a pre-Volta (`0xb06f`/`0xc06f`) channel.
+pub fn ramfc_words_pre_volta(
+    parameters: &RamfcParameters,
+    layout: PreVoltaRamfc,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    match ramfc_pre_volta_slots(parameters, layout) {
+        Ok((slots, len)) => sink(Op::Write(&slots[..len])),
+        Err(err) => err,
+    }
+}
+
 /// TSG header of a runlist: type, timeslice, number of channel entries, group id.
 pub fn runlist_header(timeout: u8, scale: u8, length: u32, group: u32) -> [u32; 4] {
     [

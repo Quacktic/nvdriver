@@ -74,7 +74,7 @@ fn the_last_handle_ends_the_group() {
         let made = table.channel(client, CH0).unwrap();
         assert!(made.on_runlist && made.enabled);
         let kernel = world.engine.kernel_ids(GPU);
-        let used = table.group_ids_in_use(GPU, &kernel);
+        let used = table.group_ids_in_use(GPU, &kernel, &world.engine);
         assert_eq!(used, kernel.groups.count_ones() + 1);
         let at = made.instance.address;
         world.engine.sm_errors = [sm_error(at, 0, 6, 0xe)].into();

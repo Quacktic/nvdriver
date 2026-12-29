@@ -2684,12 +2684,36 @@ pub mod fifo {
         profile_for_chip(chip).runlist_entry_bytes
     }
 
+    fn legacy_chip_for_arch(arch: [u32; 3]) -> Option<ChipId> {
+        if (arch[0] & 0x0f) != 0 || (arch[0] >> 4) > u8::MAX as u32 || arch[1] > u8::MAX as u32 {
+            return None;
+        }
+        super::chip::profile_for_arch_impl((arch[0] >> 4) as u8, arch[1] as u8).map(|p| p.id)
+    }
+
     /// Chips whose copy-engine runlists are read from the PTOP device-info table.
     pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
         matches!(
             chip,
-            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104 | ChipId::Gp106
         )
+    }
+
+    /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) reads its
+    /// copy-engine runlists from the PTOP device-info table.
+    pub fn arch_copy_runlists_from_ptop(arch: [u32; 3]) -> bool {
+        legacy_chip_for_arch(arch).is_some_and(copy_runlists_from_ptop)
+    }
+
+    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`).
+    pub const fn supports_pascal_userd_bar1(chip: ChipId) -> bool {
+        matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
+    }
+
+    /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) uses the
+    /// driver-owned Pascal BAR1 USERD pool.
+    pub fn arch_supports_pascal_userd_bar1(arch: [u32; 3]) -> bool {
+        legacy_chip_for_arch(arch).is_some_and(supports_pascal_userd_bar1)
     }
 
     /// Build a bitmask of runlists confirmed to host copy engines by the PTOP table.
@@ -2991,7 +3015,15 @@ mod tests {
         ];
         let copy = fifo::pascal_copy_runlists(gm107).unwrap();
         assert_eq!(copy[..3], [Some(4), None, Some(0)]);
-        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm107));
+        for id in [
+            chip::ChipId::Gm107,
+            chip::ChipId::Gp100,
+            chip::ChipId::Gp102,
+            chip::ChipId::Gp104,
+            chip::ChipId::Gp106,
+        ] {
+            assert!(fifo::copy_runlists_from_ptop(id));
+        }
         let mask = fifo::copy_runlist_mask(copy);
         assert_ne!(mask & (1 << 4), 0);
         assert_ne!(mask & (1 << 0), 0);
