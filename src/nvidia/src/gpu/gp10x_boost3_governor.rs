@@ -1,6 +1,6 @@
-//! GP102 (GTX 1080 Ti / Tesla P40) GPU Boost 3.0 EMA-damped power-cap governor,
-//! PMGR INA3221 20 ms telemetry RPC builders, policy resolvers, and atomic telemetry table
-//! (`gp10x_boost3_governor`).
+//! GP102 (GTX 1080 Ti / Tesla P40) and GP104 (Tesla P4) GPU Boost 3.0 EMA-damped power-cap
+//! governor, PMGR INA3221 20 ms telemetry RPC builders, policy resolvers, and atomic telemetry
+//! table (`gp10x_boost3_governor`).
 //!
 //! Standalone `no_std` core module decoupled from the `gp107_clock_*` VF ladder so the
 //! power-cap governor and PMGR 20 ms telemetry framing can land and be verified independently
@@ -33,6 +33,8 @@ use nv_rs_abi::NvStatus;
 pub const PCI_ID_GTX_1080_TI: u32 = 0x1b06_10de;
 /// PCI `(device << 16) | vendor` ID for Tesla P40 (`10de:1b38`).
 pub const PCI_ID_TESLA_P40: u32 = 0x1b38_10de;
+/// PCI `(device << 16) | vendor` ID for Tesla P4 (`10de:1bb3`, GP104).
+pub const PCI_ID_TESLA_P4: u32 = 0x1bb3_10de;
 
 pub const UNIT_CLK: u8 = 0x0d;
 pub const FUNC_CLK_LOAD: u8 = 0x0a;
@@ -87,6 +89,26 @@ pub const MAX_FACTORY_DELTA_KHZ: i32 = 200_000;
 pub const MIN_POWER_LIMIT_MW: u32 = 125_000;
 pub const MAX_RATED_POWER_MW: u32 = 250_000;
 pub const MAX_POWER_LIMIT_MW: u32 = 350_000;
+/// Tesla P4 (`10de:1bb3`, VBIOS `86.04.55.00.01`, Power Policy v3.0 `tgpPolicyIdx = 2`)
+/// power-limit envelope (`60 W` min, `75 W` rated/max), fixed 3.3 V PCIe slot estimate (`ch[4]`),
+/// and VBIOS max Boost 3.0 GPC2CLK (`1531 MHz` SM).
+pub const GP104_TESLA_P4_MIN_POWER_LIMIT_MW: u32 = 60_000;
+pub const GP104_TESLA_P4_RATED_POWER_MW: u32 = 75_000;
+pub const GP104_TESLA_P4_MAX_POWER_LIMIT_MW: u32 = 75_000;
+pub const GP104_TESLA_P4_FIXED_PEX3V3_MW: u32 = 3_000;
+pub const GP104_TESLA_P4_MAX_BOOST3_GPC2_MHZ: u16 = 3_062;
+/// Tesla P4 (`10de:1bb3`, VBIOS `86.04.55.00.01`) additive INA3221 sensor coordinates:
+/// `DCB+0x12 dev[0] = 4e 80 00 00` selects `DCB+0x04` primary I2C port `2` (`i2c_ports[2] =
+/// 0x300003e2`) at 7-bit addr `0x40`, and `PWR_TOPO v2.0 ch[0]` (`TOTAL_GPU`, `pol[2]` 60..75 W)
+/// sums only INA3221 CH0 (`ch[3]` `INPUT_PEX12V`, 5 mOhm) plus fixed `3,000 mW` 3.3 V (`ch[4]`).
+/// INA3221 CH1 (`INPUT_NVVDD`) and CH2 (`INPUT_FBVDDQ`) are downstream sub-rails inside CH0
+/// (`ch[7] = ch[3] - ch[1] - ch[2]`) and must remain disabled (`0`) here so
+/// [`parse_pmgr_channel_status_mw`] never double-counts board power.
+pub const GP104_TESLA_P4_INA3221: Ina3221Config = Ina3221Config {
+    port: 2,
+    addr_7bit: 0x40,
+    shunt_mohm: [5, 0, 0],
+};
 pub const DEFAULT_THERMAL_TARGET_C: u32 = 84;
 pub const MIN_THERMAL_TARGET_C: u32 = 65;
 /// Lowest allowed user-specified thermal target override (`gp10x_thermal_target_c`).
@@ -98,7 +120,7 @@ pub const BOOST3_TICK_INTERVAL_NS: u64 = 25_000_000;
 const BOOST3_CAP_HOLDOFF_TICKS: u8 = 48;
 /// Soft-brake holdoff ticks (800 ms at 25 ms/tick) when proactively trimming near the power limit.
 const BOOST3_SOFT_HOLDOFF_TICKS: u8 = 32;
-/// Deadband holdoff ticks (300 ms at 25 ms/tick) when hovering within 18 W of the power limit.
+/// Deadband holdoff ticks (300 ms at 25 ms/tick) when hovering within the board's deadband margin.
 const BOOST3_DEADBAND_HOLDOFF_TICKS: u8 = 12;
 /// Periodic PMU VFE `V_rel(T)` + VF curve refresh interval.
 pub const BOOST3_CURVE_REFRESH_NS: u64 = 1_000_000_000;
@@ -802,21 +824,85 @@ impl FailClosedOutcome {
     }
 }
 
+/// Supported GP10x Boost 3.0 board families, centralizing PCI-ID classification,
+/// power-envelope bounds, and governor power bands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Boost3Board {
+    Gp102,
+    TeslaP4,
+}
+
+impl Boost3Board {
+    pub const fn for_pci_id(pci_id: u32) -> Option<Self> {
+        match pci_id {
+            PCI_ID_GTX_1080_TI | PCI_ID_TESLA_P40 => Some(Self::Gp102),
+            PCI_ID_TESLA_P4 => Some(Self::TeslaP4),
+            _ => None,
+        }
+    }
+
+    pub const fn power_envelope_bounds_mw(self) -> (u32, u32, u32) {
+        match self {
+            Self::Gp102 => (MIN_POWER_LIMIT_MW, MAX_RATED_POWER_MW, MAX_POWER_LIMIT_MW),
+            Self::TeslaP4 => (
+                GP104_TESLA_P4_MIN_POWER_LIMIT_MW,
+                GP104_TESLA_P4_RATED_POWER_MW,
+                GP104_TESLA_P4_MAX_POWER_LIMIT_MW,
+            ),
+        }
+    }
+
+    pub const fn power_bands(self) -> Boost3PowerBands {
+        match self {
+            Self::Gp102 => Boost3PowerBands::GP102,
+            Self::TeslaP4 => Boost3PowerBands::TESLA_P4,
+        }
+    }
+
+    pub fn validate_power_envelope_mw(
+        self,
+        min_mw: u32,
+        rated_mw: u32,
+        max_mw: u32,
+    ) -> Option<(u32, u32, u32)> {
+        let (min_floor, rated_cap, max_ceil) = self.power_envelope_bounds_mw();
+        if min_mw < min_floor
+            || min_mw > rated_mw
+            || rated_mw > max_mw
+            || max_mw > max_ceil
+            || min_mw > rated_cap
+        {
+            return None;
+        }
+        Some((min_mw, rated_mw.min(rated_cap), max_mw))
+    }
+}
+
+/// Converts a Tesla P4 INA3221 CH0 (`INPUT_PEX12V`) milliwatt reading into total board
+/// power (`VBIOS PWR_TOPO ch[0] TOTAL_GPU = ch[3] + ch[4]`) by adding the fixed 3 W
+/// `PEX3V3` slot estimate (`GP104_TESLA_P4_FIXED_PEX3V3_MW`).
+pub const fn tesla_p4_total_power_mw(ch0_pex12v_mw: u32) -> u32 {
+    ch0_pex12v_mw.saturating_add(GP104_TESLA_P4_FIXED_PEX3V3_MW)
+}
+
 /// The `(min, default, max)` power-limit envelope in mW of a VBIOS TOTAL_GPU policy entry,
 /// or `None` for one this driver does not accept. The default is the VBIOS rated power
 /// capped at `MAX_RATED_POWER_MW`. An entry whose minimum is above that cap is refused
 /// rather than clamped: a clamped minimum would advertise and accept limits the table
 /// itself excludes.
 pub fn power_envelope_mw(min_mw: u32, rated_mw: u32, max_mw: u32) -> Option<(u32, u32, u32)> {
-    if min_mw < MIN_POWER_LIMIT_MW
-        || min_mw > rated_mw
-        || rated_mw > max_mw
-        || max_mw > MAX_POWER_LIMIT_MW
-        || min_mw > MAX_RATED_POWER_MW
-    {
-        return None;
-    }
-    Some((min_mw, rated_mw.min(MAX_RATED_POWER_MW), max_mw))
+    Boost3Board::Gp102.validate_power_envelope_mw(min_mw, rated_mw, max_mw)
+}
+
+/// Board-scoped `(min, default, max)` power-limit envelope in mW for GP102 (`125..=350 W`)
+/// and GP104 Tesla P4 (`60..=75 W`). Unknown PCI IDs fail closed (`None`).
+pub fn power_envelope_mw_for_pci_id(
+    pci_id: u32,
+    min_mw: u32,
+    rated_mw: u32,
+    max_mw: u32,
+) -> Option<(u32, u32, u32)> {
+    Boost3Board::for_pci_id(pci_id)?.validate_power_envelope_mw(min_mw, rated_mw, max_mw)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -857,6 +943,20 @@ pub const fn gp102_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
     }
     let id = BootId::decode(boot0, 0);
     id.boot0_arch == 0x130 && id.boot0_impl == 0x2
+}
+
+/// Scope check for GP104 Tesla P4 (`10de:1bb3`), `arch == 0x130 && impl == 0x4`.
+pub const fn gp104_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
+    if pci_id != PCI_ID_TESLA_P4 {
+        return false;
+    }
+    let id = BootId::decode(boot0, 0);
+    id.boot0_arch == 0x130 && id.boot0_impl == 0x4
+}
+
+/// Combined GP10x Boost 3.0 scope check covering GP102 (`1080 Ti` / `P40`) and GP104 (`Tesla P4`).
+pub const fn gp10x_boost3_in_scope(boot0: u32, pci_id: u32) -> bool {
+    gp102_boost3_in_scope(boot0, pci_id) || gp104_boost3_in_scope(boot0, pci_id)
 }
 
 /// Build stock `CLK_LOAD` (`unit 0x0d fn 0x0a`) subtype 4 (FLL LUT load, mmiotrace L800878).
@@ -1152,6 +1252,55 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
     }
 }
 
+/// Power-regulation thresholds for [`Boost3Governor`] scaled to the board's TDP envelope
+/// (stock divergence SD-3973).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Boost3PowerBands {
+    /// Instantaneous overshoot above `power_limit_mw` that triggers an immediate return to `rated`
+    /// (or aggressive 4..=8-bin trim when already at/below `rated`).
+    pub hard_overshoot_mw: u32,
+    /// Overshoot milliwatts per dropped VF bin (`>= 1`).
+    pub drop_step_mw: u32,
+    /// Proactive 1-bin soft-brake margin below `power_limit_mw`.
+    pub soft_brake_margin_mw: u32,
+    /// Hysteresis deadband below `power_limit_mw` where clocks hold steady without stepping up.
+    pub deadband_margin_mw: u32,
+    /// Instantaneous and EMA headroom threshold for crisp +2-bin light-load ramp.
+    pub fast_ramp_headroom_mw: u32,
+    /// EMA headroom threshold below which heavy-load climb damps to +1 bin / 8 ticks (200 ms).
+    pub heavy_ema_headroom_mw: u32,
+}
+
+impl Boost3PowerBands {
+    /// Default 250 W GP102 (`GTX 1080 Ti` / `Tesla P40`) bands.
+    pub const GP102: Self = Self {
+        hard_overshoot_mw: 50_000,
+        drop_step_mw: 3_000,
+        soft_brake_margin_mw: 4_000,
+        deadband_margin_mw: 18_000,
+        fast_ramp_headroom_mw: 75_000,
+        heavy_ema_headroom_mw: 65_000,
+    };
+
+    /// 75 W GP104 (`Tesla P4`, `60..=75 W` power cap) bands preserving the same relative
+    /// overshoot/deadband/headroom fractions without locking out fast ramp on a 75 W cap.
+    pub const TESLA_P4: Self = Self {
+        hard_overshoot_mw: 15_000,
+        drop_step_mw: 1_000,
+        soft_brake_margin_mw: 2_000,
+        deadband_margin_mw: 5_000,
+        fast_ramp_headroom_mw: 20_000,
+        heavy_ema_headroom_mw: 15_000,
+    };
+
+    pub const fn for_pci_id(pci_id: u32) -> Option<Self> {
+        match Boost3Board::for_pci_id(pci_id) {
+            Some(board) => Some(board.power_bands()),
+            None => None,
+        }
+    }
+}
+
 /// Closed-loop Boost 3.0 index governor respecting VBIOS voltage, power, and thermal caps (stock divergence SD-3973).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Boost3Governor {
@@ -1305,7 +1454,8 @@ impl Boost3Governor {
         let _ = self.record_fault_state(safe_idx, true);
     }
 
-    /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery.
+    /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking and bounded recovery,
+    /// using the default GP102 (`250 W`) regulation bands.
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_floor(
         &mut self,
@@ -1319,6 +1469,38 @@ impl Boost3Governor {
         power_limit_mw: u32,
         thermal_target_c: u32,
         thermal_denied: bool,
+    ) -> Boost3StepOutcome {
+        self.step_with_floor_and_bands(
+            temp_c,
+            power_mw,
+            fault,
+            ladder_len,
+            rated_idx,
+            floor_idx,
+            cap_idx,
+            power_limit_mw,
+            thermal_target_c,
+            thermal_denied,
+            Boost3PowerBands::GP102,
+        )
+    }
+
+    /// Advance one Boost 3.0 tick with explicit fail-closed fault tracking, bounded recovery,
+    /// and board-scaled [`Boost3PowerBands`] (`GP102` 250 W or `TESLA_P4` 75 W).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_floor_and_bands(
+        &mut self,
+        temp_c: Option<u32>,
+        power_mw: Option<u32>,
+        fault: Boost3FaultKind,
+        ladder_len: usize,
+        rated_idx: usize,
+        floor_idx: usize,
+        cap_idx: usize,
+        power_limit_mw: u32,
+        thermal_target_c: u32,
+        thermal_denied: bool,
+        bands: Boost3PowerBands,
     ) -> Boost3StepOutcome {
         let max_idx = ladder_len.saturating_sub(1);
         let cap = cap_idx.min(max_idx);
@@ -1405,35 +1587,38 @@ impl Boost3Governor {
             (((self.ema_power_mw as u64) * 15 + (power_mw as u64)) / 16) as u32
         };
 
-        let next = if power_mw > power_limit_mw.saturating_add(50_000) {
+        let drop_step = bands.drop_step_mw.max(1);
+        let next = if power_mw > power_limit_mw.saturating_add(bands.hard_overshoot_mw) {
             self.cap_holdoff_ticks = BOOST3_CAP_HOLDOFF_TICKS;
             self.ramp_up_div = 0;
             if cur > rated {
                 rated.min(cap)
             } else {
                 let over_mw = power_mw - power_limit_mw;
-                let drop_bins = ((over_mw / 3_000) as usize).clamp(4, 8);
+                let drop_bins = ((over_mw / drop_step) as usize).clamp(4, 8);
                 cur.saturating_sub(drop_bins).max(backoff_floor).min(cap)
             }
         } else if power_mw > power_limit_mw {
             self.cap_holdoff_ticks = BOOST3_CAP_HOLDOFF_TICKS;
             self.ramp_up_div = 0;
             let over_mw = power_mw - power_limit_mw;
-            let drop_bins = ((over_mw / 3_000) as usize).clamp(2, 6);
+            let drop_bins = ((over_mw / drop_step) as usize).clamp(2, 6);
             cur.saturating_sub(drop_bins).max(backoff_floor).min(cap)
         } else if temp_c >= thermal_target_c {
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_SOFT_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
             cur.saturating_sub(2).max(backoff_floor).min(cap)
-        } else if power_mw > power_limit_mw.saturating_sub(4_000) && cur > floor {
-            // Proactive 1-bin soft brake within 4 W of the power cap to catch rising prefill bursts.
+        } else if power_mw > power_limit_mw.saturating_sub(bands.soft_brake_margin_mw)
+            && cur > floor
+        {
+            // Proactive 1-bin soft brake near the power cap to catch rising prefill bursts.
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_SOFT_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
             cur.saturating_sub(1).max(backoff_floor).min(cap)
         } else if cur > cap {
             cap
-        } else if power_mw > power_limit_mw.saturating_sub(18_000) {
-            // Hysteresis deadband (within 18 W of cap): hold steady without stepping up
+        } else if power_mw > power_limit_mw.saturating_sub(bands.deadband_margin_mw) {
+            // Hysteresis deadband near the cap: hold steady without stepping up
             // (including when `cur < floor`, so a below-floor point near the cap never jumps).
             self.cap_holdoff_ticks = self.cap_holdoff_ticks.max(BOOST3_DEADBAND_HOLDOFF_TICKS);
             self.ramp_up_div = 0;
@@ -1445,12 +1630,14 @@ impl Boost3Governor {
             } else {
                 let headroom = power_limit_mw - power_mw;
                 let ema_headroom = power_limit_mw.saturating_sub(self.ema_power_mw);
-                let step_up = if headroom >= 75_000 && ema_headroom >= 75_000 {
+                let step_up = if headroom >= bands.fast_ramp_headroom_mw
+                    && ema_headroom >= bands.fast_ramp_headroom_mw
+                {
                     // Decode / light load: crisp +2 bins per 25 ms tick.
                     self.ramp_up_div = 0;
                     2
-                } else if ema_headroom < 65_000 {
-                    // Sustained heavy prefill (EMA > cap - 65 W): damped +1 bin every 8 ticks (200 ms)
+                } else if ema_headroom < bands.heavy_ema_headroom_mw {
+                    // Sustained heavy prefill: damped +1 bin every 8 ticks (200 ms)
                     // so clocks hold calmly across GEMM<->attention pauses instead of slamming back to peak.
                     self.ramp_up_div = self.ramp_up_div.wrapping_add(1);
                     if self.ramp_up_div & 7 == 1 {
@@ -1662,6 +1849,407 @@ mod tests {
         assert!(!gp102_boost3_in_scope(0x1370_00a1, PCI_ID_GTX_1080_TI));
         assert!(!gp102_boost3_in_scope(0x1320_00a1, 0x1b00_10de));
         assert!(!gp102_boost3_in_scope(0x1340_00a1, 0x1b80_10de));
+        assert!(!gp102_boost3_in_scope(0x1340_00a1, PCI_ID_TESLA_P4));
+    }
+
+    #[test]
+    fn gp104_tesla_p4_scope_envelope_ina3221_and_low_tdp_bands() {
+        // Scope guards: GP104 Tesla P4 only on arch 0x130 / impl 0x4 + 10de:1bb3.
+        assert!(gp104_boost3_in_scope(0x1340_00a1, PCI_ID_TESLA_P4));
+        assert!(gp10x_boost3_in_scope(0x1340_00a1, PCI_ID_TESLA_P4));
+        assert!(gp10x_boost3_in_scope(0x1320_00a1, PCI_ID_TESLA_P40));
+        assert!(!gp104_boost3_in_scope(0x1320_00a1, PCI_ID_TESLA_P4));
+        assert!(!gp104_boost3_in_scope(0x1340_00a1, 0x1b80_10de));
+        assert!(!gp10x_boost3_in_scope(0x1340_00a1, 0x1b80_10de));
+        assert!(!gp10x_boost3_in_scope(0x1400_00a1, 0x1db4_10de));
+
+        // Board-scoped power envelope: Tesla P4 accepts 60..=75 W, refuses inverted/OOB/unknown IDs.
+        assert_eq!(
+            power_envelope_mw_for_pci_id(PCI_ID_TESLA_P4, 60_000, 75_000, 75_000),
+            Some((60_000, 75_000, 75_000))
+        );
+        for (min, rated, max) in [
+            (59_000, 75_000, 75_000),
+            (60_000, 75_000, 80_000),
+            (76_000, 76_000, 76_000),
+            (70_000, 65_000, 75_000),
+            (60_000, 75_000, 70_000),
+        ] {
+            assert_eq!(
+                power_envelope_mw_for_pci_id(PCI_ID_TESLA_P4, min, rated, max),
+                None
+            );
+        }
+        assert_eq!(
+            power_envelope_mw_for_pci_id(PCI_ID_GTX_1080_TI, 125_000, 250_000, 300_000),
+            Some((125_000, 250_000, 300_000))
+        );
+        assert_eq!(
+            power_envelope_mw_for_pci_id(PCI_ID_TESLA_P40, 125_000, 250_000, 250_000),
+            Some((125_000, 250_000, 250_000))
+        );
+        assert_eq!(
+            power_envelope_mw_for_pci_id(0x1b80_10de, 125_000, 180_000, 216_000),
+            None
+        );
+        assert_eq!(
+            resolve_power_limit_mw(
+                GP104_TESLA_P4_MIN_POWER_LIMIT_MW,
+                GP104_TESLA_P4_RATED_POWER_MW,
+                GP104_TESLA_P4_MAX_POWER_LIMIT_MW,
+                0,
+            ),
+            Ok(75_000)
+        );
+        assert_eq!(
+            resolve_power_limit_mw(
+                GP104_TESLA_P4_MIN_POWER_LIMIT_MW,
+                GP104_TESLA_P4_RATED_POWER_MW,
+                GP104_TESLA_P4_MAX_POWER_LIMIT_MW,
+                65_000,
+            ),
+            Ok(65_000)
+        );
+        for bad_pl in [59_000u32, 80_000] {
+            assert_eq!(
+                resolve_power_limit_mw(
+                    GP104_TESLA_P4_MIN_POWER_LIMIT_MW,
+                    GP104_TESLA_P4_RATED_POWER_MW,
+                    GP104_TESLA_P4_MAX_POWER_LIMIT_MW,
+                    bad_pl,
+                ),
+                Err(bad_pl)
+            );
+        }
+
+        // Tesla P4 INA3221: port 2 (DCB+0x04 primary), 7-bit addr 0x40, CH0-only (INPUT_PEX12V 5 mOhm)
+        // so downstream CH1 (NVVDD) / CH2 (FBVDDQ) are never double-counted; +3 W fixed PEX3V3 rail.
+        assert_eq!(GP104_TESLA_P4_INA3221.validated_channels(), Ok((0x1, 1)));
+        let mut i2c_buf = std::vec![0u8; PMGR_I2C_DEVICE_BYTES];
+        serialize_pmgr_i2c_device_group(GP104_TESLA_P4_INA3221, &mut i2c_buf).unwrap();
+        assert_eq!(i2c_buf[0x10], 0x4e);
+        assert_eq!(le::idx::u16(&i2c_buf, 0x16), 0x80); // 7-bit 0x40 << 1
+        assert_eq!(le::idx::u32(&i2c_buf, 0x18), 0x0000_0c28);
+        assert_eq!(le::idx::u32(&i2c_buf, 0x1c), 2); // physical PMGR I2C port 2
+        let mut dev_buf = std::vec![0u8; PMGR_PWR_DEVICE_BYTES];
+        serialize_pmgr_pwr_device_group(GP104_TESLA_P4_INA3221, &mut dev_buf).unwrap();
+        assert_eq!(le::idx::u16(&dev_buf, 0x20 + 0x10), 0x0500); // CH0 = 5.0 mOhm
+        assert_eq!(le::idx::u16(&dev_buf, 0x20 + 0x12), 0); // CH1 disabled
+        assert_eq!(le::idx::u16(&dev_buf, 0x20 + 0x14), 0); // CH2 disabled
+        let mut ch_buf = std::vec![0u8; PMGR_PWR_CHANNEL_BYTES];
+        serialize_pmgr_pwr_channel_group(GP104_TESLA_P4_INA3221, &mut ch_buf).unwrap();
+        assert_eq!(le::idx::u32(&ch_buf, 0x04), 1);
+        assert_eq!(le::idx::u32(&ch_buf, 0x08), 0x1);
+        let mut req_buf = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+        init_pmgr_channel_status_request(GP104_TESLA_P4_INA3221, &mut req_buf).unwrap();
+        assert_eq!(le::idx::u32(&req_buf, 0x08), 0x1);
+        let mut status = std::vec![0u8; PMGR_PWR_CHANNEL_STATUS_BYTES];
+        // CH0 INPUT_PEX12V = 21.81 W @ 12.1 V; CH1/CH2 downstream rails are ignored.
+        le::idx::put_u32(&mut status, 0x10 + 0x0c, 21_810);
+        le::idx::put_u32(&mut status, 0x10 + 0x14, 12_100_000);
+        le::idx::put_u32(&mut status, 0x10 + 0x60 + 0x0c, 18_000);
+        let pex12v_mw = parse_pmgr_channel_status_mw(GP104_TESLA_P4_INA3221, &status).unwrap();
+        assert_eq!(tesla_p4_total_power_mw(pex12v_mw), 24_810);
+        assert_eq!(tesla_p4_total_power_mw(u32::MAX), u32::MAX);
+
+        // Board classification, band selection, and 75 W / 60 W Tesla P4 governor dynamics.
+        assert_eq!(
+            Boost3Board::for_pci_id(PCI_ID_TESLA_P4),
+            Some(Boost3Board::TeslaP4)
+        );
+        assert_eq!(
+            Boost3Board::for_pci_id(PCI_ID_GTX_1080_TI),
+            Some(Boost3Board::Gp102)
+        );
+        assert_eq!(
+            Boost3Board::for_pci_id(PCI_ID_TESLA_P40),
+            Some(Boost3Board::Gp102)
+        );
+        assert_eq!(Boost3Board::for_pci_id(0x1b80_10de), None);
+        let p4_bands = Boost3PowerBands::for_pci_id(PCI_ID_TESLA_P4).unwrap();
+        assert_eq!(p4_bands, Boost3PowerBands::TESLA_P4);
+        assert_eq!(
+            Boost3PowerBands::for_pci_id(PCI_ID_GTX_1080_TI),
+            Some(Boost3PowerBands::GP102)
+        );
+        assert_eq!(
+            Boost3PowerBands::for_pci_id(PCI_ID_TESLA_P40),
+            Some(Boost3PowerBands::GP102)
+        );
+        assert_eq!(Boost3PowerBands::for_pci_id(0x1b80_10de), None);
+
+        let mut gov = Boost3Governor::new();
+        gov.reset_at(10);
+        // Light load (25 W vs 75 W cap -> 50 W headroom >= 20 W): crisp +2 bins/tick.
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(55),
+                Some(25_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            12
+        );
+        // Deadband (71 W > 75 - 5 W): holds steady at 12 without stepping up.
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(65),
+                Some(71_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            12
+        );
+        // Soft brake (74 W > 75 - 2 W): proactive -1 bin to 11.
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(68),
+                Some(74_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            11
+        );
+        // Moderate overshoot (78 W -> +3 W / 1 W step = 3 bins): drops to 8.
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(70),
+                Some(78_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            8
+        );
+        // Severe overshoot (> 75 + 15 W) above rated snaps back to rated (10); at/below rated trims 4..=8 bins.
+        gov.rebase(25);
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(72),
+                Some(91_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            10
+        );
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(72),
+                Some(91_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            2
+        );
+        // Exact 20 W headroom boundary (55 W vs 75 W cap): still takes crisp +2 bins/tick.
+        let mut exact20 = Boost3Governor::new();
+        exact20.reset_at(10);
+        assert_eq!(
+            exact20
+                .step_with_floor_and_bands(
+                    Some(60),
+                    Some(55_000),
+                    Boost3FaultKind::None,
+                    40,
+                    10,
+                    0,
+                    39,
+                    75_000,
+                    84,
+                    false,
+                    p4_bands,
+                )
+                .target_idx,
+            12
+        );
+        // Exact 15 W headroom boundary (60 W vs 75 W cap): medium +1 bin / 2 ticks (not heavy 1/8).
+        let mut exact15 = Boost3Governor::new();
+        exact15.reset_at(10);
+        let e15_steps: std::vec::Vec<usize> = (0..3)
+            .map(|_| {
+                exact15
+                    .step_with_floor_and_bands(
+                        Some(60),
+                        Some(60_000),
+                        Boost3FaultKind::None,
+                        40,
+                        10,
+                        0,
+                        39,
+                        75_000,
+                        84,
+                        false,
+                        p4_bands,
+                    )
+                    .target_idx
+            })
+            .collect();
+        assert_eq!(e15_steps, [11, 11, 12]);
+        // Medium headroom (58 W vs 75 W cap -> 17 W headroom, EMA >= 15 W): +1 bin every 2 ticks.
+        let mut med = Boost3Governor::new();
+        med.reset_at(10);
+        let t1 = med
+            .step_with_floor_and_bands(
+                Some(60),
+                Some(58_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx;
+        let t2 = med
+            .step_with_floor_and_bands(
+                Some(60),
+                Some(58_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx;
+        assert_eq!((t1, t2), (11, 11));
+        // Heavy load EMA damping (65 W vs 75 W cap -> EMA headroom 10 W < 15 W): +1 bin / 8 ticks.
+        let mut heavy = Boost3Governor::new();
+        heavy.reset_at(10);
+        let mut steps = std::vec::Vec::new();
+        for _ in 0..9 {
+            steps.push(
+                heavy
+                    .step_with_floor_and_bands(
+                        Some(65),
+                        Some(65_000),
+                        Boost3FaultKind::None,
+                        40,
+                        10,
+                        0,
+                        39,
+                        75_000,
+                        84,
+                        false,
+                        p4_bands,
+                    )
+                    .target_idx,
+            );
+        }
+        assert_eq!(steps, [11, 11, 11, 11, 11, 11, 11, 11, 12]);
+        // 60 W user power-cap dynamics: 57 W inside 5 W deadband holds; 62 W trims by 2 bins.
+        let mut pl60 = Boost3Governor::new();
+        pl60.reset_at(10);
+        assert_eq!(
+            pl60.step_with_floor_and_bands(
+                Some(60),
+                Some(57_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                60_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            10
+        );
+        assert_eq!(
+            pl60.step_with_floor_and_bands(
+                Some(60),
+                Some(62_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                60_000,
+                84,
+                false,
+                p4_bands,
+            )
+            .target_idx,
+            8
+        );
+        // Defensive zero drop_step_mw must never divide by zero.
+        let zero_step = Boost3PowerBands {
+            drop_step_mw: 0,
+            ..p4_bands
+        };
+        gov.reset_at(10);
+        assert_eq!(
+            gov.step_with_floor_and_bands(
+                Some(72),
+                Some(76_000),
+                Boost3FaultKind::None,
+                40,
+                10,
+                0,
+                39,
+                75_000,
+                84,
+                false,
+                zero_step,
+            )
+            .target_idx,
+            4
+        );
     }
 
     #[test]

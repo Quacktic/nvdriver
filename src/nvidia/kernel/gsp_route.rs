@@ -25034,6 +25034,22 @@ mod tests {
         end_rm_semsurf_callbacks(&mut node, rec.gpu, &mut rm_os);
         kcb.dispatch();
         assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), 1, "completed, without an error");
+
+        // The teardown took the object of the surface. The next close of a file frees the surface, and does not cancel a
+        // callback that is queued for it.
+        drop_semsurf_callbacks(&mut node, client, 0x104);
+        let waiter = SemSurfWaiter { callback_fn, ..mk_rm_waiter(9_000, 0) };
+        assert_eq!(node.classes.register_semsurf_waiter(&rec, waiter, &mut rm_os), status::OK);
+        // SAFETY: as for the same calls above.
+        unsafe {
+            nv_rs_test_fake_sem_memory(true, 6_000);
+            crate::rmapi_node::on_gsp_gpu_teardown(rec.gpu, true);
+            nv_rs_test_fake_sem_memory(false, 0);
+        }
+        node.close_full(&mut rm_os, &mut nv_rs_core::rmapi::channel::NoEngine, u64::MAX);
+        assert!(node.classes.find_semsurf(rec.id).is_none());
+        kcb.dispatch();
+        assert_eq!(SEM_WAITER_CALLS.swap(0, Ordering::AcqRel), LOST, "queued before the close, runs after it");
     }
 
     std::thread_local! {

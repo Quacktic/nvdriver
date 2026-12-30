@@ -7347,7 +7347,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let freed = self.server.close_owner(owner, &mut bound);
+        self.classes.reap_semsurfs(os, engine);
+        freed
     }
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
