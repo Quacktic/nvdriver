@@ -44,6 +44,14 @@ bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
+/* gp100_signed_gr, src/nvidia/kernel/gp100_signed_gr.rs: 0, or why the PMU firmware must not run again
+ * on this GP100: 1 a voltage register changed (holds for every GP100), 2 the firmware did not work as
+ * expected, 3 a voltage register did not read, 4 the last stop did not put the card back. Nothing but
+ * loading the module again clears it. */
+u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *);
+/* 0, or an error with a log line for a GP100: -EIO when it has such a reason, -ESHUTDOWN with gp100_signed_gr=1 when
+ * the machine goes down. */
+int nv_rs_gp100_check_stopped(struct nv_rs_pci *);
 unsigned int nv_rs_gp100_events(void);
 unsigned long nv_rs_gp100_events_lock(void);
 void nv_rs_gp100_events_unlock(unsigned long flags);
@@ -148,6 +156,8 @@ void nv_rs_nvlink_hshub_log(u32 gpu_id, u32 peer_id, u32 link_mask, u32 cfg0, u3
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
+/* Post a signed-GR cancellation and wait until an in-flight signed start is quiescent. */
+void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
 const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);

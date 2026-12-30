@@ -989,6 +989,9 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
         M.runtime_active = false;
     return M.runtime_stop_bounded_ok;
 }
+void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner) {
+    (void)owner;
+}
 int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner) {
     assert(!mock_reading_status);
     (void)owner;

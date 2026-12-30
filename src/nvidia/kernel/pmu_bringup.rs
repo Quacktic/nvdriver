@@ -2987,7 +2987,7 @@ fn runtime_video_unload(regs: &mut LockedGpuRegisters, records: &[EngineRecord])
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-struct RegsGoldenIo<'a>(&'a mut LockedGpuRegisters);
+pub(crate) struct RegsGoldenIo<'a>(pub(crate) &'a mut LockedGpuRegisters);
 
 #[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::gpu::gr_golden::Io for RegsGoldenIo<'_> {

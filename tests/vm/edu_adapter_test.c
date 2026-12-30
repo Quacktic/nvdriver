@@ -44,6 +44,7 @@ void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
 void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
 void nv_rs_hwmon_worker_session_open(struct device *dev) { (void)dev; }
 void nv_rs_hwmon_worker_ready(struct device *dev) { (void)dev; }
+u32 nv_rs_gp100_stop_reason(struct nv_rs_pci *pci) { (void)pci; return 0; }
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);

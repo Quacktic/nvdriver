@@ -276,6 +276,17 @@ static void put_task_struct(struct task_struct *task)
     check_task_ref(task);
     ++task->puts;
 }
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return 0;
+}
+static int cancel_signed_gr_calls;
+static void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    cancel_signed_gr_calls++;
+}
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
 
@@ -315,7 +326,9 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
+    int before = cancel_signed_gr_calls;
     assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL));
+    assert(cancel_signed_gr_calls == before + 1);
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);

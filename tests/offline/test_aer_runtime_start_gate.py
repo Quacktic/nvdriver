@@ -1,4 +1,5 @@
-"""Offline C-compile unit test for the AER recovery gate in nv_rs_gpu_owner_runtime_start()."""
+"""Offline C-compile unit test for the AER recovery gate in nv_rs_gpu_owner_runtime_start()
+and the signed-GR quiesce helper."""
 
 from __future__ import annotations
 
@@ -121,6 +122,7 @@ static bool restore_saw_started;
 static bool set_aer_on_power_get;
 static bool set_aer_on_runtime_lock;
 static bool set_aer_on_runtime_ready;
+static bool set_aer_on_clear;
 static bool pm_lost_latched;
 static bool set_aer_on_pm_lost_verify;
 static struct nv_rs_gpu_owner *aer_hook_owner;
@@ -138,6 +140,8 @@ static void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bo
 struct device;
 static struct device *nv_rs_pci_device(struct nv_rs_pci *p) { (void)p; return NULL; }
 static void nv_rs_hwmon_worker_stop(struct device *dev) { (void)dev; }
+#define dev_warn(dev, ...) ((void)(dev))
+static void msleep(unsigned int ms) { (void)ms; }
 
 static void mutex_lock(struct mutex *m)
 {
@@ -248,6 +252,33 @@ static void nv_rs_pci_power_put(struct nv_rs_pci *pci)
     power_put_calls++;
 }
 
+static int gp100_stopped;
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return gp100_stopped; }
+static int signed_gr_clear_calls;
+static int signed_gr_cancel_calls;
+static int signed_gr_active_polls;
+static void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_cancel_calls++;
+}
+static bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    if (signed_gr_active_polls <= 0)
+        return false;
+    signed_gr_active_polls--;
+    return signed_gr_active_polls > 0;
+}
+static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_clear_calls++;
+    if (set_aer_on_clear && aer_hook_owner) {
+        set_aer_on_clear = false;
+        nv_rs_gpu_owner_set_aer_recovering(aer_hook_owner, true);
+    }
+}
 static bool nv_rs_pci_is_suspended(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resume_caller(struct nv_rs_pci *pci) { (void)pci; return false; }
 static bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci) { (void)pci; return false; }
@@ -318,6 +349,10 @@ static void reset_counters(void)
     set_aer_on_power_get = false;
     set_aer_on_runtime_lock = false;
     set_aer_on_runtime_ready = false;
+    set_aer_on_clear = false;
+    signed_gr_clear_calls = 0;
+    signed_gr_cancel_calls = 0;
+    signed_gr_active_polls = 0;
     aer_hook_owner = NULL;
     for (int i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
         nv_rs_runtime_owners[i] = NULL;
@@ -411,6 +446,7 @@ int main(void)
     assert(owner.worker_state == NV_RS_WORKER_STARTED);
     assert(owner.runtime_bar1_restoring == 0);
     assert(wake_restore_calls == 1);
+    assert(signed_gr_clear_calls >= 1);
 
     /* 5b. Concurrent starter seeing runtime_bar1_restoring > 0 waits outside
      *     runtime_lock until restoration completes before returning success. */
@@ -437,6 +473,39 @@ int main(void)
     assert(owner.worker_state == NV_RS_WORKER_STARTED && pci.aer_recovering);
     assert(!owner.runtime_lock.locked);
     assert(restore_calls == 0);
+
+    /* 7b. AER recovery starts before the fresh-start cancellation is cleared.
+     *     The clear must not erase that stop request: startup re-posts the
+     *     cancellation and returns -EAGAIN without spawning a worker. */
+    reset_counters();
+    test_gpu_id = 0x44u;
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    aer_hook_owner = &owner;
+    set_aer_on_clear = true;
+    assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
+    assert(signed_gr_clear_calls == 1);
+    assert(signed_gr_cancel_calls == 1);
+    assert(owner.aer_recovering);
+    assert(owner.runtime_starting == 0);
+    assert(kthread_create_calls == 0);
+    assert(pci_get_calls == 1 && pci_put_calls == 1);
+    assert(power_get_calls == 1 && power_put_calls == 1);
+    assert(!owner.runtime_lock.locked);
+
+    /* 7c. Shutdown quiesce posts cancellation and waits for an active signed
+     *     start and its starter. Unrelated startup keeps the bounded stop: with
+     *     signed-GR inactive it returns without waiting on runtime_starting. */
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    signed_gr_active_polls = 4;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 1);
+    assert(signed_gr_active_polls == 0);
+    reset_counters();
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci };
+    owner.runtime_starting = 1;
+    nv_rs_gpu_owner_quiesce_signed_gr(&owner);
+    assert(signed_gr_cancel_calls == 1);
 
     /* 6. If AER starts during the unlocked PM-lost verification window, startup
      *    rechecks aer_recovering after reacquiring runtime_lock and returns -EAGAIN. */
@@ -491,6 +560,18 @@ int main(void)
         assert(pci_get_calls == 1 && pci_put_calls == 1);
         assert(power_get_calls == 1 && power_put_calls == 1);
     }
+    /* 9. A GP100 whose signed firmware must not run again is refused before
+     *    the runtime-PM reference, also while a session still runs on it. */
+    gp100_stopped = -EIO;
+    for (int started = 0; started < 2; started++) {
+        reset_counters();
+        owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &pci, .runtime_started = started };
+        assert(nv_rs_gpu_owner_runtime_start(&owner) == -EIO);
+        assert(pci_get_calls == 1 && pci_put_calls == 1);
+        assert(power_get_calls == 0 && power_put_calls == 0);
+        assert(kthread_create_calls == 0);
+        assert(!owner.runtime_lock.locked);
+    }
     return 0;
 }
 """
@@ -507,6 +588,7 @@ class AerRuntimeStartGateTests(unittest.TestCase):
             owner.function("bool nv_rs_gpu_owner_aer_recovering("),
             owner.function("int nv_rs_gpu_owner_runtime_start("),
             owner.function("const char *nv_rs_gpu_owner_worker_state("),
+            owner.function("void nv_rs_gpu_owner_quiesce_signed_gr("),
             CHECKS,
         ))
         with compiled_c_harness("aer_runtime_start_gate", src_text, ("-std=c11",)) as binary:

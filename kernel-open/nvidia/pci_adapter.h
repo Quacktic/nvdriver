@@ -87,6 +87,15 @@ bool nv_rs_pci_clear_suspend_dma_revoked(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *pci);
 void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *pci, bool recovering);
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci);
+/* Signed GP100 GR start admission, synchronized with p->access. A stop request posted
+ * by a bounded shutdown/AER stop refuses a new start and every later firmware step
+ * before it writes; an active start is reported until its cleanup returns. */
+void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci);
+void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci);
+int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *pci);
+int nv_rs_pci_signed_gr_step(struct nv_rs_pci *pci);
+void nv_rs_pci_signed_gr_end(struct nv_rs_pci *pci);
+bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *pci);
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
 void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.

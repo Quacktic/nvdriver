@@ -159,6 +159,12 @@ pub struct Card {
     /// A video memory word that does not keep writes.
     pub stuck: Option<u64>,
     pub wrong: Wrong,
+    /// A stop request before this step's writes, for the shutdown/AER gate.
+    pub stop_at: Option<Stage>,
+    /// How often the host was told a voltage register changed, and whether it was while the
+    /// PMU's firmware still ran.
+    pub voltage_changes: u32,
+    pub voltage_changed_while_pmu_live: bool,
     /// How many ns the bus flush and FECS take to answer.
     pub answers_after: u64,
     answers_at: u64,
@@ -225,6 +231,9 @@ impl Card {
             main_image: 0x15_c600,
             stuck: None,
             wrong: Wrong::Nothing,
+            stop_at: None,
+            voltage_changes: 0,
+            voltage_changed_while_pmu_live: false,
             answers_after: 0,
             answers_at: 0,
             blip: None,
@@ -626,6 +635,17 @@ impl Host for Card {
     }
     fn note(&mut self, code: u32, value: u32) {
         self.notes.push((code, value));
+    }
+    fn before_step(&mut self, stage: Stage) -> Result<(), Error> {
+        if self.stop_at == Some(stage) {
+            Err(Error::Stopped)
+        } else {
+            Ok(())
+        }
+    }
+    fn voltage_changed(&mut self) {
+        self.voltage_changes += 1;
+        self.voltage_changed_while_pmu_live |= self.pmu_live;
     }
 }
 

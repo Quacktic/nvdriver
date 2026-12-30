@@ -1,10 +1,11 @@
 //! Opt-in start of a GP100's graphics engine with signed firmware (module parameter
 //! `gp100_signed_gr`, default 0).
 //!
-//! The pre-GSP path asks FECS for a context size without ever starting it. What starts it is
-//! `nv_rs_core::gpu::gp100_secure_boot`: the high-secure ACR on the PMU protects a region of video
-//! memory that holds the firmware of FECS, GPCCS and the PMU, and the PMU's loads the other two out
-//! of it. So far this module only gets that firmware together ([`request`]) and checks it.
+//! The pre-GSP path asks FECS for a context size without ever starting it. With the parameter on,
+//! [`start`] runs `nv_rs_core::gpu::gp100_secure_boot`: the high-secure ACR on the PMU protects a
+//! region of video memory that holds the firmware of FECS, GPCCS and the PMU, and the PMU's loads the
+//! other two out of it. [`retire`] releases that region again, without which no other driver can
+//! start the card.
 //!
 //! The firmware is that of driver 580.178.04 in `gp100.fw` ([`Records`]). Two files come from
 //! linux-firmware's `nvidia/gp100`: the ACR's bootloader and its unload image, which releases the
@@ -13,23 +14,54 @@ use crate::{
     devinit_bringup::HeapBuf,
     firmware_pack::{FirmwareFile, LoadedPack},
     ga10x_gsp::Heap,
+    gpu::{GpuLease, LockedGpuRegisters},
+    gpu_registry::MAX_GPUS,
+    pmu_bringup::RegsGoldenIo,
 };
-use core::ffi::{c_void, CStr};
+use core::{
+    ffi::{c_void, CStr},
+    mem::MaybeUninit,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use nv_rs_core::gpu::{
     firmware_pack::Pack,
     firmware_unpack::{self, Workspace},
     gp100_acr::{AcrFirmware, LoadRecords},
-    gp100_gr_init,
+    gp100_gr_init, gp100_inforom,
+    gp100_secure_boot::{
+        self as secure_boot,
+        firmware::{boot_vector, PmuFirmware},
+        graphics::ContextSizes,
+        memory::{AcrImage, Images, Layout, REGION_BYTES, TABLE_BYTES},
+        pmu::debug_mode,
+        Error, Host, Session, Stage,
+    },
     gr_netlist::{self, Netlist},
-    wpr_blob,
+    pmu_fbq::Transport,
+    vbios_devinit::{parse_inforom_pbl_entries_with_checksum, PblEntries},
+    wpr_blob::{self, Composed, Gp100Inputs, Placed},
 };
 use nv_rs_core::le::idx;
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
+    fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
+    fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_signed_gr_step(pci: *mut c_void) -> i32;
+    fn nv_rs_pci_signed_gr_end(pci: *mut c_void);
+    fn nv_rs_pci_bdf(
+        pci: *mut c_void,
+        domain: *mut u16,
+        bus: *mut u8,
+        device: *mut u8,
+        function: *mut u8,
+    ) -> bool;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut c_void, what: *const u8, err: i32);
     fn nv_rs_boot_input_sha256(buffer: *const c_void, bytes: usize, out: *mut [u8; 32]) -> i32;
+    fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_os_schedule_tick();
 }
 
 /// What failed before the signed start wrote a register, a [`Prepare`] value, then the errno.
@@ -43,14 +75,26 @@ const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 enum Prepare {
     /// PGRAPH's register list in the netlist is missing, or names other registers.
     NonContextList = 7,
+    RegionImage = 8,
     LoadFirmware = 9,
+    LoadImage = 10,
     UnloadFirmware = 11,
+    PageTables = 12,
+    /// The PMU's debug fuse, or its configuration word.
+    DebugFuse = 13,
+    /// The region has no place in this much video memory.
+    VideoMemory = 14,
     /// `gp100.fw` is missing or no container, or an older one without the graphics records.
     Pack = 15,
     AcrRecords = 16,
     Netlist = 17,
+    PmuFirmware = 18,
+    /// The list of retired pages does not read, or one of them is where the region goes.
+    RetiredPages = 19,
     /// A record of `gp100.fw` differs from its SHA-256, or the SHA-256 could not be computed.
     Checksum = 20,
+    /// `p100_hbm_ndiv` asks for another memory clock.
+    MemoryClock = 21,
     BootloaderFile = 0x100,
     UnloadFile = 0x101,
 }
@@ -80,6 +124,78 @@ const NETLIST_BYTES: usize = 0x2_0000;
 const REGION_RECORD_BYTES: usize = 0x4_0000;
 /// The netlist region `sw_non_ctx_load`.
 const REGION_NONCTX: u32 = 6;
+const PMU_HWCFG: u32 = 0x10_a108;
+
+impl Host for LockedGpuRegisters {
+    fn delay_us(&mut self, microseconds: u32) {
+        // SAFETY: a bounded busy wait without arguments that could be invalid.
+        unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+    fn monotonic_ns(&mut self) -> u64 {
+        crate::clock::LinuxClock.monotonic_ns()
+    }
+    fn tick(&mut self) {
+        // SAFETY: the register lock is a mutex taken in process context, so its holder may sleep.
+        unsafe { nv_rs_os_schedule_tick() };
+    }
+    fn note(&mut self, code: u32, value: u32) {
+        // SAFETY: the token of the PCI function whose registers this guard holds locked.
+        unsafe { nv_rs_bringup_note(self.pci_token(), code, value) };
+    }
+    fn before_step(&mut self, _stage: Stage) -> Result<(), Error> {
+        step_gate(self.pci_token())
+    }
+    fn voltage_changed(&mut self) {
+        publish_voltage_change(self.pci_token());
+    }
+}
+
+/// Why this card may not take another firmware step: removed card, its own stop request, or a
+/// stop that holds for every P100. `Ok` when it may.
+fn step_gate(pci: *mut c_void) -> Result<(), Error> {
+    // SAFETY: token of the adapter this guard holds.
+    match unsafe { nv_rs_pci_signed_gr_step(pci) } {
+        0 if STOPS.reason(card(pci)) == 0 => Ok(()),
+        0 => Err(Error::Stopped),
+        error => Err(step_error(error)),
+    }
+}
+
+/// Stops every P100 as soon as one card sees a voltage register change. The stop is
+/// published before that card's rollback, so another card refuses its next firmware step.
+fn publish_voltage_change(pci: *mut c_void) {
+    STOPS.add(card(pci), Stop::Voltage);
+}
+
+/// The error of a refused firmware step: removed card, or a stop request.
+fn step_error(status: i32) -> Error {
+    if status == -19 {
+        Error::Absent
+    } else {
+        Error::Stopped
+    }
+}
+
+/// Keeps the adapter's signed-start gate held from before any preparation write until
+/// the start and its rollback return, so shutdown sees an in-flight start as active.
+struct Active(*mut c_void);
+
+impl Active {
+    fn enter(pci: *mut c_void) -> Result<Self, i32> {
+        // SAFETY: token of the live adapter the caller holds.
+        match unsafe { nv_rs_pci_signed_gr_begin(pci) } {
+            0 => Ok(Self(pci)),
+            error => Err(error),
+        }
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        // SAFETY: `enter` succeeded for this token and the gate is released once.
+        unsafe { nv_rs_pci_signed_gr_end(self.0) };
+    }
+}
 
 /// The records of `gp100.fw` that are used decoded.
 struct Records {
@@ -261,6 +377,155 @@ fn log(pci: *mut c_void, what: &CStr, error: i32) {
     unsafe { nv_rs_legacy_fw_log(pci, what.as_ptr().cast(), error) };
 }
 
+/// The region outlives the driver when its unload fails. Bounds that do not read count as protected.
+fn log_protected(pci: *mut c_void) {
+    let what = c"gp100_signed_gr: a video memory region is, or may be, STILL PROTECTED; cut the machine's power before NVIDIA's driver is loaded";
+    log(pci, what, Error::Protected.errno());
+}
+
+/// A line for the log and its error number.
+type Line = (&'static CStr, i32);
+
+/// The reset that should have stopped the PMU failed. The lines about the voltage do not say
+/// whether the PMU was stopped, because this one does.
+const PMU_RUNS: Line = (
+    c"gp100_signed_gr: the PMU was NOT STOPPED, its firmware may still change the voltage; end every program and shut the machine down",
+    -5,
+);
+
+/// Why a card must not be started again before the module is loaded again. `gpu_owner.c` has a
+/// text for each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+enum Stop {
+    /// A voltage register changed. This stops every GP100: the firmware is the same on all.
+    Voltage = 1,
+    /// The firmware did not do what was expected of it.
+    Firmware = 2,
+    /// The voltage registers do not read, so nobody knows whether they changed.
+    Unreadable = 3,
+    /// A register was not put back, or the region was not released. The next start would take what
+    /// is there for the card's own value.
+    Restore = 4,
+}
+
+impl Stop {
+    fn of(session: &Session) -> Option<Self> {
+        if session.voltage_changed() {
+            Some(Self::Voltage)
+        } else if session.distrusted() {
+            Some(Self::Firmware)
+        } else if session.unreadable() {
+            Some(Self::Unreadable)
+        } else if session.needs_stop() {
+            Some(Self::Restore)
+        } else {
+            None
+        }
+    }
+}
+
+/// The stops since the module was loaded: 0, or a card and a [`Stop`]. Nothing takes one back.
+struct Stops([AtomicU64; MAX_GPUS]);
+
+static STOPS: Stops = Stops::new();
+
+impl Stops {
+    /// Stands for every card.
+    const EVERY: u32 = u32::MAX;
+
+    const fn new() -> Self {
+        Self([const { AtomicU64::new(0) }; MAX_GPUS])
+    }
+
+    fn add(&self, card: u32, stop: Stop) {
+        let every = stop == Stop::Voltage;
+        let card = if every { Self::EVERY } else { card };
+        let entry = u64::from(card) << 32 | stop as u64;
+        for slot in &self.0 {
+            match slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Acquire) {
+                Err(taken) if (taken >> 32) as u32 != card => {}
+                _ => return,
+            }
+        }
+        // No slot is left, so every card stops.
+        let entry = u64::from(Self::EVERY) << 32 | stop as u64;
+        self.0[0].store(entry, Ordering::Release);
+    }
+
+    /// 0, or the first [`Stop`] that holds for `card`.
+    fn reason(&self, card: u32) -> u32 {
+        self.0
+            .iter()
+            .map(|slot| slot.load(Ordering::Acquire))
+            .find(|&stop| stop != 0 && [card, Self::EVERY].contains(&((stop >> 32) as u32)))
+            .map_or(0, |stop| stop as u32)
+    }
+}
+
+/// The card's place in the machine, which stays the same when it is bound again, or
+/// [`Stops::EVERY`] when nobody knows the place.
+fn card(pci: *mut c_void) -> u32 {
+    let (mut domain, mut bus, mut device, mut function) = (0u16, 0u8, 0u8, 0u8);
+    // SAFETY: the token of an adapter the caller holds, and four locals.
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut device, &mut function) } {
+        return Stops::EVERY;
+    }
+    u32::from(domain) << 16 | u32::from(bus) << 8 | u32::from(device) << 3 | u32::from(function)
+}
+
+/// 0, or why this GP100 is not opened before the module is loaded again: a [`Stop`].
+///
+/// # Safety
+/// `pci` is the token of a live adapter.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gp100_stop_reason(pci: *mut c_void) -> u32 {
+    STOPS.reason(card(pci))
+}
+
+/// The end of a session that failed or was stopped. Only the session knows what the registers were,
+/// so what was not put back gets one more try here. A region that is still protected does too: the
+/// unload image does not run after a reset of GR that failed, and this call tries that reset again.
+#[inline(never)]
+fn finish<H: Host>(
+    pci: *mut c_void,
+    host: &mut H,
+    session: &mut Session,
+    unload: Option<AcrImage<'_>>,
+) {
+    if session.needs_stop() {
+        // The session says below what is left.
+        let _ = secure_boot::stop(host, session, unload);
+    }
+    if session.still_protected() {
+        log_protected(pci);
+    } else if session.needs_stop() {
+        let what = c"gp100_signed_gr: the card's registers were NOT PUT BACK, see bringup note 4c470360; cut the machine's power before another driver uses the card";
+        log(pci, what, -5);
+    }
+    if session.pmu_runs() {
+        log(pci, PMU_RUNS.0, PMU_RUNS.1);
+    }
+    refuse_if_stopped(pci, session);
+}
+
+/// Refuses every later open when the session says that the card must not be started again.
+fn refuse_if_stopped(pci: *mut c_void, session: &Session) {
+    if let Some(stop) = Stop::of(session) {
+        refuse(pci, stop);
+    }
+}
+
+fn refuse(pci: *mut c_void, stop: Stop) {
+    STOPS.add(card(pci), stop);
+    let what = if stop == Stop::Voltage {
+        c"gp100_signed_gr: STOPPED, every later open of a P100 is refused until the module is loaded again; look at the card first"
+    } else {
+        c"gp100_signed_gr: STOPPED, every later open of this card is refused until the module is loaded again; look at the card first"
+    };
+    log(pci, what, -5);
+}
+
 /// Notes and logs what failed before the signed start wrote a register.
 fn report(pci: *mut c_void, (step, error): Failed) -> i32 {
     // SAFETY: the callers pass the token of the adapter they hold.
@@ -292,6 +557,25 @@ fn report(pci: *mut c_void, (step, error): Failed) -> i32 {
         Prepare::UnloadFirmware => {
             c"gp100_signed_gr: nvidia/gp100/acr/ucode_unload.bin is not usable"
         }
+        Prepare::MemoryClock => {
+            c"gp100_signed_gr: not started, the signed firmware and another memory clock (p100_hbm_ndiv, p100_hbm_ndiv_map) were never tried together; leave one of them out"
+        }
+        Prepare::VideoMemory => {
+            c"gp100_signed_gr: not started, this much video memory has no place for the protected region"
+        }
+        Prepare::RetiredPages if error == -28 => {
+            c"gp100_signed_gr: not started, a retired page of this card is where the protected region goes"
+        }
+        Prepare::RetiredPages => {
+            c"gp100_signed_gr: not started, the list of retired pages does not read from the card's InfoROM"
+        }
+        Prepare::DebugFuse => c"gp100_signed_gr: not started, the PMU's registers do not read",
+        Prepare::RegionImage
+        | Prepare::LoadImage
+        | Prepare::PageTables
+        | Prepare::PmuFirmware => {
+            c"gp100_signed_gr: not started, an image for the protected region was not made, see bringup note 4c470301"
+        }
     };
     log(pci, what, error);
     error
@@ -299,14 +583,20 @@ fn report(pci: *mut c_void, (step, error): Failed) -> i32 {
 
 /// Requests every firmware file and checks what a start uses of them, so that a missing or damaged
 /// one fails the open before the card is set up. `pack` is the caller's `gp100.fw`, or the errno
-/// that kept it from loading, which the caller has logged.
+/// that kept it from loading, which the caller has logged. `hbm_ndiv` is what `p100_hbm_ndiv` asks
+/// for: anything but 0 is refused here, before the caller changes that clock.
 /// # Safety
 /// `pci` is the live adapter token of the calling owner, which is in sleepable process context
 /// without spinlocks held.
 pub(super) unsafe fn request(
     pci: *mut c_void,
     pack: Result<&LoadedPack, i32>,
+    hbm_ndiv: u8,
 ) -> Result<Firmware, i32> {
+    // Stock divergence SD-262.
+    if hbm_ndiv != 0 {
+        return Err(report(pci, (Prepare::MemoryClock, -22)));
+    }
     // SAFETY: the caller's contract.
     unsafe { collect(pci, pack) }.map_err(|failed| report(pci, failed))
 }
@@ -350,10 +640,404 @@ unsafe fn collect(pci: *mut c_void, pack: Result<&LoadedPack, i32>) -> Result<Fi
     Ok(firmware)
 }
 
-/// The files passed the checks, and the start goes on as without the parameter.
-pub(super) fn log_not_started(pci: *mut c_void) {
-    let what = c"gp100_signed_gr: every firmware file is there and passed its checks; this version does not start FECS and GPCCS yet";
-    log(pci, what, -95);
+/// FECS and GPCCS run, their context sizes are read, and the region is held until [`retire`].
+#[must_use = "the region stays protected until `retire`"]
+pub(super) struct SignedGr {
+    /// Bytes of FECS's main context image.
+    pub ctx_size: u32,
+    sizes: ContextSizes,
+    firmware: Firmware,
+    unload_image: HeapBuf,
+    session: Heap<Session>,
+}
+
+impl SignedGr {
+    /// The one line of a start that worked. It says that CUDA does not run all the same.
+    pub(super) fn log_running(&self, pci: *mut c_void) {
+        let ContextSizes { main, zcull, pm } = self.sizes;
+        // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
+        unsafe { nv_rs_gp100_signed_gr_log(pci, main, zcull, pm) };
+    }
+}
+
+/// A default value, written in place: it is too large for the kernel's stack.
+#[inline(never)]
+fn on_heap<T: Default>() -> Option<Heap<T>> {
+    // SAFETY: `MaybeUninit` takes any bit pattern, and the storage becomes one of `T` only after
+    // the value was written.
+    unsafe {
+        let mut storage = Heap::<MaybeUninit<T>>::zeroed()?;
+        storage.get().as_mut_ptr().write(T::default());
+        Heap::from_raw(storage.into_raw().cast())
+    }
+}
+
+/// The InfoROM's list of retired pages, as stored and as read.
+struct PageList {
+    object: [u8; 1536],
+    entries: PblEntries,
+}
+
+/// The region's place in `vram_bytes` of video memory. There is only one, so the start is refused
+/// when a page of it is retired, with ECC or without. It is also refused when the list does not
+/// read: whether the memory is good would only show after the region is protected (stock divergence
+/// SD-262).
+#[inline(never)]
+fn place(vram_bytes: u64, rom: impl FnMut(u64) -> Option<u32>) -> Result<Layout, Failed> {
+    let layout = Layout::new(vram_bytes, &[]).ok_or((Prepare::VideoMemory, -28))?;
+    // SAFETY: all-zero is a valid `PageList`: integers only.
+    let list = unsafe { Heap::<PageList>::zeroed() };
+    let mut list = list.ok_or((Prepare::RetiredPages, -12))?;
+    let PageList { object, entries } = list.get();
+    let unreadable = (Prepare::RetiredPages, -5);
+    let bytes = match gp100_inforom::read_pbl_checked_presence(rom, object) {
+        gp100_inforom::BlockFsPblRead::FoundClean(bytes) => bytes,
+        gp100_inforom::BlockFsPblRead::FoundFallback(_)
+        | gp100_inforom::BlockFsPblRead::NotPresent
+        | gp100_inforom::BlockFsPblRead::Failed => return Err(unreadable),
+    };
+    let object = object.get(..bytes).ok_or(unreadable)?;
+    // Each block of the file system has a checksum, so nobody keeps that of the object up to date.
+    parse_inforom_pbl_entries_with_checksum(object, false, entries).map_err(|_| unreadable)?;
+    let with_ecc = entries.ecc_on.iter().take(entries.count);
+    let without = entries.ecc_off.iter().take(entries.count);
+    for &page in with_ecc.chain(without) {
+        let retired = [u64::from(page) << 12];
+        Layout::new(vram_bytes, &retired).ok_or((Prepare::RetiredPages, -28))?;
+    }
+    Ok(layout)
+}
+
+/// The buffers of one start. The WPR image leaves out the host's copies of the files.
+struct Buffers {
+    region: HeapBuf,
+    tables: HeapBuf,
+    load: HeapBuf,
+    unload: HeapBuf,
+}
+
+/// An empty description. A value of its size must not be moved in the kernel.
+#[inline(never)]
+fn empty_description() -> Option<Heap<Composed>> {
+    // SAFETY: only `Composed` is not all-zero valid, and every field of it is written here.
+    unsafe {
+        let mut storage = Heap::<MaybeUninit<Composed>>::zeroed()?;
+        let composed = storage.get().as_mut_ptr();
+        (&raw mut (*composed).total_bytes).write(0);
+        (&raw mut (*composed).count).write(0);
+        (&raw mut (*composed).request.logical_bytes).write(0);
+        (&raw mut (*composed).request.allocation_bytes).write(0);
+        (&raw mut (*composed).request.alignment).write(0);
+        (&raw mut (*composed).request.attributes).write([0, 0]);
+        for index in 0..wpr_blob::MAX_CLIENTS {
+            // hygiene-allow: without it the compiler may turn the loop into a call of `memset`.
+            let client: Option<Placed> = core::hint::black_box(None);
+            (&raw mut (*composed).clients[index]).write(client);
+        }
+        Heap::from_raw(storage.into_raw().cast())
+    }
+}
+
+/// The region: GPCCS, FECS and the PMU's firmware.
+#[inline(never)]
+fn region_image(
+    pack: &Pack<'_>,
+    layout: Layout,
+    debug: bool,
+    pmu_hwcfg: u32,
+) -> Result<HeapBuf, i32> {
+    let inputs = Gp100Inputs {
+        region_base: layout.wpr(),
+        pmu_debug_word: if debug { 1 << 20 } else { 0 },
+        pmu_hwcfg,
+    };
+    let scratch_bytes = wpr_blob::gp100_scratch_bytes(pack).map_err(|_| -22)?;
+    let mut scratch = HeapBuf::alloc(scratch_bytes).ok_or(-12)?;
+    let mut region = HeapBuf::alloc(REGION_BYTES as usize).ok_or(-12)?;
+    // SAFETY: all-zero is a valid `Workspace`, which says so itself.
+    let mut workspace = unsafe { Heap::<Workspace>::zeroed() }.ok_or(-12)?;
+    let mut composed = empty_description().ok_or(-12)?;
+    wpr_blob::compose_gp100_into(
+        pack,
+        &inputs,
+        workspace.get(),
+        scratch.as_mut_slice(),
+        region.as_mut_slice(),
+        composed.get(),
+    )
+    .map_err(|_| -22)?;
+    let composed = composed.as_ref();
+    if composed.count != 3 || composed.total_bytes > REGION_BYTES {
+        return Err(-27);
+    }
+    Ok(region)
+}
+
+/// The PMU's configuration word, with the size of its memories.
+fn pmu_hwcfg(host: &mut impl Host) -> Result<u32, i32> {
+    secure_boot::read(host, PMU_HWCFG).map_err(Error::errno)
+}
+
+#[inline(never)]
+fn prepare(
+    region: impl FnOnce() -> Result<HeapBuf, i32>,
+    layout: Layout,
+    debug: bool,
+    load: &AcrFirmware<'_>,
+    unload: &AcrFirmware<'_>,
+) -> Result<Buffers, Failed> {
+    let image = |step, bytes, fill: &dyn Fn(&mut [u8]) -> bool| {
+        let mut buffer = HeapBuf::alloc(bytes).ok_or((step, -12))?;
+        if fill(buffer.as_mut_slice()) {
+            Ok(buffer)
+        } else {
+            Err((step, -22))
+        }
+    };
+    Ok(Buffers {
+        region: region().map_err(|error| (Prepare::RegionImage, error))?,
+        tables: image(Prepare::PageTables, TABLE_BYTES, &|buffer| {
+            layout.page_tables(buffer).is_ok()
+        })?,
+        load: image(Prepare::LoadImage, load.image_size(), &|buffer| {
+            let (shadow, wpr) = (layout.shadow(), layout.wpr());
+            load.load_image_with_shadow(shadow, wpr, REGION_BYTES, debug, buffer)
+                .is_ok()
+        })?,
+        unload: image(Prepare::UnloadFirmware, unload.image_size(), &|buffer| {
+            unload.unload_image(debug, buffer).is_ok()
+        })?,
+    })
+}
+
+/// Starts FECS and GPCCS. On an error nothing is held: the falcons are stopped and the region is
+/// released again, or the log says that it is not. No channel may exist.
+#[inline(never)]
+pub(super) fn start(
+    guard: &mut LockedGpuRegisters,
+    firmware: Firmware,
+    pack: Option<&LoadedPack>,
+    vram_bytes: u64,
+) -> Result<SignedGr, i32> {
+    let pci = guard.pci_token();
+    // Another card, or an earlier session of this one, may have stopped it since this open began.
+    // SAFETY: the token of the adapter this guard holds.
+    match unsafe { nv_rs_gp100_check_stopped(pci) } {
+        0 => {}
+        error => return Err(error),
+    }
+    let _active = match Active::enter(pci) {
+        Ok(active) => active,
+        Err(error) => {
+            if error == Error::Stopped.errno() {
+                log(pci, c"gp100_signed_gr: not started, a stop was requested", error);
+            }
+            return Err(error);
+        }
+    };
+    #[cfg(test)]
+    if tests::start_works() {
+        return Ok(tests::running(firmware));
+    }
+    let failed = |failed: Failed| report(pci, failed);
+    let load = firmware.load_acr().map_err(failed)?;
+    let unload = firmware.unload_acr().map_err(failed)?;
+    let layout = place(vram_bytes, |address| guard.read(address as u32).ok()).map_err(failed)?;
+    let debug = debug_mode(guard).map_err(|error| failed((Prepare::DebugFuse, error.errno())))?;
+    let hwcfg = pmu_hwcfg(guard).map_err(|error| failed((Prepare::DebugFuse, error)))?;
+    let region = || {
+        let pack = pack.and_then(|pack| pack.pack().ok()).ok_or(-22)?;
+        region_image(&pack, layout, debug, hwcfg)
+    };
+    let buffers = prepare(region, layout, debug, &load, &unload).map_err(failed)?;
+    let boot_vector = boot_vector(buffers.region.as_slice())
+        .ok_or_else(|| failed((Prepare::PmuFirmware, -22)))?;
+    let no_memory = || failed((Prepare::PmuFirmware, -12));
+    let mut transport = on_heap::<Transport>().ok_or_else(no_memory)?;
+    let mut session = on_heap::<Session>().ok_or_else(no_memory)?;
+    let pmu = PmuFirmware {
+        boot_vector,
+        transport: transport.get(),
+    };
+    let images = Images {
+        region: buffers.region.as_slice(),
+        tables: buffers.tables.as_slice(),
+        load: AcrImage {
+            bytes: buffers.load.as_slice(),
+            firmware: &load,
+        },
+        unload: AcrImage {
+            bytes: buffers.unload.as_slice(),
+            firmware: &unload,
+        },
+    };
+    let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
+        // The topology it read is for the golden context, which nothing makes yet.
+        gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
+        Ok(())
+    });
+    // A stop posted during the last step must not report a running engine.
+    if started.is_ok() {
+        if let Err(error) = step_gate(pci) {
+            started = Err(error);
+        }
+    }
+    let unload = images.unload;
+    let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
+    Ok(SignedGr {
+        ctx_size: sizes.main,
+        sizes,
+        firmware,
+        unload_image: buffers.unload,
+        session,
+    })
+}
+
+/// Logs why the library's start failed. It has undone by then what it could.
+#[inline(never)]
+fn start_failed(
+    guard: &mut LockedGpuRegisters,
+    session: &mut Session,
+    unload: AcrImage<'_>,
+    error: Error,
+) -> i32 {
+    let pci = guard.pci_token();
+    let what = match error {
+        Error::Refused => {
+            c"gp100_signed_gr: this board refuses the signed ACR firmware (PMU mailbox 0x10)"
+        }
+        Error::Busy => {
+            c"gp100_signed_gr: not started, an earlier driver left a runlist or BAR1 in use; the card was left as it was, reboot the machine"
+        }
+        Error::Protected => {
+            c"gp100_signed_gr: not started, an earlier driver or start left a video memory region protected; cut the machine's power"
+        }
+        Error::Voltage => {
+            c"gp100_signed_gr: a voltage register CHANGED while the PMU firmware ran; shut the machine down; see bringup notes 4c470367 and 4c47037c"
+        }
+        Error::Unreadable => {
+            c"gp100_signed_gr: a voltage register did not read while the PMU firmware ran, see bringup notes 4c47037d and 4c47033x"
+        }
+        Error::PmuFirmware => {
+            c"gp100_signed_gr: the PMU firmware did not answer as expected, see bringup notes 4c47037x and 4c47038x"
+        }
+        Error::Stopped => c"gp100_signed_gr: not started, a stop was requested before the next firmware step",
+        _ => c"gp100_signed_gr: FECS and GPCCS did not start, see bringup notes 4c47033x",
+    };
+    log(pci, what, error.errno());
+    finish(pci, guard, session, Some(unload));
+    error.errno()
+}
+
+/// Compares the voltage while the card is in use, with the registers locked for a dozen reads. A
+/// change, or a register that does not read, stops the PMU's firmware and refuses every later open.
+/// What is open runs on, so that a program can end and the card can be released. A PMU that could
+/// not be stopped is tried again at each call, and the log says so once.
+/// # Safety
+/// Sleepable process context, and the caller holds no register guard.
+#[inline(never)]
+pub(super) unsafe fn check_in_use(lease: &GpuLease, gr: &mut SignedGr) {
+    // SAFETY: the caller's contract.
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        // Only for a card that is marked as removed, and a removal waits for this worker first.
+        return;
+    };
+    let session = gr.session.get();
+    let again = session.pmu_runs() && (session.distrusted() || session.unreadable());
+    let result = secure_boot::check_in_use(&mut guard, session);
+    let pci = guard.pci_token();
+    for (what, error) in lines_in_use(again, result, session.pmu_runs()).into_iter().flatten() {
+        log(pci, what, error);
+    }
+    if result.is_err() && !again {
+        refuse_if_stopped(pci, session);
+    }
+}
+
+/// What a check while the card is in use tells the log. `again`: an earlier one has found something
+/// and could not stop the PMU.
+fn lines_in_use(again: bool, result: Result<(), Error>, pmu_runs: bool) -> [Option<Line>; 2] {
+    let error = match result {
+        Ok(()) if again => return [Some((c"gp100_signed_gr: the PMU is stopped now", 0)), None],
+        Err(error) if !again => error,
+        _ => return [None, None],
+    };
+    let what = if error == Error::Voltage {
+        c"gp100_signed_gr: a voltage register CHANGED while the card was in use; end every program and shut the machine down"
+    } else {
+        c"gp100_signed_gr: a voltage register does not read any more; end every program on this card"
+    };
+    [Some((what, error.errno())), pmu_runs.then_some(PMU_RUNS)]
+}
+
+/// Stops the falcons and releases the region. The caller has stopped every channel. No error
+/// returns before the falcons are stopped.
+#[inline(never)]
+pub(super) fn retire(guard: &mut LockedGpuRegisters, gr: SignedGr) -> Result<(), i32> {
+    #[cfg(test)]
+    tests::retired();
+    let pci = guard.pci_token();
+    let SignedGr {
+        firmware,
+        unload_image,
+        mut session,
+        ..
+    } = gr;
+    let session = session.get();
+    // `start` has parsed the same bytes. Should they have changed, the falcons are stopped anyway.
+    let unload = firmware.unload_acr().ok();
+    if unload.is_none() {
+        let what = c"gp100_signed_gr: the unload firmware in memory is damaged";
+        log(pci, what, -22);
+    }
+    let unload = unload.as_ref().map(|firmware| AcrImage {
+        bytes: unload_image.as_slice(),
+        firmware,
+    });
+    release(pci, guard, session, unload)
+}
+
+/// The last part of [`retire`]. When the first try fails and the second one of [`finish`] leaves
+/// nothing behind, the release worked: the next open is as good as any other.
+#[inline(never)]
+fn release<H: Host>(
+    pci: *mut c_void,
+    host: &mut H,
+    session: &mut Session,
+    unload: Option<AcrImage<'_>>,
+) -> Result<(), i32> {
+    let result = secure_boot::stop(host, session, unload);
+    if let Err(error) = result {
+        let what = match error {
+            Error::Voltage => {
+                c"gp100_signed_gr: a voltage register CHANGED while the card was open; shut the machine down"
+            }
+            Error::Unreadable => {
+                c"gp100_signed_gr: a voltage register did not read when the card was released"
+            }
+            _ => c"gp100_signed_gr: the graphics engine was not released cleanly",
+        };
+        log(pci, what, error.errno());
+    }
+    finish(pci, host, session, unload);
+    match (result, Stop::of(session)) {
+        (Err(error), Some(_)) => Err(error.errno()),
+        (Err(_), None) => {
+            log(pci, c"gp100_signed_gr: the second try put everything back", 0);
+            Ok(())
+        }
+        (Ok(()), _) => Ok(()),
+    }
+}
+
+/// The registers cannot be locked, so [`retire`] cannot run: the region stays protected, and the
+/// PMU's firmware runs on with nobody to compare the voltage.
+pub(super) fn not_released(pci: *mut c_void, error: i32) {
+    let what = c"gp100_signed_gr: no access to the registers, the region was not released";
+    log(pci, what, error);
+    log_protected(pci);
+    log(pci, PMU_RUNS.0, PMU_RUNS.1);
+    refuse(pci, Stop::Restore);
 }
 
 #[cfg(test)]

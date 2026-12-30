@@ -1784,7 +1784,10 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 /* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): detach
  * modeset first (nvidia_modeset_remove), keep Bus Master enabled while the
  * bounded runtime-worker stop cleanly unloads any active GSP session, then
- * clear Bus Master Enable once the stop completes or its deadline expires. */
+ * clear Bus Master Enable once the stop completes or its deadline expires.
+ * The bounded stop posts the signed-GR cancellation before waiting on
+ * runtime_lock; if it gives up, quiesce any active signed start (which refuses
+ * every later firmware step before it writes) before Bus Master is cleared. */
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {
@@ -1794,6 +1797,7 @@ static void nv_rs_shutdown(struct pci_dev *pdev)
          * block_if_gpu_in_use = false (615.71.09 nv-pci.c:2739, 2985) */
         (void)nv_rs_modeset_unregister_gpu(nv_rs_pdev_gpu_id(pdev));
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 3000);
+        nv_rs_gpu_owner_quiesce_signed_gr(owner);
     }
     pci_clear_master(pdev);
     udelay(1);

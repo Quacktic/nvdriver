@@ -1244,6 +1244,38 @@ static void test_bar_mmio_and_config_access(void)
     nv_rs_pci_put(p);
 }
 
+static void test_signed_gr_gate(void)
+{
+    struct pci_dev pdev;
+    struct pci_bus bus;
+    struct nv_rs_pci *p = NULL;
+
+    reset_mock();
+    init_pdev(&pdev, &bus, false);
+    assert(nv_rs_pci_open(&pdev, &p) == 0);
+    assert(!nv_rs_pci_signed_gr_active(p));
+    assert(nv_rs_pci_signed_gr_step(p) == 0);
+    assert(nv_rs_pci_signed_gr_begin(p) == 0);
+    assert(nv_rs_pci_signed_gr_active(p));
+    assert(nv_rs_pci_signed_gr_begin(p) == -EBUSY);
+    assert(nv_rs_pci_signed_gr_step(p) == 0);
+    nv_rs_pci_cancel_signed_gr(p);
+    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+    nv_rs_pci_signed_gr_end(p);
+    assert(!nv_rs_pci_signed_gr_active(p));
+    assert(nv_rs_pci_signed_gr_begin(p) == -ESHUTDOWN);
+    assert(nv_rs_pci_signed_gr_step(p) == -ESHUTDOWN);
+    nv_rs_pci_clear_signed_gr_cancel(p);
+    assert(nv_rs_pci_signed_gr_begin(p) == 0);
+    nv_rs_pci_signed_gr_end(p);
+    pdev.disconnected = true;
+    assert(nv_rs_pci_signed_gr_begin(p) == -ENODEV);
+    assert(nv_rs_pci_signed_gr_step(p) == -ENODEV);
+    pdev.disconnected = false;
+    nv_rs_pci_put(p);
+    assert(mock_active_mutex_locks == 0);
+}
+
 static void test_retention_and_aer_recovery_hooks(void)
 {
     reset_mock();
@@ -1296,6 +1328,8 @@ int main(void)
     test_bar_mmio_and_config_access();
     assert(mock_active_mutex_locks == 0);
     test_retention_and_aer_recovery_hooks();
+    assert(mock_active_mutex_locks == 0);
+    test_signed_gr_gate();
     assert(mock_active_mutex_locks == 0);
     printf("pci_adapter_kernel: PASS\n");
     return 0;

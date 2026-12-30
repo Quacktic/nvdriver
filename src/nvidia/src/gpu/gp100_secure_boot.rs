@@ -168,6 +168,15 @@ pub trait Host: RegisterIo {
     /// Gives the CPU away until the next scheduler tick.
     fn tick(&mut self);
     fn note(&mut self, code: u32, value: u32);
+    /// Called before every firmware step writes. A host that coordinates with a
+    /// shutdown or AER stop refuses a step once that stop has been requested.
+    fn before_step(&mut self, _stage: Stage) -> Result<(), Error> {
+        Ok(())
+    }
+    /// Called as soon as a voltage register is seen to have changed, before the PMU is
+    /// reset or any rollback begins. A host that stops every card on such a change
+    /// publishes that stop here.
+    fn voltage_changed(&mut self) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +211,8 @@ pub enum Error {
     /// A voltage register did not read, twice in a row, and none that did had changed. The PMU was
     /// reset then, unless the card answers nothing at all.
     Unreadable,
+    /// A stop was requested while the start was between steps (shutdown or AER).
+    Stopped,
 }
 
 impl From<NvStatus> for Error {
@@ -249,6 +260,7 @@ impl Error {
             Self::Absent => -19,
             Self::Firmware | Self::Clock => -22,
             Self::PmuFirmware => -71,
+            Self::Stopped => -108,
             Self::Register(_)
             | Self::Fault
             | Self::Memory
@@ -352,7 +364,8 @@ fn answer<R: RegisterIo>(io: &mut R, register: u32) -> Result<Option<u32>, Error
     Ok(Some(value).filter(|value| !is_pri_fault_word(*value)))
 }
 
-fn read<R: RegisterIo>(io: &mut R, register: u32) -> Result<u32, Error> {
+/// The value of a register. A privilege error is an error, not a value.
+pub fn read<R: RegisterIo>(io: &mut R, register: u32) -> Result<u32, Error> {
     answer(io, register)?.ok_or(Error::Fault)
 }
 
@@ -453,7 +466,7 @@ fn step<H: Host, T>(
     run: impl FnOnce(&mut H) -> Result<T, Error>,
 ) -> Result<T, Error> {
     host.note(note::STAGE, stage as u32);
-    let result = run(host);
+    let result = host.before_step(stage).and_then(|()| run(host));
     if let Err(error) = &result {
         host.note(note::FAILED_STAGE, stage as u32);
         host.note(note::FAILED_ERROR, error.errno() as u32);
@@ -502,9 +515,18 @@ fn run<H: Host>(
     step(host, Stage::PmuFirmware, |host| {
         firmware::start(host, session, layout, &before, &mut pmu_firmware)
     })?;
-    step(host, Stage::Requests, |host| {
-        firmware::request_graphics(host, layout.surface(), &before, pmu_firmware.transport)
-    })?;
+    let requests = step(host, Stage::Requests, |host| {
+        firmware::request_graphics(
+            host,
+            layout.surface(),
+            &before,
+            &mut *pmu_firmware.transport,
+        )
+    });
+    if requests.is_err() {
+        pmu_firmware.transport.shut_down();
+    }
+    requests?;
     step(host, Stage::Falcons, |host| {
         let sizes = graphics::start_falcons(host, &before)?;
         voltage::check(host, &before)?;
@@ -568,6 +590,7 @@ pub fn start<H: Host>(
                 session.voltage_changed = true;
             }
             Error::Unreadable => session.unreadable = true,
+            Error::Stopped => {}
             _ if session.pmu_runs || error == Error::PmuFirmware => session.mark_failed(host),
             _ => {}
         }

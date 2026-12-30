@@ -269,8 +269,48 @@ MODULE_PARM_DESC(gp100_cold_fb, "Tesla P100 (10de:15f8) only, and only right aft
 unsigned int nv_rs_gp100_cold_fb(void) { return gp100_cold_fb; }
 static bool gp100_signed_gr;
 module_param(gp100_signed_gr, bool, 0400);
-MODULE_PARM_DESC(gp100_signed_gr, "Opt in to the signed graphics firmware of driver 580.178.04 on a Tesla P100 PCIe 16 GB (10de:15f8). This version only looks for the firmware files and checks them; it does not start FECS and GPCCS yet (default: 0)");
+MODULE_PARM_DESC(gp100_signed_gr, "Opt in to starting FECS and GPCCS on a Tesla P100 PCIe 16 GB (10de:15f8) with the signed firmware of driver 580.178.04. CUDA does not run with it yet (default: 0)");
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
+/* A reboot, a power off or a kexec has begun: no GP100 is opened any more, stock divergence SD-262. A sleep does not
+ * count: the machine runs again before its devices resume. */
+static bool nv_rs_going_down(void)
+{
+    return system_state == SYSTEM_HALT || system_state == SYSTEM_POWER_OFF || system_state == SYSTEM_RESTART;
+}
+
+/* Refuses the opens after a failure with the signed firmware (stock divergence SD-262). */
+int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+    const char *why;
+
+    /* 0x15f0 to 0x15ff are GP100 boards. */
+    if (!dev || (to_pci_dev(dev)->device & 0xfff0) != 0x15f0)
+        return 0;
+    /* Programs can still run then, after nv_rs_shutdown() too, and nobody would stop the firmware again. */
+    if (gp100_signed_gr && nv_rs_going_down()) {
+        dev_err_ratelimited(dev, "gp100_signed_gr: open REFUSED, the machine goes down\n");
+        return -ESHUTDOWN;
+    }
+    switch (nv_rs_gp100_stop_reason(pci)) {
+    case 0:
+        return 0;
+    case 1:
+        why = "a voltage register of a P100 changed while the PMU firmware ran";
+        break;
+    case 3:
+        why = "a voltage register of this card did not read while the PMU firmware ran";
+        break;
+    case 4:
+        why = "the last stop did not put this card's registers back, so cut the machine's power";
+        break;
+    default:
+        why = "the signed firmware of this card did not work as expected";
+        break;
+    }
+    dev_err_ratelimited(dev, "gp100_signed_gr: open REFUSED, %s; look at the card, then load the module again\n", why);
+    return -EIO;
+}
 static unsigned int gp100_events = 3;
 module_param(gp100_events, uint, 0444);
 MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
@@ -2081,6 +2121,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     pci = nv_rs_gpu_owner_pci_get(owner);
     if (!pci)
         return -ENODEV;
+    /* Also while a session runs: what is open stays open, nothing new gets in. */
+    err = nv_rs_gp100_check_stopped(pci);
+    if (err) {
+        nv_rs_pci_put(pci);
+        return err;
+    }
     err = nv_rs_pci_power_get(pci);
     if (err) {
         nv_rs_pci_put(pci);
@@ -2196,6 +2242,18 @@ retry_runtime_start:
                 return -EAGAIN;
             }
         }
+    }
+    /* A bounded stop may have posted a signed-start cancellation before timing
+     * out; this fresh worker is a new start. AER recovery posts that cancellation
+     * too, so recheck it after the clear and keep the stop request if recovery is
+     * active. */
+    nv_rs_pci_clear_signed_gr_cancel(pci);
+    if (nv_rs_gpu_owner_aer_recovering(owner)) {
+        nv_rs_pci_cancel_signed_gr(pci);
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EAGAIN;
     }
     atomic_inc(&owner->runtime_starting);
     smp_mb__after_atomic();
@@ -2436,6 +2494,10 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     if (wait_forever) {
         mutex_lock(&owner->runtime_lock);
     } else {
+        /* Post the stop request before waiting for runtime_lock: the starter holds
+         * that lock while the signed GR start runs, so a timeout must still make the
+         * start refuse every later firmware step before it writes. */
+        nv_rs_pci_cancel_signed_gr(owner->pci);
         deadline = jiffies + msecs_to_jiffies(timeout_ms);
         while (!mutex_trylock(&owner->runtime_lock)) {
             if (time_after_eq(jiffies, deadline)) {
@@ -2467,6 +2529,35 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
     return nv_rs_gpu_owner_runtime_stop_impl(owner, timeout_ms, false, NULL);
 }
 
+/* A bounded stop may return before the runtime worker has retired (the starter
+ * holds runtime_lock while the signed GR start runs). It has already posted the
+ * signed-start cancellation; wait until no signed start and no starter remain so
+ * shutdown never clears Bus Master while one can still reach a firmware step.
+ * Only a signed-GR start needs that wait: another GPU's startup keeps the
+ * bounded stop its deadline. */
+void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner)
+{
+    unsigned int waited_ms = 0;
+    bool signed_gr = false;
+
+    if (!owner || !owner->pci)
+        return;
+    nv_rs_pci_cancel_signed_gr(owner->pci);
+    for (;;) {
+        bool active = nv_rs_pci_signed_gr_active(owner->pci);
+
+        if (!active && !(signed_gr && atomic_read(&owner->runtime_starting) > 0))
+            break;
+        signed_gr |= active;
+        if (waited_ms && waited_ms % 10000 == 0)
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: signed GR start still active during shutdown after %ums\n",
+                     waited_ms);
+        msleep(10);
+        waited_ms += 10;
+    }
+}
+
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering)
 {
     if (!owner)
@@ -2474,6 +2565,8 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     nv_rs_pci_set_aer_recovering(owner->pci, recovering);
     if (recovering)
         nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
+    else
+        nv_rs_pci_clear_signed_gr_cancel(owner->pci);
 }
 
 bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner)
@@ -2543,6 +2636,15 @@ void nv_rs_legacy_no_compute_log(struct nv_rs_pci *pci, u32 fecs_cpuctl, int acr
     dev_warn(nv_rs_pci_device(pci),
              "CUDA does not run on this GPU yet: nvidia-smi can work, but creating a CUDA context fails or hangs, because the graphics controller FECS is not running and this driver does not start it (FECS CPUCTL 0x%08x, ACR %s)\n",
              fecs_cpuctl, acr);
+}
+/* Takes the place of the line that FECS and GPCCS are not started. */
+void nv_rs_gp100_signed_gr_log(struct nv_rs_pci *pci, u32 main_bytes, u32 zcull_bytes, u32 pm_bytes)
+{
+    if (!pci)
+        return;
+    dev_warn(nv_rs_pci_device(pci),
+             "gp100_signed_gr: FECS and GPCCS run, context bytes: main 0x%x, zcull 0x%x, pm 0x%x. CUDA does not run on GP100 yet: nvidia-smi can work, but this driver lets no channel run, so creating a CUDA context fails\n",
+             main_bytes, zcull_bytes, pm_bytes);
 }
 void nv_rs_open_trace(const char *where)
 {
@@ -2764,8 +2866,13 @@ static bool nv_rs_runtime_stop_pending(struct nv_rs_gpu_owner *owner)
 /* 0: a ready session can be reused. 1: first-open is needed. Otherwise an error. */
 static int nv_rs_open_admission(struct nv_rs_gpu_owner *owner)
 {
+    int err;
+
     if (smp_load_acquire(&owner->open_removing))
         return -ENODEV;
+    err = nv_rs_gp100_check_stopped(owner->pci);
+    if (err)
+        return err;
 
     /* If the background runtime worker already owns a live, ready session,
      * reuse it instead of re-entering first-open under misc_mtx (#57).

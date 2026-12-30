@@ -20,6 +20,7 @@ void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value);
 void nv_rs_gsp_falcon_stop_error(struct nv_rs_pci *pci, u32 status);
 void nv_rs_legacy_fw_log(struct nv_rs_pci *pci, const char *what, int err);
 void nv_rs_legacy_no_compute_log(struct nv_rs_pci *pci, u32 fecs_cpuctl, int acr_state, u32 acr_mailbox);
+void nv_rs_gp100_signed_gr_log(struct nv_rs_pci *pci, u32 main_bytes, u32 zcull_bytes, u32 pm_bytes);
 void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value);
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes);
 int nv_rs_firmware_request(struct nv_rs_pci *pci, const char *name, const u8 **data,

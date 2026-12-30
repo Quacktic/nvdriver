@@ -86,6 +86,9 @@ pub fn compare<H: Host>(host: &mut H, before: &Voltage) -> Result<(), (Error, Re
         return Ok(());
     }
     let changed = pairs().any(|(now, before)| now != before && *now != UNREADABLE);
+    if changed {
+        host.voltage_changed();
+    }
     let code = if changed {
         note::VOLTAGE_CHANGED
     } else {

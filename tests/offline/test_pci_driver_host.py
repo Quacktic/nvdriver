@@ -618,6 +618,9 @@ static int mock_worker_stop_bounded_calls = 0;
 static struct nv_rs_gpu_owner *mock_worker_stop_bounded_last_owner = NULL;
 static unsigned int mock_worker_stop_bounded_last_ms = 0;
 static int mock_worker_stop_bounded_seq = 0;
+static int mock_quiesce_signed_gr_calls = 0;
+static struct nv_rs_gpu_owner *mock_quiesce_signed_gr_last_owner = NULL;
+static int mock_quiesce_signed_gr_seq = 0;
 static bool mock_wait_diag_ok = true;
 
 int nv_rs_gpu_owner_queue_init(void) { return mock_queue_init_ret; }
@@ -693,6 +696,12 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *o, unsigned in
         mock_worker_stop_reenable_bm_pdev->pci_command |= PCI_COMMAND_MASTER;
     }
     return mock_worker_stop_ok;
+}
+void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *o)
+{
+    mock_quiesce_signed_gr_calls++;
+    mock_quiesce_signed_gr_last_owner = o;
+    mock_quiesce_signed_gr_seq = ++mock_event_seq;
 }
 void nv_rs_open_trace(const char *where) { (void)where; }
 int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *o, u64 *bytes)
@@ -1008,7 +1017,8 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_registered_driver->sriov_configure(&pdev, 0) == -EBUSY);
     pdev.vfs_assigned = 0;
 
-    /* Shutdown unregisters modeset, stops runtime worker (3000 ms), then clears bus master */
+    /* Shutdown unregisters modeset, stops runtime worker (3000 ms), quiesces any
+     * signed GR start (also after a bounded stop timeout), then clears bus master. */
     pdev.bus_master = true;
     mock_modeset_unreg_calls = 0;
     mock_modeset_unreg_seq = 0;
@@ -1016,6 +1026,9 @@ static void test_probe_sriov_remove_and_shutdown(void)
     mock_worker_stop_bounded_last_owner = NULL;
     mock_worker_stop_bounded_last_ms = 0;
     mock_worker_stop_bounded_seq = 0;
+    mock_quiesce_signed_gr_calls = 0;
+    mock_quiesce_signed_gr_last_owner = NULL;
+    mock_quiesce_signed_gr_seq = 0;
     mock_clear_master_calls = 0;
     mock_clear_master_seq = 0;
     mock_registered_driver->shutdown(&pdev);
@@ -1023,9 +1036,29 @@ static void test_probe_sriov_remove_and_shutdown(void)
     assert(mock_worker_stop_bounded_calls == 1 &&
            mock_worker_stop_bounded_last_owner == &mock_owner &&
            mock_worker_stop_bounded_last_ms == 3000u);
+    assert(mock_quiesce_signed_gr_calls == 1 &&
+           mock_quiesce_signed_gr_last_owner == &mock_owner);
     assert(!pdev.bus_master && mock_clear_master_calls == 1);
     assert(mock_modeset_unreg_seq < mock_worker_stop_bounded_seq);
-    assert(mock_worker_stop_bounded_seq < mock_clear_master_seq);
+    assert(mock_worker_stop_bounded_seq < mock_quiesce_signed_gr_seq);
+    assert(mock_quiesce_signed_gr_seq < mock_clear_master_seq);
+
+    /* A bounded stop that timed out still does not clear Bus Master before the
+     * signed-GR quiesce has run. */
+    pdev.bus_master = true;
+    mock_worker_stop_ok = false;
+    mock_worker_stop_bounded_calls = 0;
+    mock_worker_stop_bounded_seq = 0;
+    mock_quiesce_signed_gr_calls = 0;
+    mock_quiesce_signed_gr_seq = 0;
+    mock_clear_master_calls = 0;
+    mock_clear_master_seq = 0;
+    mock_registered_driver->shutdown(&pdev);
+    assert(mock_worker_stop_bounded_calls == 1 && mock_quiesce_signed_gr_calls == 1);
+    assert(!pdev.bus_master && mock_clear_master_calls == 1);
+    assert(mock_worker_stop_bounded_seq < mock_quiesce_signed_gr_seq);
+    assert(mock_quiesce_signed_gr_seq < mock_clear_master_seq);
+    mock_worker_stop_ok = true;
 
     /* Remove with unassigned VFs queues deferred disable work, drops asleep GPU, notes quiescence */
     mock_ga10x_is_asleep = true;

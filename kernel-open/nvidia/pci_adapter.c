@@ -265,6 +265,8 @@ struct nv_rs_pci {
     bool removed;
     bool suspend_dma_revoked;
     bool aer_recovering;
+    bool signed_gr_cancel;
+    bool signed_gr_active;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool retained_dma;
@@ -1858,6 +1860,61 @@ void nv_rs_pci_set_aer_recovering(struct nv_rs_pci *p, bool recovering)
 bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *p)
 {
     return p && smp_load_acquire(&p->aer_recovering);
+}
+void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->signed_gr_cancel, true);
+    mutex_unlock(&p->access);
+}
+void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->signed_gr_cancel, false);
+    mutex_unlock(&p->access);
+}
+int nv_rs_pci_signed_gr_step(struct nv_rs_pci *p)
+{
+    int error = 0;
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->signed_gr_cancel))
+        error = -ESHUTDOWN;
+    mutex_unlock(&p->access);
+    return error;
+}
+int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *p)
+{
+    int error = 0;
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p))
+        error = -ENODEV;
+    else if (READ_ONCE(p->signed_gr_cancel))
+        error = -ESHUTDOWN;
+    else if (READ_ONCE(p->signed_gr_active))
+        error = -EBUSY;
+    else
+        WRITE_ONCE(p->signed_gr_active, true);
+    mutex_unlock(&p->access);
+    return error;
+}
+void nv_rs_pci_signed_gr_end(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    WRITE_ONCE(p->signed_gr_active, false);
+    mutex_unlock(&p->access);
+}
+bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->signed_gr_active);
 }
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {

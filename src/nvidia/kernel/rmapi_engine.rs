@@ -2562,6 +2562,9 @@ pub struct LiveEngine {
     #[cfg(not(nv_rs_edu_guest))]
     deferred_bar1: Option<crate::bar1_bringup::DeferredRuntimeHold>,
     runtime_bar1_reserved: bool,
+    /// No client channel runs in this runtime: `engine_runlist` answers for no engine, and the UVM
+    /// copy channels are refused (stock divergence SD-262).
+    pub(crate) channels_closed: bool,
     retirement_pending: bool,
     #[cfg(not(nv_rs_edu_guest))]
     removing_pci: *mut c_void,
@@ -2935,6 +2938,7 @@ impl LiveEngine {
             #[cfg(not(nv_rs_edu_guest))]
             deferred_bar1: None,
             runtime_bar1_reserved: false,
+            channels_closed: false,
             retirement_pending: false,
             #[cfg(not(nv_rs_edu_guest))]
             removing_pci: core::ptr::null_mut(),
@@ -7416,6 +7420,10 @@ impl LiveEngine {
         gpfifo_entries: u32,
         userd_phys: u64,
     ) -> Result<u64, (NvStatus, Option<u64>)> {
+        // Stock divergence SD-262.
+        if self.channels_closed {
+            return Err((status::NOT_SUPPORTED, None));
+        }
         if !self.active || self.pci.is_null() || pde3 == 0 || !gpfifo_entries.is_power_of_two() {
             return Err((status::INVALID_STATE, None));
         }
@@ -8610,6 +8618,7 @@ impl LiveEngine {
 
     /// For both activations, with the interrupt off: `deactivate` or the caller turned it off.
     fn begin_runtime(&mut self) {
+        self.channels_closed = false;
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.store_quarantined_hub_fault(None);
         self.pgraph_fifo_restore_pending = false;
@@ -14489,6 +14498,10 @@ impl Engine for LiveEngine {
     }
 
     fn engine_runlist(&mut self, _gpu: u32, engine: u32) -> Option<u32> {
+        // Stock divergence SD-262.
+        if self.channels_closed {
+            return None;
+        }
         // GV100 PTOP device-info table (BAR0 0x22700, verified on physical 0000:b3:00.0):
         // - Runlist 0: GR0 (0x01), CE0 (0x09), CE1 (0x0a)
         // - Runlist 1: NVDEC0 (0x13)
@@ -23895,6 +23908,28 @@ mod tests {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
         }
+    }
+
+    /// A runtime without channels has no runlist for any engine and refuses the UVM copy channels
+    /// before the first write. The next activation offers them again.
+    #[test]
+    fn a_runtime_with_closed_channels_offers_no_engine() {
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        let offered = |eng: &mut LiveEngine| {
+            let runlists = (0..=0x40).filter(|&engine| eng.engine_runlist(0, engine).is_some());
+            runlists.count()
+        };
+        assert_ne!(offered(&mut eng), 0);
+        eng.channels_closed = true;
+        assert_eq!(offered(&mut eng), 0);
+        assert_eq!(
+            eng.uvm_bind_ce_channel(64, 0x10_0000, 0x1_0000_0000, 1024, 0x20_0000),
+            Err((status::NOT_SUPPORTED, None))
+        );
+        assert!(mock.with(|m| m.ccsr_writes.is_empty()));
+        eng.begin_runtime();
+        assert_ne!(offered(&mut eng), 0);
     }
 
     /// PTOP of a PCIe Tesla P100 lists six copy engines, and the board has PCEs for three. A bind

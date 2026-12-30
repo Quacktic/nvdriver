@@ -1,18 +1,25 @@
 use super::*;
 use crate::uvm_interface_ffi::sha256;
 use core::{
+    cell::Cell,
     ptr,
     sync::atomic::{AtomicI32, Ordering},
 };
+use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     firmware_pack::{MAGIC, VERSION},
     legacy_hal::chip::ChipId,
+    registers::RegisterIo,
+    stage::GPU_IS_LOST,
 };
+use std::collections::HashMap;
 
 unsafe extern "C" {
     fn fixture_firmware_file_set(slot: u32, name: *const u8, data: *const u8, size: usize);
     safe fn fixture_firmware_held() -> u32;
     safe fn fixture_gp100_signed_gr_set(on: bool);
+    safe fn fixture_gp100_signed_gr_cancel_set(on: bool);
+    safe fn fixture_gp100_signed_gr_active() -> bool;
     safe fn fixture_legacy_fw_log_take() -> *const core::ffi::c_char;
 }
 
@@ -23,6 +30,63 @@ impl<F: Fn()> Drop for Restore<F> {
     fn drop(&mut self) {
         (self.0)()
     }
+}
+
+std::thread_local! {
+    /// [`start`] gives [`running`] instead of a real start.
+    static START_WORKS: Cell<bool> = const { Cell::new(false) };
+    /// The calls of [`retire`].
+    static RETIRED: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(super) fn start_works() -> bool {
+    START_WORKS.get()
+}
+
+pub(super) fn retired() {
+    RETIRED.set(RETIRED.get() + 1);
+}
+
+/// `test` with a start that works, and how often the region was released.
+pub(crate) fn with_working_start<T>(test: impl FnOnce() -> T) -> (T, u32) {
+    RETIRED.set(0);
+    START_WORKS.set(true);
+    let _restore = Restore(|| START_WORKS.set(false));
+    let result = test();
+    (result, RETIRED.get())
+}
+
+/// What [`start`] returns, without anything behind it on the card.
+pub(super) fn running(firmware: Firmware) -> SignedGr {
+    let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
+    SignedGr {
+        ctx_size: sizes.main,
+        sizes,
+        firmware,
+        unload_image: HeapBuf::alloc(4).unwrap(),
+        session: on_heap().unwrap(),
+    }
+}
+
+fn forget_stops() {
+    for slot in &STOPS.0 {
+        slot.store(0, Ordering::Release);
+    }
+}
+
+/// `run` while the card of `pci` is stopped.
+pub(crate) fn with_test_stop<T>(pci: *mut c_void, run: impl FnOnce() -> T) -> T {
+    STOPS.add(card(pci), Stop::Firmware);
+    let _restore = Restore(forget_stops);
+    run()
+}
+
+/// Why the card of `pci` is stopped, or 0. It is not any more after this.
+pub(crate) fn take_stop(pci: *mut c_void) -> u32 {
+    // SAFETY: the stub of the PCI address takes any token.
+    let reason = unsafe { nv_rs_gp100_stop_reason(pci) };
+    forget_stops();
+    reason
 }
 
 /// The log lines of this module since the last call.
@@ -204,6 +268,11 @@ impl Files {
         }
     }
 
+    /// [`running`] with these files while `test` runs, which has to release them.
+    pub(crate) fn with_running<T>(&self, test: impl FnOnce(SignedGr) -> T) -> T {
+        self.installed(|| test(running(Self::collected().ok().unwrap())))
+    }
+
     /// What [`collect`] says about them.
     fn failure(&self) -> Option<(Prepare, i32)> {
         self.installed(|| Self::collected().err())
@@ -375,6 +444,23 @@ fn a_packed_record_of_the_region_that_does_not_unpack_is_refused() {
     }
 }
 
+/// The start gate is held while the signed start runs, refuses a new start after a stop request,
+/// and is released on every exit.
+#[test]
+fn a_stop_request_refuses_the_gate_and_every_exit_releases_it() {
+    let _restore = Restore(|| fixture_gp100_signed_gr_cancel_set(false));
+    fixture_gp100_signed_gr_cancel_set(false);
+    {
+        let _active = Active::enter(ptr::null_mut()).unwrap();
+        assert!(fixture_gp100_signed_gr_active());
+        assert!(Active::enter(ptr::null_mut()).is_err());
+    }
+    assert!(!fixture_gp100_signed_gr_active());
+    fixture_gp100_signed_gr_cancel_set(true);
+    assert!(matches!(Active::enter(ptr::null_mut()), Err(error) if error == -108));
+    assert!(!fixture_gp100_signed_gr_active());
+}
+
 #[test]
 fn a_kernel_without_sha256_does_not_start_unchecked_firmware() {
     let _restore = Restore(|| NO_SHA256.store(0, Ordering::Relaxed));
@@ -387,4 +473,330 @@ fn a_kernel_without_sha256_does_not_start_unchecked_firmware() {
 fn only_the_board_that_ran_it_starts_with_it() {
     let boards = [0x15f7, 0x15f8, 0x15f9].map(|device| board_tested(ptr::null_mut(), device));
     assert_eq!(boards, [false, true, false]);
+}
+
+/// A card's PROM whose InfoROM has these copies of the PBL list: sequence number and the retired
+/// page at `with_ecc` and `without`, as addresses.
+fn prom_copies(copies: &[(u8, u64, u64)]) -> Vec<u8> {
+    const BLOCK: usize = 0x80;
+    const CHUNKS: usize = 3;
+    let size = BLOCK * (1 + copies.len() * CHUNKS);
+    let mut prom = b"JFFS\x02\0\0\0".to_vec();
+    prom.extend((size as u32).to_le_bytes());
+    prom.resize(BLOCK, 0);
+    for &(sequence, with_ecc, without) in copies {
+        // `INFOROM_PBL_OBJECT_V2_01`: the header, the page size, the count, the limit, two lists of 20.
+        let mut list = b"PBL\x02\x01\x50\x01\x00\x04\x01\x14".to_vec();
+        list.resize(0x150, 0);
+        list[11..19].copy_from_slice(&(with_ecc >> 12).to_le_bytes());
+        list[171..179].copy_from_slice(&(without >> 12).to_le_bytes());
+        for (index, payload) in list.chunks(112).enumerate() {
+            let mut block =
+                vec![6, b'P', b'B', b'L', (index * 112) as u8, 0, payload.len() as u8, sequence];
+            block.resize(16, 0);
+            block.extend(payload);
+            block[8] = block.iter().fold(0u8, |sum, byte| sum.wrapping_sub(*byte));
+            prom.extend(block);
+        }
+    }
+    prom
+}
+
+/// The same, with one copy of the list.
+fn prom(with_ecc: u64, without: u64) -> Vec<u8> {
+    prom_copies(&[(0, with_ecc, without)])
+}
+
+#[test]
+fn a_retired_page_in_the_region_or_an_unreadable_list_refuses_the_start() {
+    const GIB: u64 = 1 << 30;
+    let place = |vram_bytes, prom: Vec<u8>| {
+        let read = |address: u64| {
+            let at = address.checked_sub(gp100_inforom::PROM_BASE)? as usize;
+            let word = prom.get(at..at + 4)?;
+            Some(u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        super::place(vram_bytes, read).map(Layout::wpr)
+    };
+    let wpr = Layout::new(16 * GIB, &[]).unwrap().wpr();
+    let elsewhere = 5 << 12;
+    let refused = |error| Err((Prepare::RetiredPages, error));
+    for (with_ecc, without, expected) in [
+        (elsewhere, elsewhere, Ok(wpr)),
+        (wpr, elsewhere, refused(-28)),
+        (elsewhere, wpr + 0x1000, refused(-28)),
+    ] {
+        assert_eq!(place(16 * GIB, prom(with_ecc, without)), expected);
+    }
+    // A checksum that does not fit, a read that fails, and no file system at all.
+    let mut damaged = prom(elsewhere, elsewhere);
+    damaged[0x80 + 100] ^= 1;
+    let mut cut = prom(elsewhere, elsewhere);
+    cut.truncate(0x180);
+    for prom in [damaged, cut, vec![0; 0x10_0000]] {
+        assert_eq!(place(16 * GIB, prom), refused(-5));
+    }
+    // What `vram_limit_mb=512` leaves has no place for it, whatever the list says.
+    let small = place(GIB / 2, prom(elsewhere, elsewhere));
+    assert_eq!(small, Err((Prepare::VideoMemory, -28)));
+}
+
+#[test]
+fn a_recovered_older_retired_page_list_is_refused() {
+    const GIB: u64 = 1 << 30;
+    let place = |prom: Vec<u8>| {
+        let read = |address: u64| {
+            let at = address.checked_sub(gp100_inforom::PROM_BASE)? as usize;
+            let word = prom.get(at..at + 4)?;
+            Some(u32::from_le_bytes(word.try_into().unwrap()))
+        };
+        super::place(16 * GIB, read).map(Layout::wpr)
+    };
+    let wpr = Layout::new(16 * GIB, &[]).unwrap().wpr();
+    assert_eq!(wpr >> 12, 0x3fe100);
+    // An older copy lists page 0x5 and a newer copy lists the WPR page: the newer copy wins and
+    // the layout is refused.
+    let elsewhere = 5 << 12;
+    let mut prom = prom_copies(&[(1, elsewhere, 0), (2, wpr, 0)]);
+    assert_eq!(place(prom.clone()), Err((Prepare::RetiredPages, -28)));
+    // Corrupt the checksum of the newer copy's first block. The reader recovers the older copy,
+    // whose page 0x5 would fit, but admission refuses any recovered list.
+    prom[4 * 0x80 + 8] ^= 1;
+    assert_eq!(place(prom), Err((Prepare::RetiredPages, -5)));
+}
+
+#[test]
+fn only_a_changed_voltage_stops_the_other_cards() {
+    const CARDS: [u32; 3] = [0x0200, 0x0300, 0x1_0200];
+    let stops = Stops::new();
+    let reasons = || CARDS.map(|card| stops.reason(card));
+    assert_eq!(reasons(), [0; 3]);
+    stops.add(CARDS[0], Stop::Unreadable);
+    // The first reason of a card stays.
+    stops.add(CARDS[0], Stop::Firmware);
+    assert_eq!(reasons(), [3, 0, 0]);
+    stops.add(CARDS[1], Stop::Firmware);
+    assert_eq!(reasons(), [3, 2, 0]);
+    stops.add(CARDS[1], Stop::Voltage);
+    assert_eq!(reasons()[2], 1);
+}
+
+/// The firmware-step gate refuses a card's own stop request, and a voltage change makes every
+/// card refuse its next step.
+#[test]
+fn a_voltage_change_refuses_every_card_at_its_next_step() {
+    let pci = ptr::null_mut();
+    let _restore = Restore(forget_stops);
+    let this = card(pci);
+    let other = if this == 0x4000 { 0x4001 } else { 0x4000 };
+    let _cancel = Restore(|| fixture_gp100_signed_gr_cancel_set(false));
+
+    forget_stops();
+    fixture_gp100_signed_gr_cancel_set(true);
+    assert!(matches!(step_gate(pci), Err(Error::Stopped)));
+    fixture_gp100_signed_gr_cancel_set(false);
+    assert_eq!(step_gate(pci), Ok(()));
+
+    // A per-card stop holds only for that card.
+    STOPS.add(this, Stop::Firmware);
+    assert!(matches!(step_gate(pci), Err(Error::Stopped)));
+    assert_eq!(STOPS.reason(other), 0);
+
+    // A changed voltage stops every card, including one that has not started yet.
+    forget_stops();
+    publish_voltage_change(pci);
+    assert_eq!(STOPS.reason(this), Stop::Voltage as u32);
+    assert_eq!(STOPS.reason(other), Stop::Voltage as u32);
+    assert!(matches!(step_gate(pci), Err(Error::Stopped)));
+}
+
+#[test]
+fn a_full_list_of_stopped_cards_stops_every_card() {
+    let stops = Stops::new();
+    for card in 1..=MAX_GPUS as u32 {
+        stops.add(card, Stop::Unreadable);
+    }
+    assert_eq!((stops.reason(1), stops.reason(0x5000)), (3, 0));
+    stops.add(0x4000, Stop::Firmware);
+    assert_eq!((stops.reason(1), stops.reason(0x5000)), (2, 2));
+}
+
+#[test]
+fn the_log_says_once_that_the_pmu_was_not_stopped() {
+    let lines = |again, result, pmu_runs| {
+        lines_in_use(again, result, pmu_runs)
+            .map(|line| line.map_or("", |(what, _)| what.to_str().unwrap()))
+    };
+    for error in [Error::Voltage, Error::Unreadable] {
+        let [first, second] = lines(false, Err(error), false);
+        assert_eq!(first.contains("CHANGED"), error == Error::Voltage);
+        assert!(first.contains("voltage register") && !first.to_lowercase().contains("stopped"));
+        assert_eq!(second, "");
+        // The reset failed. The next checks try it again, and only the one that worked is a line.
+        let [same, second] = lines(false, Err(error), true);
+        assert_eq!(same, first);
+        assert!(second.contains("NOT STOPPED"));
+        assert_eq!(lines(true, Err(error), true), [""; 2]);
+    }
+    assert!(lines(true, Ok(()), false)[0].contains("stopped now"));
+    assert_eq!(lines(false, Ok(()), true), [""; 2]);
+}
+
+const PMC_ENABLE: u32 = 0x200;
+/// With the PMU off.
+const PMC: u32 = 0x4c00_002d;
+
+/// A card that is only memory. Its PMU binds no instance block, so no image runs on it.
+struct Plain {
+    /// By the base of the PRAMIN window, for registers outside it 0, and the register.
+    words: HashMap<(u32, u32), u32>,
+    /// The writes of `NV_PMC_ENABLE` that work, and how many fail after them.
+    pmc_writes: u32,
+    refused: u32,
+    /// How often the limit of region 1 was read. From the second read on it is protected, and from
+    /// this one on it is free again.
+    limit_reads: u32,
+    free_at: u32,
+    clock: u64,
+}
+
+impl Plain {
+    fn new(refused: u32, free_at: u32) -> Self {
+        // One engine, graphics, with reset bit 12 on runlist 0.
+        let words = [(PMC_ENABLE, PMC), (0x2_2700, 0x8000_1816), (0x2_2704, 3)];
+        // Three resets of the PMU come before `start` puts the register back.
+        let words = words.map(|(at, word)| ((0, at), word)).into();
+        Self { words, pmc_writes: 6, refused, limit_reads: 0, free_at, clock: 0 }
+    }
+
+    fn key(&self, register: u32) -> (u32, u32) {
+        let pramin = (0x70_0000..0x80_0000).contains(&register);
+        let base = self.words.get(&(0, 0x1700)).filter(|_| pramin);
+        (base.map_or(0, |base| base + 1), register)
+    }
+}
+
+impl RegisterIo for Plain {
+    fn read32(&mut self, register: u32) -> Result<u32, NvStatus> {
+        let word = self.words.get(&self.key(register)).copied().unwrap_or(0);
+        if (register, word) != (0x10_0cd4, 3) {
+            return Ok(word);
+        }
+        self.limit_reads += 1;
+        let protected = (2..self.free_at).contains(&self.limit_reads);
+        Ok(word | u32::from(protected) << 8)
+    }
+    fn write32(&mut self, register: u32, value: u32) -> Result<(), NvStatus> {
+        if register == PMC_ENABLE {
+            if self.pmc_writes == 0 && self.refused > 0 {
+                self.refused -= 1;
+                return Err(GPU_IS_LOST);
+            }
+            self.pmc_writes = self.pmc_writes.saturating_sub(1);
+        }
+        self.words.insert(self.key(register), value);
+        Ok(())
+    }
+}
+
+impl Host for Plain {
+    fn delay_us(&mut self, microseconds: u32) {
+        self.clock += u64::from(microseconds) * 1000;
+    }
+    fn monotonic_ns(&mut self) -> u64 {
+        self.clock
+    }
+    fn tick(&mut self) {
+        self.clock += 4_000_000;
+    }
+    fn note(&mut self, _: u32, _: u32) {}
+}
+
+/// `start` asks for the word before it writes a register.
+#[test]
+fn a_privilege_error_is_not_the_configuration_of_the_pmu() {
+    for (word, expected) in [(0x8100, Ok(0x8100)), (0xbadf_1100, Err(-5)), (u32::MAX, Err(-5))] {
+        let mut card = Plain::new(0, 0);
+        card.words.insert((0, PMU_HWCFG), word);
+        let before = card.words.clone();
+        assert_eq!(pmu_hwcfg(&mut card), expected);
+        assert_eq!(card.words, before);
+    }
+}
+
+/// `end` after a start that failed on a [`Plain`] card, and what the log and the later opens say.
+fn end_a_failed_start<T>(
+    firmware: &Firmware,
+    mut card: Plain,
+    reason: u32,
+    end: impl FnOnce(*mut c_void, &mut Plain, &mut Session, Option<AcrImage<'_>>) -> T,
+) -> (T, String) {
+    let (region, tables) = (vec![0; REGION_BYTES as usize], vec![0; TABLE_BYTES]);
+    let (load, unload) = (firmware.load_acr().ok().unwrap(), firmware.unload_acr().ok().unwrap());
+    let (load_bytes, unload_bytes) = (vec![0; load.image_size()], vec![0; unload.image_size()]);
+    let images = Images {
+        region: &region,
+        tables: &tables,
+        load: AcrImage { bytes: &load_bytes, firmware: &load },
+        unload: AcrImage { bytes: &unload_bytes, firmware: &unload },
+    };
+    let layout = Layout::new(16 << 30, &[]).unwrap();
+    let (mut session, left) = (Session::default(), card.refused > 0 || card.free_at > 0);
+    let pmu = PmuFirmware { boot_vector: 0, transport: &mut Transport::default() };
+    let started = secure_boot::start(&mut card, &mut session, layout, &images, pmu, |_| Ok(()));
+    assert!(started.is_err());
+    assert_eq!(session.still_protected(), card.free_at > 0);
+    assert_eq!(session.needs_stop(), left);
+
+    let pci = ptr::null_mut();
+    log_lines();
+    let result = end(pci, &mut card, &mut session, Some(images.unload));
+    assert_eq!(session.needs_stop(), reason != 0);
+    assert_eq!(card.words[&(0, PMC_ENABLE)] == PMC, card.refused == 0);
+    assert_eq!(take_stop(pci), reason);
+    let log = log_lines();
+    assert_eq!(log.contains("STOPPED"), reason != 0);
+    let protected = session.still_protected();
+    assert_eq!(log.contains("STILL PROTECTED"), protected);
+    assert_eq!(log.contains("NOT PUT BACK"), reason != 0 && !protected);
+    (result, log)
+}
+
+#[test]
+fn what_was_not_put_back_gets_one_more_try_and_then_stops_the_card() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let stopped = Stop::Restore as u32;
+        // The failed start reads the limit five times: before it writes anything, after each of the
+        // two tries to release the region, and twice for the notes.
+        for (refused, free_at, reason) in
+            [(0, 0, 0), (1, 0, 0), (u32::MAX, 0, stopped), (0, 6, 0), (0, u32::MAX, stopped)]
+        {
+            end_a_failed_start(&firmware, Plain::new(refused, free_at), reason, finish);
+        }
+    });
+}
+
+/// The end of a session returns an error only when something is left on the card. The failed start
+/// takes one refusal; the release takes three: two resets of the PMU, and the register itself.
+#[test]
+fn a_release_that_works_at_the_second_try_is_no_error() {
+    Files::good().installed(|| {
+        let firmware = Files::collected().ok().unwrap();
+        let stopped = Stop::Restore as u32;
+        let again = "the second try put everything back";
+        for (refused, free_at, reason, expected, line) in [
+            (1, 0, 0, Ok(()), ""),
+            (4, 0, 0, Ok(()), again),
+            (u32::MAX, 0, stopped, Err(-5), "NOT PUT BACK"),
+            // The first call of the release reads the limit three times more.
+            (0, 9, 0, Ok(()), again),
+        ] {
+            let card = Plain::new(refused, free_at);
+            let (result, log) = end_a_failed_start(&firmware, card, reason, release);
+            assert_eq!(result, expected, "{refused} {free_at}");
+            assert!(log.contains(line), "{refused} {free_at}: {log}");
+            assert_eq!(log.contains(again), line == again);
+        }
+    });
 }

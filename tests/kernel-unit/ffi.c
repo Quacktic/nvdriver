@@ -2650,11 +2650,40 @@ u32 nv_rs_gp100_events(void) { return fixture_gp100_events_mask; }
 static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
+u32 nv_rs_gp100_stop_reason(void *);
+int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
+void nv_rs_gp100_signed_gr_log(void *, u32, u32, u32) { abort(); }
+static bool fixture_gp100_signed_gr_cancel;
+static bool fixture_gp100_signed_gr_running;
+void fixture_gp100_signed_gr_cancel_set(bool on) { fixture_gp100_signed_gr_cancel = on; }
+bool fixture_gp100_signed_gr_active(void) { return fixture_gp100_signed_gr_running; }
+int nv_rs_pci_signed_gr_begin(void *pci)
+{
+    (void)pci;
+    if (fixture_gp100_signed_gr_cancel)
+        return -ESHUTDOWN;
+    if (fixture_gp100_signed_gr_running)
+        return -EBUSY;
+    fixture_gp100_signed_gr_running = true;
+    return 0;
+}
+int nv_rs_pci_signed_gr_step(void *pci)
+{
+    (void)pci;
+    return fixture_gp100_signed_gr_cancel ? -ESHUTDOWN : 0;
+}
+void nv_rs_pci_signed_gr_end(void *pci)
+{
+    (void)pci;
+    fixture_gp100_signed_gr_running = false;
+}
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }
 size_t nv_rs_vram_limit_mb_map_copy(uint8_t *, size_t) { return 0; }
-u32 nv_rs_p100_hbm_ndiv(void) { return 0; }
+static u32 fixture_p100_hbm_ndiv;
+void fixture_p100_hbm_ndiv_set(u32 ndiv) { fixture_p100_hbm_ndiv = ndiv; }
+u32 nv_rs_p100_hbm_ndiv(void) { return fixture_p100_hbm_ndiv; }
 size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
 u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
 u32 nv_rs_gm107_elcg(void) { return 0; }
