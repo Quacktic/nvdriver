@@ -21369,10 +21369,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             // (no running engine) it gives 0xffffffff and 0.
             ctrl_ext7::CMD_SUBDEV_1108 if gpu.maxwell_pascal_chip().is_some() || gpu.is_gv100() => {
                 let kernel = self.engine.kernel_ids(entry.gpu_id);
-                let in_use = self
-                    .classes
-                    .channels
-                    .group_ids_in_use(entry.gpu_id, &kernel);
+                let in_use =
+                    self.classes
+                        .channels
+                        .group_ids_in_use(entry.gpu_id, &kernel, &*self.engine);
                 put(
                     params,
                     0,
