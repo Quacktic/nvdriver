@@ -108,8 +108,7 @@ static bool nv_rs_gpu_owner_pm_lost_verified(struct nv_rs_gpu_owner *owner, u32 
            nv_rs_gpu_pm_quarantine_state(gpu_id) == 0;
 }
 static DEFINE_SPINLOCK(registry_lock);
-static DEFINE_SPINLOCK(gp102_events_lock);
-static DEFINE_SPINLOCK(gp100_events_lock);
+static DEFINE_SPINLOCK(host_events_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
 
@@ -271,7 +270,7 @@ MODULE_PARM_DESC(gp100_signed_gr, "Opt in to the signed graphics firmware of dri
 bool nv_rs_gp100_signed_gr(void) { return gp100_signed_gr; }
 static unsigned int gp100_events = 3;
 module_param(gp100_events, uint, 0444);
-MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100) runtime interrupts on an MSI vector of its own: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on, bit 1 the PGRAPH stall interrupt is serviced from the IRQ thread (default: 3; 0 = no interrupts, as before)");
+MODULE_PARM_DESC(gp100_events, "Tesla P100 (GP100): bit 0 the engines' non-stall interrupts become the RM events libcuda waits on; bit 1 has no effect (default: 3)");
 unsigned int nv_rs_gp100_events(void) { return gp100_events; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
@@ -279,7 +278,7 @@ MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (defa
 bool nv_rs_live_pci_irq(void) { return live_pci_irq; }
 static unsigned int gp102_events = 3;
 module_param(gp102_events, uint, 0444);
-MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service (default: 3; 0 = disabled)");
+MODULE_PARM_DESC(gp102_events, "GP102: bit 0 the engines' non-stall interrupts become the RM events libcuda waits on; bit 1 has no effect (default: 3)");
 unsigned int nv_rs_gp102_events(void) { return gp102_events; }
 static bool uvm_pma_window = false;
 module_param(uvm_pma_window, bool, 0444);
@@ -2492,14 +2491,10 @@ unsigned long nv_rs_gpu_registry_lock(void)
 { unsigned long flags;spin_lock_irqsave(&registry_lock,flags);return flags; }
 void nv_rs_gpu_registry_unlock(unsigned long flags)
 { spin_unlock_irqrestore(&registry_lock,flags); }
-unsigned long nv_rs_gp102_events_lock(void)
-{ unsigned long flags;spin_lock_irqsave(&gp102_events_lock,flags);return flags; }
-void nv_rs_gp102_events_unlock(unsigned long flags)
-{ spin_unlock_irqrestore(&gp102_events_lock,flags); }
-unsigned long nv_rs_gp100_events_lock(void)
-{ unsigned long flags;spin_lock_irqsave(&gp100_events_lock,flags);return flags; }
-void nv_rs_gp100_events_unlock(unsigned long flags)
-{ spin_unlock_irqrestore(&gp100_events_lock,flags); }
+unsigned long nv_rs_host_events_lock(void)
+{ unsigned long flags;spin_lock_irqsave(&host_events_lock,flags);return flags; }
+void nv_rs_host_events_unlock(unsigned long flags)
+{ spin_unlock_irqrestore(&host_events_lock,flags); }
 static struct workqueue_struct *cleanup_queue;
 static atomic_t pending_owners = ATOMIC_INIT(0);
 static atomic_t cleanup_retries = ATOMIC_INIT(0);

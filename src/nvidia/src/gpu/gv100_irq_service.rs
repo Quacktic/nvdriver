@@ -987,6 +987,10 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_0` bit 28 on Maxwell and Pascal: an MMU fault. It follows the fault units (`0x259c`).
+pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
+/// `NV_PFIFO_INTR_EN_0`.
+pub const PFIFO_INTR_EN_0: u32 = 0x0000_2140;
 /// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
 pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
@@ -1250,6 +1254,9 @@ pub struct ServiceOutcome {
     pub fatal_inst_ptr: u64,
     pub stuck_mask: u32,
     pub rearmed_mask: u32,
+    /// An MMU fault that the service leaves ([`StormGuardedServicer::pfifo_left`]) was pending. Its enable in
+    /// [`PFIFO_INTR_EN_0`] is now off: the caller starts the poll, which reports the fault and turns it on again.
+    pub mmu_fault_left: bool,
 }
 
 impl ServiceOutcome {
@@ -2189,6 +2196,17 @@ impl StormGuardedServicer {
                 break;
             };
             let fresh_fifo = raw_fresh & !self.pfifo_left;
+            if fresh_fifo == 0 && raw_fresh & self.pfifo_left & PFIFO_INTR_0_MMU_FAULT != 0 {
+                let en = Self::tag_err(io.read32(PFIFO_INTR_EN_0), outcome, PMC_BIT_PFIFO)?;
+                if is_pri_fault_word(en) || en & PFIFO_INTR_0_MMU_FAULT == 0 {
+                    break;
+                }
+                let masked = io.write32(PFIFO_INTR_EN_0, en & !PFIFO_INTR_0_MMU_FAULT);
+                Self::tag_err(masked, outcome, PMC_BIT_PFIFO)?;
+                outcome.mmu_fault_left = true;
+                *remaining = Self::tag_err(self.read_remaining_pmc(io), outcome, self.active_mask)?;
+                continue;
+            }
             if fresh_fifo == 0 || *pfifo_budget == 0 {
                 break;
             }

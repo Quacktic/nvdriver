@@ -202,50 +202,36 @@ void nv_rs_gpu_registry_unlock(size_t flags)
         abort();
 }
 
-static pthread_mutex_t gp102_events_lock = PTHREAD_MUTEX_INITIALIZER;
-size_t nv_rs_gp102_events_lock(void)
-{
-    if (pthread_mutex_lock(&gp102_events_lock))
-        abort();
-    return 0;
-}
-
-void nv_rs_gp102_events_unlock(size_t flags)
-{
-    if (flags || pthread_mutex_unlock(&gp102_events_lock))
-        abort();
-}
-
 static u32 fixture_gp102_events_mask;
 void fixture_gp102_events_set(u32 mask) { fixture_gp102_events_mask = mask; }
 u32 nv_rs_gp102_events(void) { return fixture_gp102_events_mask; }
 
-static pthread_mutex_t gp100_events_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t host_events_lock = PTHREAD_MUTEX_INITIALIZER;
 /* Test-only probe of the actual host lock path: counts acquisitions that had to wait
  * because another thread held `EventsLock` (a failed `trylock`). */
-static size_t gp100_events_lock_waits;
-size_t nv_rs_gp100_events_lock(void)
+static size_t host_events_lock_waits;
+size_t nv_rs_host_events_lock(void)
 {
-    int rc = pthread_mutex_trylock(&gp100_events_lock);
+    int rc = pthread_mutex_trylock(&host_events_lock);
     if (rc == 0)
         return 0;
     if (rc != EBUSY)
         abort();
-    __atomic_fetch_add(&gp100_events_lock_waits, 1, __ATOMIC_SEQ_CST);
-    if (pthread_mutex_lock(&gp100_events_lock))
+    __atomic_fetch_add(&host_events_lock_waits, 1, __ATOMIC_SEQ_CST);
+    if (pthread_mutex_lock(&host_events_lock))
         abort();
     return 0;
 }
 
-void nv_rs_gp100_events_unlock(size_t flags)
+void nv_rs_host_events_unlock(size_t flags)
 {
-    if (flags || pthread_mutex_unlock(&gp100_events_lock))
+    if (flags || pthread_mutex_unlock(&host_events_lock))
         abort();
 }
 
-size_t fixture_gp100_events_lock_waits(void)
+size_t fixture_host_events_lock_waits(void)
 {
-    return __atomic_load_n(&gp100_events_lock_waits, __ATOMIC_SEQ_CST);
+    return __atomic_load_n(&host_events_lock_waits, __ATOMIC_SEQ_CST);
 }
 
 /* The waits of the code under test do not sleep; the clock counts them as if they had. */
@@ -592,18 +578,12 @@ static int fixture_gp102_ee_rc;
 static u32 fixture_gp102_ee_posts;
 static u32 fixture_gp102_ee_last_mask;
 static u32 fixture_gp102_ee_later;
-static void (*fixture_gp102_ee_hook)(void);
 void fixture_gp102_engine_events_set(int rc)
 {
     fixture_gp102_ee_rc = rc;
     fixture_gp102_ee_posts = 0;
     fixture_gp102_ee_last_mask = 0;
     fixture_gp102_ee_later = 0;
-    fixture_gp102_ee_hook = NULL;
-}
-void fixture_gp102_engine_events_hook(void (*hook)(void))
-{
-    fixture_gp102_ee_hook = hook;
 }
 void fixture_gp102_engine_events_counts(u32 *posts, u32 *last_mask, u32 *later)
 {
@@ -616,11 +596,6 @@ int nv_rs_rmapi_engine_events(u32 gpu, u32 mask)
     (void)gpu;
     fixture_gp102_ee_posts++;
     fixture_gp102_ee_last_mask = mask;
-    if (fixture_gp102_ee_hook) {
-        void (*hook)(void) = fixture_gp102_ee_hook;
-        fixture_gp102_ee_hook = NULL;
-        hook();
-    }
     return fixture_gp102_ee_rc;
 }
 void nv_rs_rmapi_engine_events_later(void) { fixture_gp102_ee_later++; }
@@ -1366,90 +1341,13 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     if (irq)
         *irq = 0;
 }
-static bool fixture_gp102_irq_on;
-static bool fixture_gp102_irq_masks_before_prepare;
-static int fixture_gp102_irq_prepare_rc;
-static int fixture_gp102_irq_arm_rc;
-static int fixture_gp102_irq_close_rc;
-static u32 fixture_gp102_irq_prepares;
-static u32 fixture_gp102_irq_arms;
-static u32 fixture_gp102_irq_closes;
-static u32 fixture_gp102_irq_closes_lost;
-static u32 fixture_gp102_irq_unmasks;
-static u32 fixture_gp102_irq_masks;
-static u32 fixture_gp102_irq_allowed;
-static u32 fixture_gp102_irq_max_vectors;
-static const struct nv_rs_irq_ops *fixture_gp102_irq_ops;
-static void *fixture_gp102_irq_ctx;
-static int fixture_gp102_irq_sentinel;
-
-void fixture_gp102_irq_mock(bool enable, int prepare_rc, int arm_rc, int close_rc)
-{
-    fixture_gp102_irq_on = enable;
-    fixture_gp102_irq_masks_before_prepare = false;
-    fixture_gp102_irq_prepare_rc = prepare_rc;
-    fixture_gp102_irq_arm_rc = arm_rc;
-    fixture_gp102_irq_close_rc = close_rc;
-    fixture_gp102_irq_prepares = 0;
-    fixture_gp102_irq_arms = 0;
-    fixture_gp102_irq_closes = 0;
-    fixture_gp102_irq_closes_lost = 0;
-    fixture_gp102_irq_unmasks = 0;
-    fixture_gp102_irq_masks = 0;
-    fixture_gp102_irq_allowed = 0;
-    fixture_gp102_irq_max_vectors = 0;
-    fixture_gp102_irq_ops = NULL;
-    fixture_gp102_irq_ctx = NULL;
-}
-/* Production `nv_rs_irq_prepare_internal` calls `ops->mask(context)` before allocating vectors;
- * the mock does so only when a test enables this flag, so existing callback counts stay. */
-void fixture_gp102_irq_prepare_masks(bool enable)
-{
-    fixture_gp102_irq_masks_before_prepare = enable;
-}
-void fixture_gp102_irq_close_rc_set(int close_rc)
-{
-    fixture_gp102_irq_close_rc = close_rc;
-}
-void fixture_gp102_irq_counts(u32 *prepares, u32 *arms, u32 *closes)
-{
-    *prepares = fixture_gp102_irq_prepares;
-    *arms = fixture_gp102_irq_arms;
-    *closes = fixture_gp102_irq_closes;
-}
-void fixture_gp102_irq_callback_counts(u32 *unmasks, u32 *masks)
-{
-    *unmasks = fixture_gp102_irq_unmasks;
-    *masks = fixture_gp102_irq_masks;
-}
-void fixture_gp102_irq_prepare_params(u32 *allowed, u32 *max_vectors)
-{
-    *allowed = fixture_gp102_irq_allowed;
-    *max_vectors = fixture_gp102_irq_max_vectors;
-}
-u32 fixture_gp102_irq_close_lost_count(void) { return fixture_gp102_irq_closes_lost; }
-void *fixture_gp102_irq_last_ctx(void) { return fixture_gp102_irq_ctx; }
-
+/* No runtime takes a second interrupt vector: a GPU keeps the one of its cold IRQ owner. */
 int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_rs_irq_ops *ops,
                       void *ctx, void **out)
 {
-    (void)pci;
-    if (!fixture_gp102_irq_on) {
-        fputs("unexpected kernel call: nv_rs_irq_prepare\n", stderr);
-        abort();
-    }
-    if (!ops || !ops->mask || !ops->unmask || !ops->top || !ops->thread || !ctx || !out)
-        return -EINVAL;
-    fixture_gp102_irq_prepares++;
-    fixture_gp102_irq_allowed = allowed;
-    fixture_gp102_irq_max_vectors = max_vectors;
-    fixture_gp102_irq_ops = ops;
-    fixture_gp102_irq_ctx = ctx;
-    if (fixture_gp102_irq_masks_before_prepare)
-        (void)ops->mask(ctx);
-    if (fixture_gp102_irq_prepare_rc == 0)
-        *out = &fixture_gp102_irq_sentinel;
-    return fixture_gp102_irq_prepare_rc;
+    (void)pci; (void)allowed; (void)max_vectors; (void)ops; (void)ctx; (void)out;
+    fputs("unexpected kernel call: nv_rs_irq_prepare\n", stderr);
+    abort();
 }
 /* The interrupt as a test with a model (`irq_regs`) binds and arms it; the test is the interrupt. */
 struct fixture_irq_ops { int (*mask)(void *); int (*unmask)(void *); u32 (*top)(void *, u32); void (*thread)(void *, u32); };
@@ -1514,26 +1412,26 @@ void fixture_irq_bind_fail_once(int rc)
     test_irq_bind_fail_once = rc;
 }
 
-static size_t gp100_events_lock_free_at_bind;
-static size_t gp100_events_lock_held_at_bind;
-void fixture_gp100_events_lock_bind_reset(void)
+static size_t host_events_lock_free_at_bind;
+static size_t host_events_lock_held_at_bind;
+void fixture_host_events_lock_bind_reset(void)
 {
-    __atomic_store_n(&gp100_events_lock_free_at_bind, 0, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&gp100_events_lock_held_at_bind, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&host_events_lock_free_at_bind, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&host_events_lock_held_at_bind, 0, __ATOMIC_SEQ_CST);
 }
-void fixture_gp100_events_lock_bind_counts(size_t *free_count, size_t *held_count)
+void fixture_host_events_lock_bind_counts(size_t *free_count, size_t *held_count)
 {
-    *free_count = __atomic_load_n(&gp100_events_lock_free_at_bind, __ATOMIC_SEQ_CST);
-    *held_count = __atomic_load_n(&gp100_events_lock_held_at_bind, __ATOMIC_SEQ_CST);
+    *free_count = __atomic_load_n(&host_events_lock_free_at_bind, __ATOMIC_SEQ_CST);
+    *held_count = __atomic_load_n(&host_events_lock_held_at_bind, __ATOMIC_SEQ_CST);
 }
 
 int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
 {
-    if (pthread_mutex_trylock(&gp100_events_lock) == 0) {
-        pthread_mutex_unlock(&gp100_events_lock);
-        __atomic_fetch_add(&gp100_events_lock_free_at_bind, 1, __ATOMIC_SEQ_CST);
+    if (pthread_mutex_trylock(&host_events_lock) == 0) {
+        pthread_mutex_unlock(&host_events_lock);
+        __atomic_fetch_add(&host_events_lock_free_at_bind, 1, __ATOMIC_SEQ_CST);
     } else {
-        __atomic_fetch_add(&gp100_events_lock_held_at_bind, 1, __ATOMIC_SEQ_CST);
+        __atomic_fetch_add(&host_events_lock_held_at_bind, 1, __ATOMIC_SEQ_CST);
     }
     if (irq_regs) {
         (void)ptr;
@@ -1583,22 +1481,6 @@ int nv_rs_irq_arm_with(void *ptr, int (*bound)(void *), int (*unmask)(void *))
             return err;
         }
         return irq_ops->unmask(irq_ctx);
-    }
-    if (fixture_gp102_irq_on && ptr == &fixture_gp102_irq_sentinel) {
-        fixture_gp102_irq_arms++;
-        if (fixture_gp102_irq_arm_rc != 0)
-            return fixture_gp102_irq_arm_rc;
-        if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->unmask) {
-            fixture_gp102_irq_unmasks++;
-            if (unmask && bound == fixture_gp102_irq_ops->unmask) {
-                size_t flags = nv_rs_irq_top_lock(ptr);
-                int err = unmask(fixture_gp102_irq_ctx);
-                nv_rs_irq_top_unlock(ptr, flags);
-                return err;
-            }
-            return fixture_gp102_irq_ops->unmask(fixture_gp102_irq_ctx);
-        }
-        return 0;
     }
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     if (s->closing)
@@ -1749,16 +1631,6 @@ bool nv_rs_irq_is_all_bank_fail_closed(void *ptr)
 
 int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
 {
-    if (fixture_gp102_irq_on && ptr == &fixture_gp102_irq_sentinel) {
-        fixture_gp102_irq_closes++;
-        if (fixture_gp102_irq_ops && fixture_gp102_irq_ops->mask) {
-            fixture_gp102_irq_masks++;
-            (void)fixture_gp102_irq_ops->mask(fixture_gp102_irq_ctx);
-        }
-        if (fixture_gp102_irq_close_rc == 0 && retire)
-            retire(ptr);
-        return fixture_gp102_irq_close_rc;
-    }
     int err = nv_rs_irq_quiesce(ptr);
     if (err)
         return err;
@@ -1777,14 +1649,9 @@ int nv_rs_irq_close(void *ptr)
 
 int nv_rs_irq_close_lost(void *irq)
 {
-    if (!fixture_gp102_irq_on) {
-        fputs("unexpected kernel call: nv_rs_irq_close_lost\n", stderr);
-        abort();
-    }
-    if (irq != &fixture_gp102_irq_sentinel)
-        return -EINVAL;
-    fixture_gp102_irq_closes_lost++;
-    return fixture_gp102_irq_close_rc;
+    (void)irq;
+    fputs("unexpected kernel call: nv_rs_irq_close_lost\n", stderr);
+    abort();
 }
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)

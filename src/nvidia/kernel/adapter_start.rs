@@ -3551,9 +3551,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
-        unsafe extern "C" {
-            fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
-        }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
@@ -3699,8 +3696,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 0
             };
-            #[cfg(not(nv_rs_edu_guest))]
-            let mut gp102_events_started = false;
             if park_err.is_none() {
                 #[cfg(not(nv_rs_edu_guest))]
                 let energy_gpu_id = nv_rs_pci_gpu_id(pci);
@@ -3742,20 +3737,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
-                    crate::gp102_events::start(pci, &mut |op| {
-                        // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                        crate::rmapi_node::with_rmapi_node_lock_from_api(op);
-                    });
-                    gp102_events_started = true;
-                }
-                #[cfg(not(nv_rs_edu_guest))]
-                if profile.id == ChipId::Gp100 {
-                    // GP100 runtime interrupts (`gp100_events`): take an MSI vector of the GPU's
-                    // own so non-stall engine interrupts become the RM events libcuda waits on.
-                    crate::gp100_events::start(pci);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 {
@@ -3844,10 +3825,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if pascal_ecc_mask != 0 {
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
-                                #[cfg(not(nv_rs_edu_guest))]
-                                if gp102_events_started {
-                                    crate::gp102_events::recheck_parked_stall(pci);
-                                }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -3872,17 +3849,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            #[cfg(not(nv_rs_edu_guest))]
-            let events_stop_err = if gp102_events_started {
-                let abandoned = nv_rs_pci_is_removed(pci);
-                crate::gp102_events::stop(pci, abandoned, &mut |op| {
-                    // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                    crate::rmapi_node::with_rmapi_node_lock_from_api(op);
-                })
-                .err()
-            } else {
-                None
-            };
             let stop_err = if let Some(session) = pmu_i2c.take() {
                 let pack_ref = gp104_runtime_fw
                     .as_ref()
@@ -3892,8 +3858,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            #[cfg(not(nv_rs_edu_guest))]
-            let stop_err = events_stop_err.or(stop_err);
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
@@ -3934,10 +3898,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 }
-            }
-            #[cfg(not(nv_rs_edu_guest))]
-            if profile.id == ChipId::Gp100 {
-                crate::gp100_events::stop(pci);
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines

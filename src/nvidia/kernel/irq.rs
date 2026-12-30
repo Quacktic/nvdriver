@@ -524,7 +524,7 @@ impl LinuxIrq {
     ) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
         extern "C" fn retire(owner: *mut c_void) {
-            crate::ga10x_events::gv100_owner_closed(owner);
+            crate::host_events::owner_closed(owner);
             crate::rmapi_node::on_irq_owner_closed(owner);
         }
         #[cfg(not(nv_rs_edu_guest))]

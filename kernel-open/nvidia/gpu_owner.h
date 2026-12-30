@@ -45,8 +45,8 @@ bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
 bool nv_rs_gp100_signed_gr(void);
 unsigned int nv_rs_gp100_events(void);
-unsigned long nv_rs_gp100_events_lock(void);
-void nv_rs_gp100_events_unlock(unsigned long flags);
+unsigned long nv_rs_host_events_lock(void);
+void nv_rs_host_events_unlock(unsigned long flags);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
@@ -188,6 +188,4 @@ u32 nv_rs_gm107_cg(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
 unsigned int nv_rs_gp102_events(void);
-unsigned long nv_rs_gp102_events_lock(void);
-void nv_rs_gp102_events_unlock(unsigned long flags);
 #endif
