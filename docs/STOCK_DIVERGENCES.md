@@ -470,6 +470,28 @@ Existing entries keep their original numbers.
   comment `stock divergence SD-213`.
 - **Status:** open.
 
+### SD-5144: GP104 `acr_pre_init_locked_gp104` omits `OBJACR+0x118` (`_nv016737rm`) display-fuse and DPU BAR0 check
+
+- **Stock:** 580.178.04 GP104 (`chip HAL 0x1f`) `OBJACR PreInitLocked` (`_nv016961rm`) calls
+  `OBJACR+0x118` (`_nv016737rm`) between `OBJACR+0x108` (`_nv016734rm`) and `OBJACR+0x100`
+  (`_nv016960rm`). `_nv016737rm` queries `OBJFUSE+0x150` (`_nv028946rm`, fuse `0xff00_003b` at
+  `0x2_1c04`) as a display-presence gate, returning any non-OK fuse status before `+0x100`; when
+  display is present it reads DPU BAR0 `0x627100` and conditionally sets `OBJACR+0x384`. On
+  headless boards display is fused off and `+0x118` returns `NV_OK` without touching `OBJACR+0x384`.
+- **nvdriver:** `acr_pre_init_locked_gp104` runs `OBJACR+0x108` (`gp104_acr_slot_108`) directly
+  followed by `OBJACR+0x100` (`acr_pre_init_locked`), skipping `OBJACR+0x118` (`_nv016737rm`) and
+  leaving `OBJACR+0x384` unmodelled.
+- **Why:** Keeps `lsfm_mask::acr_pre_init_locked_gp104` a pure `RegisterIo` model focused on
+  `OBJACR+0x37b` and `OBJACR+0x383` without pulling display/DPU BAR0 `0x627100` and fuse `0x2_1c04`
+  reads into the LSFM enable-mask path (no-op on headless GP104 boards such as Tesla P4).
+- **Stock's likely reason (guess):** `_nv016737rm` gates DPU/display-specific ACR state
+  (`OBJACR+0x384`) on display-enabled GP104 SKUs before computing LSFM enable masks.
+- **Suspect it when:** A display-capable GP104 board needs `OBJACR+0x384` for DPU/display ACR
+  bootstrap or expects a fuse `0x2_1c04` failure to abort `OBJACR PreInitLocked` before `+0x100`.
+- **Code:** `src/nvidia/src/gpu/lsfm_mask.rs` (`acr_pre_init_locked_gp104`, comment
+  `stock divergence SD-5144`).
+- **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
