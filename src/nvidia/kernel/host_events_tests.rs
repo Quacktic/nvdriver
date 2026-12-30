@@ -607,7 +607,7 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
 }
 
 /// Without a healthy stall source nothing is enabled and nothing has failed: the non-stall sources
-/// decide. A stall enable that failed keeps its error, and the non-stall sources are still armed.
+/// decide. The success of the non-stall sources does not hide a stall enable that failed.
 #[test]
 fn a_missing_stall_source_and_a_failed_stall_enable_are_different_arm_results() {
     use crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL;
@@ -692,6 +692,7 @@ fn a_missing_stall_source_and_a_failed_stall_enable_are_different_arm_results() 
             (UNMASK_NO_HEALTHY_STALL, PGRAPH, -19, -19, 0),
             (UNMASK_NO_HEALTHY_STALL, 0, 0, -5, 0),
             (-5, PGRAPH, 0, -5, PGRAPH),
+            (-5, PGRAPH, -19, -19, 0),
             (-5, 0, 0, -5, 0),
         ] {
             STALL.store(stall, Ordering::Release);
