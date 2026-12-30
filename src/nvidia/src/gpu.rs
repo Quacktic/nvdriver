@@ -178,6 +178,7 @@ pub mod inforom_locate;
 pub mod inforom_spi;
 pub mod instances;
 pub mod intr_init;
+pub mod intr_routing;
 pub mod intr_table;
 pub mod kchan;
 pub mod kepler_clk_1371c0;

@@ -32,7 +32,7 @@ use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
 use nv_rs_core::fifo::load::INTERRUPT as PFIFO_INTR_0;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-use nv_rs_core::gpu::gp102_nonstall::rate_tick;
+use nv_rs_core::gpu::intr_routing::{rate_tick, Routing};
 use nv_rs_core::gpu::gv100_irq_service::{PFIFO_INTR_0_CHANNEL_INTR, PMC_BIT_PFIFO};
 use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
@@ -2794,6 +2794,8 @@ struct Gv100 {
     inner_woke: AtomicBool,
     gpu: AtomicU32,
     mask: AtomicU32,
+    /// `0` = PTOP decoded, `1` = BAR0 fault, `2` = unfinished descriptor chain.
+    routing_error: u32,
     gr_bit: u32,
     ce_bit: [u32; 9],
     pending: AtomicU32,
@@ -2823,6 +2825,7 @@ const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(G
     inner_woke: AtomicBool::new(false),
     gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
+    routing_error: 0,
     gr_bit: u32::MAX,
     ce_bit: [u32::MAX; 9],
     pending: AtomicU32::new(0),
@@ -2848,33 +2851,19 @@ impl Gv100 {
     /// The PMC non-stall bits: GR and the copy engines (LCE) from `NV_PTOP_DEVICE_INFO`, which does not list PFIFO.
     fn ptop(&mut self) {
         let pci = self.pci.load(Ordering::Relaxed);
-        self.gr_bit = u32::MAX;
-        self.ce_bit = [u32::MAX; 9];
-        let (mut kind, mut inst, mut intr) = (u32::MAX, 0u32, u32::MAX);
-        for i in 0..64 {
-            let d = rd(pci, 0x2_2700 + 4 * i);
-            match d & 3 {
-                0 => continue,
-                1 => inst = (d >> 26) & 0xf,
-                2 => {
-                    if d & 8 != 0 {
-                        intr = (d >> 15) & 0x1f;
-                    }
-                }
-                _ => kind = (d >> 2) & 0x1fff_ffff,
+        let (routing, error) = match Routing::from_ptop(
+            |i| Some(rd(pci, 0x2_2700 + 4 * i)),
+            u32::MAX,
+        ) {
+            Ok(routing) => (routing, 0),
+            Err(nv_rs_core::gpu::intr_routing::PtopError::Bar0Failed) => (Routing::NONE, 1),
+            Err(nv_rs_core::gpu::intr_routing::PtopError::IncompleteChain) => {
+                (Routing::NONE, 2)
             }
-            if d & 0x8000_0000 != 0 {
-                continue; // chained: the record goes on
-            }
-            if kind == 0 && intr < 32 {
-                self.gr_bit = intr;
-            } else if kind == 0x13 && inst < 9 && intr < 32 {
-                self.ce_bit[inst as usize] = intr;
-            }
-            kind = u32::MAX;
-            inst = 0;
-            intr = u32::MAX;
-        }
+        };
+        self.routing_error = error;
+        self.gr_bit = routing.gr_bit;
+        self.ce_bit = routing.ce_bit;
         let mut m = if self.gr_bit < 32 {
             1 << self.gr_bit
         } else {
@@ -3044,6 +3033,19 @@ impl Gv100 {
         } else {
             raw & en
         }
+    }
+}
+
+fn note_gv100_ptop_error(pci: *mut c_void, gpu: u32, error: u32) {
+    if error != 0 {
+        ga10x_gsp::note(
+            pci,
+            b"gv100 events: PTOP routing rejected (GPU, error)\0",
+            u64::from(gpu),
+            u64::from(error),
+            0,
+            0,
+        );
     }
 }
 
@@ -3300,6 +3302,7 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
             e.inner_woke.store(false, Ordering::Relaxed);
             e.gpu.store(0, Ordering::Relaxed);
             e.mask.store(0, Ordering::Relaxed);
+            e.routing_error = 0;
             e.stuck.store(0, Ordering::Relaxed);
             e.irqs.store(0, Ordering::Relaxed);
             e.posts.store(0, Ordering::Relaxed);
@@ -3347,14 +3350,16 @@ pub(crate) unsafe fn gv100_chain(
                 e.inner = Some(*inner);
                 e.inner_ctx = inner_ctx;
                 e.inner_is_live_irq = inner_is_live_irq;
-                e
+                let error = e.routing_error;
+                (e, error)
             })
         };
         // The lock guard is released above: `nv_rs_irq_bind` takes the sleepable IRQ
         // transition mutex, which must not be entered with the leaf spinlock held.
-        let Some(e) = e else {
+        let Some((e, routing_error)) = e else {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
         };
+        note_gv100_ptop_error(pci, gpu, routing_error);
         let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
         ga10x_gsp::note(
             pci,
@@ -3383,12 +3388,14 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
                 e.inner = None;
                 e.inner_ctx = core::ptr::null_mut();
                 e.inner_is_live_irq = false;
-                e
+                let error = e.routing_error;
+                (e, error)
             })
         };
-        let Some(e) = e else {
+        let Some((e, routing_error)) = e else {
             return EINVAL;
         };
+        note_gv100_ptop_error(pci, gpu, routing_error);
         let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
         if rc == 0 || rc == -16 {
             rc = nv_rs_irq_arm(owner);
