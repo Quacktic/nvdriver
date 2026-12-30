@@ -1910,6 +1910,7 @@ const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
+const NOTE_GP100_CHANNEL_RESET: u32 = 0x4c47_0361;
 /// The hardware did not confirm that the replayable fault ring is off, so the memory of the ring stays.
 /// Logged once; `value` is 1 after a failed start and 0 at a teardown.
 const NOTE_FAULT_RING_KEPT: u32 = 0x4c47_0071;
@@ -8596,6 +8597,18 @@ impl LiveEngine {
         st
     }
 
+    /// `TSG_PREEMPT` holds one request, and the stop of a channel ends with one that nobody waits
+    /// for. On a GP100 that runs channels a request that is still pending gets the time of a wait
+    /// first; its error is returned when it stays pending, and nothing may be written over it.
+    fn settle_gp100_preempt(&self, timeout_us: Option<u32>) -> NvStatus {
+        if !self.signed_gr {
+            return status::OK;
+        }
+        wait_while(timeout_us.unwrap_or(MAXWELL_PREEMPT_LIMIT_US), || {
+            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
+        })
+    }
+
     fn preempt_bit(group: u32) -> (usize, u8) {
         (((group & 0xfff) / 8) as usize, 1 << (group % 8))
     }
@@ -8609,6 +8622,10 @@ impl LiveEngine {
         let _ = gpu;
         if let Some(rl) = self.tsg_preempt_skipped_runlist(group) {
             return self.cycle_runlist_scheduling_checked(rl);
+        }
+        let earlier = self.settle_gp100_preempt(None);
+        if earlier != status::OK {
+            return earlier;
         }
         if self
             .pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff))
@@ -11572,6 +11589,38 @@ impl LiveEngine {
     /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
     /// went out does not show that the hardware let go of the channel. While this is false the
     /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
+    /// Teardown of a GP100 that runs channels: pulses PFIFO, PGRAPH and the copy engines through
+    /// `NV_PMC_ENABLE`, so that a channel which a killed client left hung cannot keep the runtime
+    /// from being retired. The region is released next, with GR and PFIFO held in reset anyway.
+    /// `reason`: 1 the drain timed out, 2 the unbind failed, 4 GR is not idle. The note gets
+    /// `reason`, with bit 8 set when every enable bit read back set again.
+    #[inline(never)]
+    fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
+        use nv_rs_core::gpu::{gr_golden::PMC_ENABLE_GR, nvlink_gv100};
+        const PMC_ENABLE_PFIFO: u32 = 1 << 8;
+        const ENGINES: u32 = PMC_ENABLE_PFIFO | PMC_ENABLE_GR | nvlink_gv100::PMC_ENABLE_ALL_CE;
+        let register = nvlink_gv100::PMC_ENABLE;
+        let pulse = || -> Option<bool> {
+            let pmc = self.read_pri_register(register)?;
+            for value in [pmc & !ENGINES, pmc | ENGINES] {
+                self.write_pascal_register(u64::from(register), value).ok()?;
+                self.read_pri_register(register)?;
+                // SAFETY: a bounded busy wait with no other effect.
+                unsafe { nv_rs_os_busy_us(20) };
+            }
+            let expected = pmc | PMC_ENABLE_PFIFO;
+            Some(self.read_pri_register(register)? & expected == expected)
+        };
+        let restored = pulse() == Some(true);
+        if restored {
+            self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
+        }
+        let result = reason | u32::from(restored) << 8;
+        // SAFETY: `pci` is the live device of this engine; a note only stores the two words.
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_GP100_CHANNEL_RESET, result) };
+        restored
+    }
+
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
@@ -11694,6 +11743,9 @@ impl LiveEngine {
         let mut runlist_preempt_issued = false;
         let mut recovery_ran = false;
         let mut gr_idle_clean = true;
+        // A GP100 that runs channels: every step that stops them was taken.
+        let signed = self.signed_gr;
+        let mut drained = true;
         if self.active && !self.pci.is_null() {
             // Exact `_nv028267rm` teardown order (0x20 -> 0x10 -> 0x08/0x04 -> 0x01):
             // 1. Disable all channels ever bound/enabled (`0x800004 + 8*ch |= 0x800`).
@@ -11722,6 +11774,7 @@ impl LiveEngine {
                 // wait 50 ms for it. The runlist preempt below asks for all of them (stock
                 // divergence SD-110).
                 if pending && self.arch_mode.is_legacy_8b_runlist() {
+                    drained = false;
                     break;
                 }
             }
@@ -11750,6 +11803,15 @@ impl LiveEngine {
                                         .is_err()
                                 {
                                     submit_ok = false;
+                                }
+                                // A GP100 has taken this update before the next one is written.
+                                if signed {
+                                    drained &= runlist_wait_loop(
+                                        || self.pci_read32_checked(0x2284 + 8 * rl as u64),
+                                        // SAFETY: a bounded busy wait with no other effect.
+                                        || unsafe { nv_rs_os_busy_us(1) },
+                                    )
+                                    .is_ok();
                                 }
                                 self.runlist_flip[rl] ^= 1;
                             }
@@ -11802,9 +11864,19 @@ impl LiveEngine {
                     scheduler_clean = false;
                 }
             }
+            // A channel that hangs keeps its preempt and its runlist update pending for good.
+            if signed && !(runlist_clean && scheduler_clean && drained) {
+                let reset = self.reset_gp100_channel_hardware(1);
+                runlist_clean = reset;
+                scheduler_clean |= reset;
+                recovery_ran |= reset;
+            }
             // 4. Unbind all channels ever bound (`_nv027719rm`: `0x800000 + 8*ch = 0`).
             if runlist_clean && scheduler_clean {
                 channels_clean = self.unbind_tracked_channels();
+                if signed && !channels_clean && self.reset_gp100_channel_hardware(2) {
+                    channels_clean = self.unbind_tracked_channels();
+                }
             }
             // If a replayable MMU fault (NV_PMC_INTR_0 bit 9 = 0x200) is pending, cancel
             // all stalled replayable faults globally (`REPLAY_CANCEL_GLOBAL` = 4 << 3) so
@@ -11895,6 +11967,9 @@ impl LiveEngine {
             let _ = self.rd32(0x2100);
             self.flush_bus();
             gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            if signed && !gr_idle_clean && self.reset_gp100_channel_hardware(4) {
+                gr_idle_clean = nv_rs_core::gpu::gr_golden::wait_gr_idle(self) == NvStatus::OK;
+            }
         }
         runlist_clean &= scheduler_clean && channels_clean;
         let quiesced = runlist_clean && gr_idle_clean;
@@ -16071,6 +16146,10 @@ impl Engine for LiveEngine {
                 return st;
             }
             return status::OK;
+        }
+        let earlier = self.settle_gp100_preempt(timeout_us);
+        if earlier != status::OK {
+            return earlier;
         }
         if let Err(st) = self.pci_write32_checked(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff)) {
             return st;
@@ -34127,6 +34206,86 @@ mod tests {
         }
         // A GV100 answers per group in its status registers; its teardown stays as it is.
         assert_eq!(stop(EngineArchMode::VoltaGv100, TSG_PREEMPT_PENDING), all);
+    }
+
+    #[test]
+    fn signed_gp100_never_writes_over_a_pending_preempt() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let preempt = |signed: bool, reads: &[u32], then: u32, wait: bool| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| {
+                m.read_seq.insert(TSG_PREEMPT_REG, reads.iter().copied().collect());
+                m.plain_regs.insert(TSG_PREEMPT_REG, then);
+            });
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.signed_gr = signed;
+            eng.gpu_id = 0x100;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+            let result = eng.preempt_group(0x100, 3, wait, Some(10));
+            eng.clear_and_free();
+            (result, mock_writes_to(TSG_PREEMPT_REG))
+        };
+        const PENDING: u32 = TSG_PREEMPT_PENDING;
+        let command = 0x0100_0003;
+        // The earlier one ends in time, then this one is written.
+        assert_eq!(preempt(true, &[PENDING, 0], PENDING, false), (status::OK, vec![command]));
+        // It does not end, or the register does not read.
+        assert_eq!(preempt(true, &[], PENDING, true), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], PENDING, false), (status::TIMEOUT, vec![]));
+        assert_eq!(preempt(true, &[], 0xbadf_1100, true), (status::INVALID_STATE, vec![]));
+        // Without the signed firmware the preempt is written as before.
+        assert_eq!(preempt(false, &[], PENDING, true), (status::TIMEOUT, vec![command]));
+    }
+
+    /// Retires a GP100 with channel 5 of TSG 3 on runlist 0 after `hang` has set up the mock.
+    /// Returns the result and the reset writes, and checks that the channel was unbound.
+    fn retire_hung_gp100(signed: bool, hang: impl FnOnce(&mut MockPramin)) -> (bool, Vec<u32>) {
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.mmu_ctrl_val = 0x0001_8000;
+            m.plain_regs.insert(0x200, 0x0000_1100);
+            hang(m);
+        });
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.signed_gr = signed;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp100);
+        assert!(eng.tracked_channels.push(5).is_some());
+        eng.record_tsg(3, 0);
+        eng.used_runlists = 1;
+        let retired = eng.deactivate();
+        eng.clear_and_free();
+        assert_eq!(mock.with(|m| m.ccsr_unbinds.is_empty()), !retired);
+        (retired, mock_writes_to(0x200))
+    }
+
+    #[test]
+    fn a_hung_gp100_channel_is_reset_when_the_runtime_is_retired() {
+        const ENGINES: u32 = 0x01e0_1fc0;
+        let pulse = [0x1100 & !ENGINES, 0x1100 | ENGINES];
+        assert_eq!(retire_hung_gp100(true, |_| {}), (true, vec![]));
+        // The runlist preempt or the runlist update stays pending.
+        let preempt = |m: &mut MockPramin| m.runlist_preempt_val = 1;
+        assert_eq!(retire_hung_gp100(true, preempt), (true, pulse.to_vec()));
+        let update = |m: &mut MockPramin| m.runlist_status = 1 << 20;
+        assert_eq!(retire_hung_gp100(true, update), (true, pulse.to_vec()));
+        // The channel reads back bound once.
+        let bound = |m: &mut MockPramin| {
+            m.read_seq.insert(CCSR_BASE + 8 * 5, [0x8000_0001].into_iter().collect());
+        };
+        assert_eq!(retire_hung_gp100(true, bound), (true, pulse.to_vec()));
+        // The engines do not come back: the runtime is not retired.
+        let dead = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.plain_regs.insert(0x200, 0x1000);
+        };
+        assert!(!retire_hung_gp100(true, dead).0);
+        // Without the signed firmware nothing changes: no reset, not retired.
+        assert_eq!(retire_hung_gp100(false, preempt), (false, vec![]));
     }
 
     /// PBDMA interrupt register of unit `index`, `INTR_0` (`+0x108`) or `INTR_1` (`+0x148`).
