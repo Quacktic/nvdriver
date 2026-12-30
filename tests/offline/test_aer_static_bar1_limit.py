@@ -209,6 +209,7 @@ class AerStaticBar1LimitTests(unittest.TestCase):
         src_text = "\n".join((
             FIXTURE,
             extract_function("kernel-open/nvidia/rmapi_node.c", "bool", "nv_rs_rmapi_pdev_bar1_static_limit"),
+            extract_function("kernel-open/nvidia/rmapi_node.c", "static bool", "nv_rs_mutex_lock_pair"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static int", "nv_rs_rmapi_commit_bar1_with_op_until"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static void", "nv_rs_rmapi_set_pm_bar1_committed"),
             extract_function("kernel-open/nvidia/rmapi_node.c", "static int", "nv_rs_rmapi_runtime_userd_ready_until"),

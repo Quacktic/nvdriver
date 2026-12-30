@@ -670,10 +670,16 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
     cfg = stock_report.get("config")
     cmd = cfg.get("cmd") if isinstance(cfg, dict) else ""
     cmd = cmd if isinstance(cmd, str) else ""  # a malformed field is just "not the default suite"
+    staged = rec.get("uvm_staged") is True
+    detail = (
+        "nvidia-uvm.ko was staged but the guest did not confirm loading it"
+        if staged
+        else "the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory)"
+    )
     if resolve_default_workload_cmd() in cmd:
-        return False, {"field": "stock.uvm_loaded", "problem": "the default suite needs UVM and the stock arm ran without nvidia-uvm.ko: refused"}
+        return False, {"field": "stock.uvm_loaded", "problem": f"the default suite needs UVM and {detail}: refused"}
     return False, {"field": "stock.uvm_loaded", "problem": (
-        "custom command: the stock arm ran WITHOUT UVM (nvidia-uvm.ko missing from its module directory), "
+        f"custom command: {detail}, "
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 

@@ -116,6 +116,17 @@ static inline void mutex_unlock(struct mutex *m) { m->locked--; }
 #endif
 """
 
+MOCK_SPINLOCK_H = """\
+#ifndef _MOCK_LINUX_SPINLOCK_H
+#define _MOCK_LINUX_SPINLOCK_H
+typedef struct { int locked; } spinlock_t;
+#define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+#define spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)
+#endif
+"""
+
 MOCK_WAIT_H = """\
 #ifndef _MOCK_LINUX_WAIT_H
 #define _MOCK_LINUX_WAIT_H
@@ -147,12 +158,8 @@ static inline struct delayed_work *to_delayed_work(struct work_struct *w) {
 static inline void INIT_DELAYED_WORK(struct delayed_work *dw, work_func_t fn) {
     dw->work.func = fn;
 }
-static inline bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
-    (void)wq; (void)w; return true;
-}
-static inline bool cancel_work_sync(struct work_struct *w) {
-    (void)w; return false;
-}
+bool queue_work(struct workqueue_struct *wq, struct work_struct *w);
+bool cancel_work_sync(struct work_struct *w);
 struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int flags);
 void destroy_workqueue(struct workqueue_struct *wq);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay);
@@ -508,7 +515,9 @@ struct mock_state {
 
     struct pci_dev *iter_dev;
     struct delayed_work *queued_dwork;
+    struct delayed_work *last_dwork;
     unsigned long queued_delay;
+    int queue_work_calls;
     int queue_dwork_calls;
     int cancel_dwork_calls;
 
@@ -549,6 +558,10 @@ struct mock_state {
     bool dmabuf_live;
 
     /* Gate mock */
+    int event_seq;
+    int pci_unreg_seq;
+    int cancel_dwork_seq;
+    int cancel_work_seq;
     int gate_close_calls;
     int gate_close_ret;
     int gate_open_calls;
@@ -645,10 +658,12 @@ static void reset_mock(void)
     struct pci_driver *drv = M.registered_drv;
     struct notifier_block *nb = M.registered_pm_nb;
     struct pci_dev *iter = M.iter_dev;
+    struct delayed_work *last_dw = M.last_dwork;
     memset(&M, 0, sizeof(M));
     M.registered_drv = drv;
     M.registered_pm_nb = nb;
     M.iter_dev = iter;
+    M.last_dwork = last_dw;
     M.power_supplied = 1;
     M.runtime_engines_on = true;
     M.runtime_active = true;
@@ -731,16 +746,28 @@ struct workqueue_struct *alloc_ordered_workqueue(const char *fmt, unsigned int f
 }
 void destroy_workqueue(struct workqueue_struct *wq) { (void)wq; }
 
+bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
+    (void)wq; (void)w;
+    M.queue_work_calls++;
+    return true;
+}
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw, unsigned long delay) {
     (void)wq;
     M.queued_dwork = dw;
+    M.last_dwork = dw;
     M.queued_delay = delay;
     M.queue_dwork_calls++;
     return true;
 }
+bool cancel_work_sync(struct work_struct *w) {
+    (void)w;
+    M.cancel_work_seq = ++M.event_seq;
+    return false;
+}
 bool cancel_delayed_work_sync(struct delayed_work *dw) {
     (void)dw;
     M.cancel_dwork_calls++;
+    M.cancel_dwork_seq = ++M.event_seq;
     M.queued_dwork = NULL;
     return true;
 }
@@ -762,7 +789,10 @@ int driver_for_each_device(struct device_driver *drv, struct device *start, void
 }
 
 int pci_register_driver(struct pci_driver *drv) { M.registered_drv = drv; return 0; }
-void pci_unregister_driver(struct pci_driver *drv) { (void)drv; }
+void pci_unregister_driver(struct pci_driver *drv) {
+    (void)drv;
+    M.pci_unreg_seq = ++M.event_seq;
+}
 struct pci_dev *pci_dev_get(struct pci_dev *pdev) { return pdev; }
 void pci_dev_put(struct pci_dev *pdev) { (void)pdev; }
 int pci_num_vf(struct pci_dev *pdev) { (void)pdev; return 0; }
@@ -1637,9 +1667,48 @@ int main(void)
     test_sleep_save_vram_and_hibernate();
     test_runtime_pm_suspend_resume();
 
+    struct notifier_block *saved_nb = M.registered_pm_nb;
+    struct delayed_work *saved_dw = M.last_dwork;
+    assert(saved_nb != NULL);
+    assert(saved_dw != NULL);
+
+    M.event_seq = 0;
+    M.pci_unreg_seq = 0;
+    M.cancel_dwork_seq = 0;
+    M.cancel_work_seq = 0;
     nv_rs_pci_driver_unregister();
     assert(M.pm_notifier_unreg_calls == 1);
     assert(M.cancel_dwork_calls >= 1);
+    assert(M.pci_unreg_seq > 0);
+    assert(M.cancel_dwork_seq > 0 && M.cancel_dwork_seq < M.pci_unreg_seq);
+    assert(M.cancel_work_seq > 0 && M.cancel_work_seq < M.pci_unreg_seq);
+
+    /* Post-unregister attempts to queue either PM worker must be suppressed. */
+    struct pci_bus bus = { .number = 1 };
+    struct pci_dev pdev;
+    init_test_pdev(&pdev, &bus);
+    pci_set_drvdata(&pdev, &M.owner_obj);
+    M.iter_dev = &pdev;
+    M.queue_work_calls = 0;
+    M.queue_dwork_calls = 0;
+    M.queued_dwork = NULL;
+    assert(saved_nb->notifier_call(saved_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+    assert(M.queue_work_calls == 0);
+    M.ga10x_asleep = true;
+    M.ga10x_saved_image = true;
+    M.enable_mem_ret = -EIO;
+    saved_dw->work.func(&saved_dw->work);
+    assert(M.queue_dwork_calls == 0 && M.queued_dwork == NULL);
+
+    /* Re-registering re-enables PM queueing. */
+    M.enable_mem_ret = 0;
+    M.ga10x_asleep = false;
+    M.ga10x_saved_image = false;
+    assert(nv_rs_pci_driver_register() == 0);
+    assert(M.registered_pm_nb->notifier_call(M.registered_pm_nb, PM_POST_HIBERNATION, NULL) == NOTIFY_OK);
+    assert(M.queue_work_calls == 1);
+    nv_rs_pci_driver_unregister();
+
     printf("pci_driver_pm_host: PASS\n");
     return 0;
 }
@@ -1665,6 +1734,7 @@ class PciDriverPmHostTests(unittest.TestCase):
                 "limits.h": MOCK_LIMITS_H,
                 "list.h": MOCK_LIST_H,
                 "mutex.h": MOCK_MUTEX_H,
+                "spinlock.h": MOCK_SPINLOCK_H,
                 "wait.h": MOCK_WAIT_H,
                 "workqueue.h": MOCK_WORKQUEUE_H,
                 "jiffies.h": MOCK_JIFFIES_H,

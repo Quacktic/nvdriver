@@ -603,8 +603,9 @@ impl GpuTable {
         gpu.facts = Some(facts);
         Ok(())
     }
-    /// Attempts to refresh every GPU currently in `CeState::Invalidated` via `read_words`,
-    /// returning `true` if any registered GPU (active or parked) still remains invalidated.
+    /// Attempts to refresh every GPU currently needing a CE refresh (`CeState::Invalidated`, or
+    /// `CeState::Unknown` on GV100) via `read_words`, returning `true` if any registered GPU
+    /// (active or parked) still needs a refresh.
     pub fn refresh_invalidated_ce(
         &mut self,
         mut read_words: impl FnMut(u32) -> Option<[u32; 11]>,
@@ -615,7 +616,7 @@ impl GpuTable {
             let Some(facts) = gpu.facts.as_mut() else {
                 continue;
             };
-            if facts.ce != super::gpu::CeState::Invalidated {
+            if !facts.ce_needs_refresh() {
                 continue;
             }
             if let Some((mapping, words)) = read_words(gpu_id).and_then(|words| {
@@ -643,9 +644,9 @@ impl GpuTable {
     /// belongs to the runtime that read it, and this start's bring-up may have installed a
     /// different one (record 0, or the 1:1 fallback when MINION is not ready). A `Loaded` map
     /// is marked `Invalidated` so the caller's [`Self::refresh_invalidated_ce`] re-reads it
-    /// from the live registers; if that read fails it stays `Invalidated`, which blocks the CE
-    /// queries and copy-class admission instead of serving the earlier runtime's map. Other
-    /// chips keep their board map, and a map not loaded yet is left to the attach read.
+    /// from the live registers; an `Unknown` GV100 map is also reported as needing refresh so a
+    /// failed initial read recovers once the runtime is active (#735). Other chips keep their
+    /// board map, and a map not loaded yet is left to the attach read.
     /// Returns whether the GPU's CE map now needs that refresh.
     pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
         let Some(facts) = self.facts_mut(gpu_id) else {
@@ -654,7 +655,7 @@ impl GpuTable {
         if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
             facts.ce = super::gpu::CeState::Invalidated;
         }
-        facts.ce == super::gpu::CeState::Invalidated
+        facts.ce_needs_refresh()
     }
     /// The runtime of `gpu_id` has ended, or the GPU was removed: its NVLinks are down, and so is
     /// the other end of each on the GPUs that were linked to it. A link between two other GPUs
@@ -681,14 +682,14 @@ impl GpuTable {
             }
         }
     }
-    /// Returns `true` if any registered GPU (active or parked) currently has
-    /// `CeState::Invalidated`.
+    /// Returns `true` if any registered GPU (active or parked) currently needs a CE refresh
+    /// (`CeState::Invalidated`, or `CeState::Unknown` on GV100).
     pub fn any_ce_invalidated(&self) -> bool {
         self.gpus
             .iter()
             .flatten()
             .filter_map(|gpu| gpu.facts.as_ref())
-            .any(|f| f.ce == super::gpu::CeState::Invalidated)
+            .any(super::gpu::GpuFacts::ce_needs_refresh)
     }
     /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
     pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
@@ -1488,6 +1489,48 @@ mod tests {
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
         assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
         assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    #[test]
+    fn unknown_gv100_ce_map_is_retried_and_recovers() {
+        use super::super::gpu::CeState;
+        let mut table = GpuTable::new();
+        for (minor, bus, boot0) in [(0u32, 0x04u8, 0x1400_00a1u32), (1, 0x06, 0x1300_00a1)] {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Unknown;
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        // Only GV100 needs refresh when Unknown; Pascal has an arch default and stays untouched.
+        assert!(table.any_ce_invalidated());
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0600));
+        assert!(table.refresh_invalidated_ce(|_| None));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::Unknown);
+
+        let one_to_one = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        let mut queried = [0u32; 2];
+        let mut qn = 0usize;
+        let remaining = table.refresh_invalidated_ce(|gid| {
+            queried[qn] = gid;
+            qn += 1;
+            Some(one_to_one)
+        });
+        assert!(!remaining);
+        assert!(!table.any_ce_invalidated());
+        assert_eq!(&queried[..qn], &[0x0400]);
+        assert!(matches!(
+            table.facts(0x0400).unwrap().ce,
+            CeState::Loaded(_)
+        ));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Unknown);
     }
 
     /// Four GPUs, A to D: A is linked to B and C, B also to C, and D is a GP100 on its own.

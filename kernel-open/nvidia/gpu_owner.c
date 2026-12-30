@@ -24,6 +24,7 @@
 #include <crypto/hash.h>
 #include "firmware_store.h"
 #include "nv_rs_trace_emit.h"
+#include "nv_rs_pci_id.h"
 #include "clock_store_adapter.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -886,6 +887,20 @@ void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss
     pr_info("nvidia_rs: Tensor FP32-acc speed-select gpu=0x%08x status=%u plm=0x%08x ss0=0x%08x ss1=0x%08x\n",
             gpu_id, status, plm, ss0, ss1);
 }
+static bool unlock_ada_tpc;
+module_param(unlock_ada_tpc, bool, 0444);
+MODULE_PARM_DESC(unlock_ada_tpc, "Opt-in experimental Ada (AD102-AD107) pre-GSP RECONF-cut TPC reactivation via 3-phase GPC_OVR handoff; requires pre-boot open RECONFIG_PLM (0x8200d8) (default: 0)");
+static unsigned int ada_tpc_drop_ms = 335;
+module_param(ada_tpc_drop_ms, uint, 0444);
+MODULE_PARM_DESC(ada_tpc_drop_ms, "Delay in ms after GSP T_gsp anchor before dropping Ada GPC_OVR to stock for SEC2 AHESASC WPR1 lock (0=default 335, 1..49->50, >1000->1000; default: 335)");
+bool nv_rs_unlock_ada_tpc(void) { return unlock_ada_tpc; }
+u32 nv_rs_ada_tpc_drop_ms(void) { return ada_tpc_drop_ms; }
+void nv_rs_ada_tpc_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 active_tpcs,
+                              u32 candidate_tpcs, u32 detail)
+{
+    pr_info("nvidia_rs: Ada TPC RECONF gpu=0x%08x status=%u plm=0x%08x active_tpc=%u cand_tpc=%u detail=0x%08x\n",
+            gpu_id, status, plm, active_tpcs, candidate_tpcs, detail);
+}
 static bool unlock_nvenc_sessions = true;
 module_param(unlock_nvenc_sessions, bool, 0444);
 MODULE_PARM_DESC(unlock_nvenc_sessions, "Remove artificial 8-session concurrent NVENC limit on Pre-GSP and GSP-RM GPUs (0x20808163; default: 1)");
@@ -1567,9 +1582,7 @@ u32 nv_rs_pci_gpu_id(struct nv_rs_pci *pci)
     if (!device)
         return U32_MAX;
     pdev = to_pci_dev(device);
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
+    return nv_rs_pci_dev_id32(pdev);
 }
 
 bool nv_rs_pci_bdf(struct nv_rs_pci *pci, u16 *domain, u8 *bus, u8 *dev, u8 *func)

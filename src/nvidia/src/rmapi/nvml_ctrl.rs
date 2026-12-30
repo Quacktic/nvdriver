@@ -2753,6 +2753,145 @@ pub fn fan_cooler_get_control(
     status::OK
 }
 
+/// Length of `NV2080_CTRL_FAN_POLICY_INFO_PARAMS` (`0x20808532`, `_nv057644rm`, 336 B).
+pub const LEN_FAN_POLICY_GET_INFO: usize = 336;
+
+/// Decoded VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`, `_nv013030rm`) for `0x20808532`.
+/// `header` = `[default, arbiter]`; entry = `[cooler, therm_ch, per_lo, per_hi, flags, topo, hold_lo, hold_hi]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosFanPolicies {
+    pub read: bool,
+    pub policy_mask: u32,
+    pub header: [u8; 2],
+    pub entries: [[u8; 8]; 16],
+}
+impl VbiosFanPolicies {
+    pub const EMPTY: Self = Self {
+        read: false,
+        policy_mask: 0,
+        header: [0; 2],
+        entries: [[0; 8]; 16],
+    };
+    pub const fn is_valid(&self) -> bool {
+        self.read && (self.policy_mask & 0xffff) != 0
+    }
+    #[inline(never)]
+    pub fn reset(&mut self) {
+        (self.read, self.policy_mask, self.header) = (false, 0, [0; 2]);
+        for e in &mut self.entries {
+            crate::le::idx::zero(e);
+        }
+    }
+}
+
+/// Decodes VBIOS Fan Policy Table 1.0 (`BIT 'P'` v2 `+0x5c`, `_nv000200rm` -> `_nv013030rm`)
+/// gated by an active Fan Cooler Table (`+0x58`, `_nv027163rm` -> `_nv027043rm`, `SD-85`/`SD-94`).
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_policies_into(
+    mut try_rd32: impl FnMut(u64) -> Option<u32>,
+    pri: bool,
+    out: &mut VbiosFanPolicies,
+) -> bool {
+    out.reset();
+    let mut s = PromReadStatus::default();
+    let ok = (|| -> Option<()> {
+        let header = s.find_bit(&mut try_rd32, pri, true)?;
+        let mut rd = s.pri(pri, &mut try_rd32);
+        let Some((dptr, tok_sz)) = prom_token_in_header(&mut rd, header, PERF_V2, 0x5c) else {
+            prom_token_in_header(&mut rd, header, PERF_V2, 0)?;
+            out.read = true;
+            return Some(());
+        };
+        out.read = true; // cleared by `out.reset()` on any later `None` or read fault.
+        let (end, delta) = prom_expansion_rom_delta(&mut rd);
+        let loc = (dptr, end, delta);
+        let Some(coolers) = PerfGroupTable::at_slot(&mut rd, loc, 0x58)? else {
+            return Some(());
+        };
+        let cmask = coolers.fan_cooler_mask(&mut rd)?;
+        if cmask == 0 || tok_sz < 0x60 {
+            return Some(());
+        }
+        let Some(pol) = PerfGroupTable::at_slot(&mut rd, loc, 0x5c)? else {
+            return Some(());
+        };
+        if !pol.v1_fits(0x21) {
+            return None;
+        }
+        let (ptr, hs, es) = (pol.ptr, pol.header_size, pol.entry_size);
+        let (def, mut arb) = (if hs < 5 { 0 } else { pol.byte4 }, 0xff);
+        if hs >= 6 {
+            arb = prom_u8(&mut rd, ptr + 5);
+        }
+        let mut eo = ptr + hs;
+        for slot in 0..pol.count {
+            if prom_u8(&mut rd, eo) == 1 {
+                let (rf, ci) = (prom_u8(&mut rd, eo + 1), prom_u8(&mut rd, eo + 2));
+                let per = prom_u16(&mut rd, eo + 3);
+                let (mut hold, mut topo, mut ch) = (0, 0, 0xff);
+                if es >= 0x35 {
+                    (hold, topo) = (prom_u16(&mut rd, eo + 0x2f), prom_u8(&mut rd, eo + 0x31));
+                }
+                if es >= 0x36 {
+                    ch = prom_u8(&mut rd, eo + 0x35);
+                }
+                let bad_stop = (rf & 6) == 4 || ((rf & 2) != 0 && hold == 0);
+                if slot >= 16 || ci >= 32 || (cmask >> ci) & 1 == 0 || per == 0 || bad_stop {
+                    return None;
+                }
+                let dst = &mut out.entries[slot as usize];
+                (dst[0], dst[1], dst[4], dst[5]) =
+                    (ci, ch, u8::from((rf & 1) == 0) | (rf & 0x06), topo);
+                crate::le::idx::put_u16(dst, 2, per);
+                crate::le::idx::put_u16(dst, 6, hold);
+                out.policy_mask |= 1u32 << slot;
+            }
+            eo += es;
+        }
+        if out.policy_mask != 0 {
+            let bad = |i: u8| i != 0xff && (i >= 16 || (out.policy_mask >> i) & 1 == 0);
+            if (def == arb && def != 0xff) || bad(def) || bad(arb) {
+                return None;
+            }
+            out.header = [def, arb];
+        }
+        Some(())
+    })();
+    if s.finish(ok).is_some() {
+        return true;
+    }
+    out.reset();
+    false
+}
+
+/// Serves `0x20808532` (`NV2080_CTRL_CMD_FAN_POLICY_GET_INFO`, 336 B, `_nv057644rm`).
+#[inline(never)]
+pub fn fan_policy_get_info(policies: Option<&VbiosFanPolicies>, params: &mut [u8]) -> NvStatus {
+    use crate::le::idx::{put_u16, u16 as le16};
+    if params.len() < LEN_FAN_POLICY_GET_INFO {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(p) = policies.filter(|p| p.is_valid()) else {
+        return status::OK;
+    };
+    let mask = p.policy_mask & 0xffff;
+    (params[0], params[0x0c], params[0x0d], params[0x0e]) = (0xff, 1, p.header[0], p.header[1]);
+    put(params, 0x04, mask);
+    put(params, 0x08, mask);
+    for (slot, e) in p.entries.iter().enumerate() {
+        if (mask >> slot) & 1 == 0 {
+            continue;
+        }
+        let b = 0x10 + slot * 20;
+        (params[b], params[b + 1], params[b + 4], params[b + 0x0e]) = (1, e[1], e[0], e[5]);
+        put_u16(params, b + 6, le16(e, 2));
+        put_u16(params, b + 0x0c, le16(e, 6));
+        (params[b + 9], params[b + 10], params[b + 11]) =
+            (e[4] & 1, (e[4] >> 1) & 1, (e[4] >> 2) & 1);
+    }
+    status::OK
+}
+
 /// Minimum `UFXP16_16` level (30%) for stock's alternate bounded fan-level scaling mode
 /// (`OBJPMU+0x91a` set by `_nv019486rm` at `0x87108`).
 const FAN_COOLER_BOUNDED_LEVEL_MIN: u32 = 0x4ccd;
@@ -7493,57 +7632,88 @@ pub fn therm_monitors_info_tesla(clocks: &VbiosTeslaClocks, params: &mut [u8]) -
     status::OK
 }
 
+fn tesla_adc_active(&[slot, rail, id]: &[u8; 3], gpc_mask: u32) -> bool {
+    slot < 32 && rail <= 1 && clk_gpc_bit(id, 13).is_none_or(|b| (gpc_mask >> b) & 1 != 0)
+}
+
+fn tesla_adc_selected(d: &[u8; 3], gpc_mask: u32, slot_mask: u32) -> bool {
+    tesla_adc_active(d, gpc_mask) && (slot_mask >> d[0]) & 1 != 0
+}
+
+fn adc_fuse_reg(id: u8) -> u32 {
+    ADC_REGS.get(usize::from(id)).copied().unwrap_or(0)
+}
+
+fn tesla_adc_obj_mask(clocks: &VbiosTeslaClocks, gpc_mask: u32) -> Result<u32, NvStatus> {
+    let devs = clocks.adc_devices();
+    let mut obj_mask = 0u32;
+    for d in devs.iter().filter(|d| tesla_adc_active(d, gpc_mask)) {
+        if d[2] != 3 && adc_fuse_reg(d[2]) == 0 {
+            return Err(status::NOT_SUPPORTED);
+        }
+        obj_mask |= 1u32 << d[0];
+    }
+    (obj_mask != 0)
+        .then_some(obj_mask)
+        .ok_or(status::NOT_SUPPORTED)
+}
+
+fn tesla_adc_calibrate(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    slot_mask: u32,
+    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    cal: &mut [[u32; 2]; MAX_ADC_DEVICES],
+) -> Result<u8, NvStatus> {
+    let mut rd = |r, m| {
+        let w = read_bar0(r)?;
+        let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
+        ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
+    };
+    for slot in cal.iter_mut() {
+        *slot = clocks.adc_vbios_cal;
+    }
+    let fuse_rev = rd(0x2_164c, 0x3)? as u8;
+    let base = adc_fuse_decode(3, fuse_rev, rd(0x2_1650, 0x0fff_ffff)?);
+    let base_ok = base[0] != 0 && base[1] != 0;
+    for (i, d) in clocks.adc_devices().iter().enumerate() {
+        if !tesla_adc_selected(d, gpc_mask, slot_mask) {
+            continue;
+        }
+        let (s, ic) = if d[2] == 3 {
+            (Some(base[0]), Some(base[1]))
+        } else {
+            let raw = rd(adc_fuse_reg(d[2]), 0x7f_ffff)?;
+            let d = adc_fuse_decode(d[2], fuse_rev, raw);
+            let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
+            let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
+            (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
+        };
+        let (s, ic) = (s.unwrap_or(0), ic.unwrap_or(0));
+        if base_ok && s != 0 && ic != 0 {
+            cal[i] = [s, ic];
+        }
+    }
+    Ok(fuse_rev)
+}
+
 /// `0x208090a0` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_INFO`, 1704 B) on Tesla P4/P40 from VBIOS
 /// ADC Device Table 1.0 (`_nv000181rm`) and GP102/GP104/GP106 BAR0 fuse calibration (`_nv021167rm`).
 #[inline(never)]
 pub fn clk_adc_devices_info_tesla(
     clocks: &VbiosTeslaClocks,
     gpc_mask: u32,
-    mut read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
     params: &mut [u8],
 ) -> NvStatus {
     (|| -> Result<(), NvStatus> {
         if params.len() < 1704 {
             return Err(status::INVALID_PARAM_STRUCT);
         }
-        let devs = &clocks.adc_devices[..usize::from(clocks.adc_count).min(MAX_ADC_DEVICES)];
+        let obj_mask = tesla_adc_obj_mask(clocks, gpc_mask)?;
+        let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
+        let fuse_rev = tesla_adc_calibrate(clocks, gpc_mask, obj_mask, read_bar0, &mut cal)?;
         let gpc_on = |id, hi| clk_gpc_bit(id, hi).is_none_or(|b| (gpc_mask >> b) & 1 != 0);
-        let active = |&[slot, rail, id]: &[u8; 3]| slot < 32 && rail <= 1 && gpc_on(id, 13);
-        let mut obj_mask = 0u32;
-        let reg_for = |id: u8| ADC_REGS.get(usize::from(id)).copied().unwrap_or(0);
-        for d in devs.iter().filter(|d| active(d)) {
-            if d[2] != 3 && reg_for(d[2]) == 0 {
-                return Err(status::NOT_SUPPORTED);
-            }
-            obj_mask |= 1u32 << d[0];
-        }
-        if obj_mask == 0 {
-            return Err(status::NOT_SUPPORTED);
-        }
-        let mut rd = |r, m| {
-            let w = read_bar0(r)?;
-            let ok = !crate::gpu::bar0_poll::is_pri_fault_word(w) && (m <= 3 || w & m != m);
-            ok.then_some(w & m).ok_or(status::NOT_SUPPORTED)
-        };
-        let mut cal: [[u32; 2]; MAX_ADC_DEVICES] = core::array::from_fn(|_| clocks.adc_vbios_cal);
-        let fuse_rev = rd(0x2_164c, 0x3)? as u8;
-        let base = adc_fuse_decode(3, fuse_rev, rd(0x2_1650, 0x0fff_ffff)?);
-        let base_ok = base[0] != 0 && base[1] != 0;
-        for (i, &[_, _, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
-            let (s, ic) = if id == 3 {
-                (Some(base[0]), Some(base[1]))
-            } else {
-                let raw = rd(reg_for(id), 0x7f_ffff)?;
-                let d = adc_fuse_decode(id, fuse_rev, raw);
-                let sgn = |m| if raw & m != 0 { -1i32 } else { 1 };
-                let s = base[0].checked_add_signed(d[0] as i32 * sgn(0x800));
-                (s, base[1].checked_add_signed(d[1] as i32 * sgn(0x40_0000)))
-            };
-            let (s, ic) = (s.unwrap_or(0), ic.unwrap_or(0));
-            if base_ok && s != 0 && ic != 0 {
-                cal[i] = [s, ic];
-            }
-        }
         zero_slice(params);
         let fl = u32::from(clocks.adc_flags);
         #[rustfmt::skip]
@@ -7553,7 +7723,11 @@ pub fn clk_adc_devices_info_tesla(
         ];
         apply_words(params, &hdr);
         let naflls = &clocks.nafll_devices[..usize::from(clocks.nafll_count).min(MAX_NAFLL_DEVICES)];
-        for (i, &[slot, rail, id]) in devs.iter().enumerate().filter(|(_, d)| active(d)) {
+        for (i, d) in clocks.adc_devices().iter().enumerate() {
+            if !tesla_adc_active(d, gpc_mask) {
+                continue;
+            }
+            let [slot, rail, id] = *d;
             let shared = naflls.iter().fold(0u32, |m, n| {
                 let hit = (n[6] == slot || n[7] == slot) && n[0] < 32 && n[1] < 9 && n[2] < 32;
                 m | (u32::from(hit && gpc_on(n[2], 12)) << (n[2] & 31))
@@ -7568,6 +7742,60 @@ pub fn clk_adc_devices_info_tesla(
     })()
     .err()
     .unwrap_or(status::OK)
+}
+
+/// `0x208090a2` (`NV2080_CTRL_CMD_CLK_ADC_DEVICES_GET_CONTROL`, 524 B) on Tesla P4/P40 from VBIOS
+/// ADC Device Table 1.0 (`_nv057510rm`, `_nv012403rm`, `_nv017919rm`, `_nv012211rm`, `_nv018067rm`,
+/// `_nv012401rm`, `_nv012389rm`, `_nv016988rm`, `_nv016989rm`, `_nv000181rm`, `_nv021167rm`).
+#[inline(never)]
+pub fn clk_adc_devices_control_tesla(
+    clocks: &VbiosTeslaClocks,
+    gpc_mask: u32,
+    read_bar0: impl FnMut(u32) -> Result<u32, NvStatus>,
+    params: &mut [u8],
+) -> NvStatus {
+    if params.len() < 524 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let obj_mask = match tesla_adc_obj_mask(clocks, gpc_mask) {
+        Ok(mask) => mask,
+        Err(st) => return st,
+    };
+    // `_nv012403rm` selects `pAdcObjs->super` (`version = 3`, `_nv020139rm`) when input
+    // `params[8]` (`bDefault`) is 0 and `superDefault` (`version = 0xff`, `_nv017926rm`) when
+    // non-zero. `_nv017919rm` writes `params[0]` then imports input `super.objMask` at
+    // `params[4..8]` (`_nv012211rm` -> `_nv018067rm`), rejecting bits outside `obj_mask` with
+    // `NV_ERR_INVALID_DATA` without modifying `params[4..8]` or `params[8..12]`.
+    let version = if params[8] == 0 { 3 } else { 0xff };
+    let req_mask = crate::le::idx::u32(params, 4);
+    if (req_mask & !obj_mask) != 0 {
+        params[0] = version;
+        return status::INVALID_DATA;
+    }
+    if req_mask == 0 {
+        params[0] = version;
+        return status::OK;
+    }
+    let mut cal = [[0u32; 2]; MAX_ADC_DEVICES];
+    // stock divergence SD-4518: recalibrates live BAR0 fuses; maps BAR0/PRI errors to NOT_SUPPORTED.
+    if tesla_adc_calibrate(clocks, gpc_mask, req_mask, read_bar0, &mut cal).is_err() {
+        return status::NOT_SUPPORTED;
+    }
+    params[0] = version;
+    // `_nv012401rm` indexes entries at `0x0c + slot * 0x10`; V10 subclass `_nv012389rm` calls
+    // `_nv016988rm` -> `_nv016989rm` (`super.type`, `type` = V10, `overrideMode = 1` `USE_HW_REQ`)
+    // then copies 12 B `[0, slope, intercept]` (`dev[0x78..0x84]`) into `entry[0x04..0x10]`,
+    // leaving `entry[3]` and unrequested slots untouched.
+    for (i, d) in clocks.adc_devices().iter().enumerate() {
+        if !tesla_adc_selected(d, gpc_mask, req_mask) {
+            continue;
+        }
+        let at = 0x0c + usize::from(d[0]) * 0x10;
+        (params[at], params[at + 1], params[at + 2]) = (1, 1, 1);
+        let words = [(at + 4, 0), (at + 8, cal[i][0]), (at + 12, cal[i][1])];
+        apply_words(params, &words);
+    }
+    status::OK
 }
 
 /// `0x208090b0` (`NV2080_CTRL_CMD_CLK_NAFLL_DEVICES_GET_INFO`, 928 B) on Tesla P4/P40 from VBIOS
@@ -8981,6 +9209,10 @@ impl VbiosTeslaClocks {
         for prog in &mut self.clk_progs {
             crate::le::idx::zero(prog);
         }
+    }
+
+    fn adc_devices(&self) -> &[[u8; 3]] {
+        &self.adc_devices[..usize::from(self.adc_count).min(MAX_ADC_DEVICES)]
     }
 
     fn clear_nafll(&mut self) {
@@ -10603,30 +10835,33 @@ impl PerfGroupTable {
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
     }
 
-    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
-    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
-    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
-    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
-    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-        const MAX_FAN_SLOTS: u32 = 32;
-        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
-        if self.version & 0xf0 != 0x10
-            || self.header_size < 4
-            || self.entry_size < 0x16
-            || !crate::gpu::rom_bit::table_extent_fits(
+    fn v1_fits(&self, min_entry: u32) -> bool {
+        self.version & 0xf0 == 0x10
+            && self.header_size >= 4
+            && self.entry_size >= min_entry
+            && crate::gpu::rom_bit::table_extent_fits(
                 PROM_BYTES as usize,
                 self.ptr as usize,
                 self.header_size as usize,
                 self.entry_size as usize,
                 self.count as usize,
             )
-        {
+    }
+
+    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
+    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
+    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
+    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
+    fn fan_cooler_mask(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<u32> {
+        const MAX_FAN_SLOTS: u32 = 32;
+        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
+        if !self.v1_fits(0x16) {
             return None;
         }
-        let mut built = false;
+        let mut mask = 0u32;
         // The extent check above bounds the stride arithmetic and all RPM reads.
         let mut entry = self.ptr + self.header_size;
-        for _ in 0..self.count {
+        for slot in 0..self.count {
             if matches!(prom_u8(rd32, entry), 1 | 2) {
                 // Passive rows consume no slots. The cap applies once we see an active row.
                 if self.count > MAX_FAN_SLOTS {
@@ -10639,11 +10874,15 @@ impl PerfGroupTable {
                 if (rpm & 0xffff) > (rpm >> 16) {
                     return None;
                 }
-                built = true;
+                mask |= 1u32 << slot;
             }
             entry += self.entry_size;
         }
-        Some(built)
+        Some(mask)
+    }
+
+    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        self.fan_cooler_mask(rd32).map(|m| m != 0)
     }
 }
 

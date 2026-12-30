@@ -9021,7 +9021,6 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn nv_rs_test_link_caps_arm(on: bool);
-        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     }
     const BAD: u32 = 0xbadf_5040;
     let test_node = test_rmapi_node();
@@ -9088,7 +9087,6 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
         fn nv_rs_test_link_caps_arm(on: bool);
-        fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     }
     let test_node = test_rmapi_node();
     let node = test_node.node;
@@ -19989,12 +19987,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
 /// `node` was initialized; the caller holds the node mutex.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_gpu_open(node: *mut Node, minor: u32) -> i32 {
+    // SAFETY: `node` was initialized and the caller holds the node mutex, serializing
+    // access to `*node` and `ANY_CE_INVALIDATED`.
     unsafe {
         if !valid(node) {
             return EINVAL;
         }
         match (&mut *node).gpu_open(minor) {
-            Ok(()) => 0,
+            Ok(()) => {
+                #[cfg(not(nv_rs_edu_guest))]
+                if (&*node).gpus.any_ce_invalidated() {
+                    ANY_CE_INVALIDATED = true;
+                }
+                0
+            }
             Err(error) => error,
         }
     }
@@ -20134,7 +20140,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         match (&mut *node).gpu_attach_registers(minor, &words) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                retry_prom_read(&mut *node, minor);
+                {
+                    retry_prom_read(&mut *node, minor);
+                    if (&*node).gpus.any_ce_invalidated() {
+                        ANY_CE_INVALIDATED = true;
+                    }
+                }
                 // The QEMU EDU fixture supplies the recorded GV100 static info alongside its
                 // register transcript. It has no FECS or physical graphics engine to start.
                 #[cfg(nv_rs_edu_guest)]

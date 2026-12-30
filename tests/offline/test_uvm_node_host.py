@@ -256,6 +256,9 @@ MOCK_HEADERS: dict[str, str] = {
         #define ATOMIC_INIT(i) { (i) }
         static inline int atomic_read(const atomic_t *v) { return READ_ONCE(v->counter); }
         static inline void atomic_set(atomic_t *v, int i) { WRITE_ONCE(v->counter, i); }
+        static inline void atomic_or(int i, atomic_t *v) {
+            WRITE_ONCE(v->counter, READ_ONCE(v->counter) | i);
+        }
         static inline void atomic_andnot(int i, atomic_t *v) {
             WRITE_ONCE(v->counter, READ_ONCE(v->counter) & ~i);
         }

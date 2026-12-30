@@ -3303,6 +3303,9 @@ pub struct GpuFacts {
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
     pub vbios_fan_cooler_built: Option<bool>,
+    /// VBIOS Fan Policy Table 1.0 (`BIT 'P'` `+0x5c`) decoded for `0x20808532`.
+    pub vbios_fan_policies:
+        Option<crate::rmapi::nvml_ctrl::VbiosTableRef<crate::rmapi::nvml_ctrl::VbiosFanPolicies>>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
     /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
@@ -3695,6 +3698,7 @@ impl GpuFacts {
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
+            vbios_fan_policies: None,
             vbios_fan_pwm_inverted: false,
             live_fan_pwm_fxp16: None,
             live_fan_cooler_identity: None,
@@ -3819,13 +3823,23 @@ impl GpuFacts {
         }
         Some(match self.ce {
             CeState::Loaded(mapping) => kernel_ce::stage(fuse, &mapping),
-            // With the mapping unknown the class list is taken as unaffected, which holds
-            // unless every copy engine is stubbed.
+            // On GV100 there is no arch default for an unknown CE map: CE caps return
+            // NOT_SUPPORTED and `engine_stage` returns None, so stub all 9 copy engines
+            // here as well until a live read publishes a verified mapping (#735).
+            CeState::Unknown if self.is_gv100() => Stage::Loaded(fuse, 0x1ff),
+            // With the mapping unknown on non-GV100 (or not yet loaded) the class list
+            // is taken as unaffected, which holds unless every copy engine is stubbed.
             CeState::NotLoaded | CeState::Unknown => Stage::Swept(fuse),
             // Failed post-switch snapshot: stub all 9 copy engines so copy-class admission is
             // blocked until a subsequent refresh reads back a verified CE mapping.
             CeState::Invalidated => Stage::Loaded(fuse, 0x1ff),
         })
+    }
+    /// Whether this GPU's copy-engine map needs an on-demand BAR0 refresh: `Invalidated` on any
+    /// GPU, or `Unknown` on a GV100 (which has no arch default and stays blocked until a live
+    /// register read succeeds; #735).
+    pub fn ce_needs_refresh(&self) -> bool {
+        self.ce == CeState::Invalidated || (self.ce == CeState::Unknown && self.is_gv100())
     }
     /// The class database the engine table is built from; unknown on GV100 when the copy-engine
     /// registers were not read. Maxwell/Pascal fall back to `Stage::Swept(fuse)`.
@@ -7879,8 +7893,9 @@ pub struct DmaMapRecord {
     pub phys_backing: Option<Backing>,
     pub pending_cleanup: bool,
     pub hw_mapped: bool,
-    /// Memory Mapper reservation or recovery record. `hw_mapped` marks the pin handoff.
-    pub mem_mapper_cleanup: bool,
+    /// Made by a memory mapper: a bind, or with `pending_cleanup` a reservation or recovery record, whose `hw_mapped`
+    /// marks the pin handoff.
+    pub mem_mapper: bool,
     /// True when `dma` is a `FLAG_SPARSE` virtual allocation (so freeing backing memory while
     /// `dma` remains live restores sparse PTEs).
     pub dma_sparse: bool,
@@ -7889,20 +7904,51 @@ pub struct DmaMapRecord {
     pub made: Option<DmaMapMade>,
 }
 
+/// The memory of a bind that a memory mapper made.
+#[derive(Clone, Copy, Debug)]
+pub struct BoundMemory {
+    pub memory: u32,
+    pub resolved_mem: u32,
+    pub made: Option<DmaMapMade>,
+}
+
+/// A bind that [`GpuClasses::split_bind`] made two records of.
+pub(super) struct SplitBind {
+    left: usize,
+    right: usize,
+    whole: DmaMapRecord,
+}
+
 /// What a mapping's page table entries were made from, next to the backing ([`DmaMapRecord::made`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DmaMapMade {
     /// The first 4 KiB page of the backing.
     pub page: u32,
-    /// `NVOS46_FLAGS`, without `PTE_KIND_OVERRIDE`.
+    /// `NVOS46_FLAGS`.
     pub flags: u32,
+    /// The page kind with `PTE_KIND_OVERRIDE`, else 0.
+    pub kind: u8,
 }
 
 impl DmaMapMade {
-    /// `None` for a mapping with a kind of its own (`NVOS46_FLAGS_PTE_KIND_OVERRIDE`), which is not kept.
-    pub(super) fn new(offset: u64, flags: u32) -> Option<Self> {
-        let page = u32::try_from(offset >> 12).ok()?;
-        (flags & 0x0008_0000 == 0).then_some(Self { page, flags })
+    /// `kind`: the one that `NVOS46_FLAGS_PTE_KIND_OVERRIDE` asks for. A compressible one does no harm in a move: the
+    /// memory that moves has an uncompressed kind, and [`memory::resolve_mapping_pte_kind`] then uses that of `kind`.
+    pub fn new(offset: u64, flags: u32, kind: u32) -> Option<Self> {
+        let kind = if flags & 0x0008_0000 != 0 { kind } else { 0 };
+        Some(Self {
+            page: u32::try_from(offset >> 12).ok()?,
+            flags,
+            kind: u8::try_from(kind).ok()?,
+        })
+    }
+
+    /// Of the part that begins `bytes` further on.
+    fn skip(self, bytes: u64) -> Option<Self> {
+        let page = u64::from(self.page).checked_add(bytes >> 12)?;
+        Some(Self {
+            page: u32::try_from(page).ok()?,
+            ..self
+        })
     }
 }
 
@@ -8601,12 +8647,31 @@ fn held_elsewhere<A: RmAlloc>(
 }
 
 impl DmaMapRecord {
+    /// The mapping without its first `bytes`.
+    fn skip(self, bytes: u64) -> Self {
+        Self {
+            va: self.va.saturating_add(bytes),
+            size: self.size.saturating_sub(bytes),
+            made: self.made.and_then(|made| made.skip(bytes)),
+            ..self
+        }
+    }
+
+    /// Whether it lies, in part, in `[va, end)`.
+    fn overlaps(&self, va: u64, end: u64) -> bool {
+        self.size != 0 && self.va < end && self.va.saturating_add(self.size) > va
+    }
+
+    /// Whether it is a bind of a memory mapper.
+    fn is_bind(&self) -> bool {
+        self.mem_mapper && !self.pending_cleanup
+    }
+
     /// Whether the driver can write the page table entries of this live mapping again, for another backing.
     fn rewritable(&self) -> bool {
         self.made.is_some()
             && self.hw_mapped
             && !self.pending_cleanup
-            && !self.mem_mapper_cleanup
             && self.size != 0
             && self.space_id != 0
             && self.space_pdb != 0
@@ -11856,6 +11921,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             self.dma_maps_pending += 1;
             return;
         }
+        if rec.mem_mapper {
+            self.memory.bump_dma_ref(rec.client, rec.resolved_mem, 1);
+        }
         if rec.client == 0 {
             return;
         }
@@ -11919,6 +11987,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if rec.pending_cleanup {
             self.dma_maps_pending = self.dma_maps_pending.saturating_sub(1);
             return;
+        }
+        if rec.mem_mapper {
+            self.memory.bump_dma_ref(rec.client, rec.resolved_mem, -1);
         }
         if rec.client == 0
             || self.dma_map_refs_disabled
@@ -12457,7 +12528,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
                 phys_backing: None,
                 pending_cleanup: false,
                 hw_mapped: false,
-                mem_mapper_cleanup: false,
+                mem_mapper: false,
                 dma_sparse: false,
                 made: None,
             })
@@ -12855,11 +12926,9 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         self.dma_maps.iter().flatten().any(|rec| {
             rec.pending_cleanup == pending_cleanup
-                && rec.size != 0
+                && rec.overlaps(va, end)
                 && (dma_record_matches_space(rec, gpu, space_pdb, space_id)
                     || (rec.client != 0 && rec.client == client && rec.dma == dma))
-                && rec.va < end
-                && rec.va.saturating_add(rec.size) > va
         })
     }
 
@@ -12885,8 +12954,124 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let _ = self.dma_map_clear(slot);
     }
 
+    /// The reserved record becomes that of a bind, and keeps its pin.
+    pub(super) fn commit_bind(&mut self, slot: usize, bound: BoundMemory, dma_sparse: bool) {
+        let record = self.dma_maps[slot].expect("reserved Memory Mapper MAP");
+        self.dma_map_set(
+            slot,
+            DmaMapRecord {
+                memory: bound.memory,
+                resolved_mem: bound.resolved_mem,
+                made: bound.made,
+                pending_cleanup: false,
+                hw_mapped: true,
+                dma_sparse,
+                ..record
+            },
+        );
+    }
+
+    /// Before a memory mapper unmaps `[va, end)` of `(client, dma)`: no mapping of the RM API may be there. A bind that
+    /// goes on at both ends of the range becomes two, so that [`Self::cut_binds`] cannot fail; [`Self::join_bind`]
+    /// undoes that.
+    pub(super) fn split_bind(
+        &mut self,
+        (client, dma): (u32, u32),
+        (gpu, space_pdb, space_id): (u32, u64, u64),
+        va: u64,
+        end: u64,
+    ) -> Result<Option<SplitBind>, NvStatus> {
+        let mut around = None;
+        for (idx, rec) in self.dma_maps.iter().enumerate() {
+            let Some(rec) = rec.filter(|rec| !rec.pending_cleanup && rec.overlaps(va, end)) else {
+                continue;
+            };
+            let in_space = dma_record_matches_space(&rec, gpu, space_pdb, space_id);
+            if !rec.is_bind() && (in_space || (rec.client, rec.dma) == (client, dma)) {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            if in_space && rec.va < va && rec.va.saturating_add(rec.size) > end {
+                around = Some((idx, rec));
+            }
+        }
+        let Some((idx, rec)) = around else {
+            return Ok(None);
+        };
+        let left = va - rec.va;
+        let backing = rec.phys_backing.ok_or(status::INVALID_STATE)?;
+        if !self.memory.pin_bind(rec.phys_gpu, backing) {
+            return Err(status::NO_MEMORY);
+        }
+        let Some(right) = self.reserve_unconfirmed_dma_map(rec.skip(left)) else {
+            self.memory.unpin_export(rec.phys_gpu, backing);
+            return Err(status::NO_MEMORY);
+        };
+        self.dma_map_set(idx, DmaMapRecord { size: left, ..rec });
+        Ok(Some(SplitBind {
+            left: idx,
+            right,
+            whole: rec,
+        }))
+    }
+
+    /// The unmap that [`Self::split_bind`] prepared has failed: the bind is one record with one pin again.
+    pub(super) fn join_bind(&mut self, split: SplitBind) {
+        let _ = self.dma_map_clear(split.right);
+        if let Some(backing) = split.whole.phys_backing {
+            self.memory.unpin_export(split.whole.phys_gpu, backing);
+        }
+        self.dma_map_set(split.left, split.whole);
+    }
+
+    /// Takes `[va, end)`, whose entries are gone, out of the binds. The memory of a bind that ends may be freed.
+    pub(super) fn cut_binds(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        (gpu, space_pdb, space_id): (u32, u64, u64),
+        va: u64,
+        end: u64,
+    ) {
+        for idx in 0..self.dma_maps.len() {
+            let Some(rec) = self.dma_maps[idx].filter(|rec| {
+                rec.is_bind()
+                    && rec.overlaps(va, end)
+                    && dma_record_matches_space(rec, gpu, space_pdb, space_id)
+            }) else {
+                continue;
+            };
+            if rec.va < va {
+                self.dma_map_set(
+                    idx,
+                    DmaMapRecord {
+                        size: va - rec.va,
+                        ..rec
+                    },
+                );
+            } else if rec.va.saturating_add(rec.size) > end {
+                self.dma_map_set(idx, rec.skip(end - rec.va));
+            } else {
+                let _ = self.dma_map_clear(idx);
+                if let Some(backing) = rec.phys_backing {
+                    self.unpin_and_release_backing(
+                        os,
+                        engine,
+                        rec.phys_gpu,
+                        rec.phys_size,
+                        backing,
+                    );
+                }
+            }
+        }
+        self.retry_pending_native_root_releases(engine);
+    }
+
     pub(super) fn commit_unconfirmed_dma_map(&mut self, slot: usize, size: u64, dma_sparse: bool) {
         let mut record = self.dma_maps[slot].expect("reserved Memory Mapper MAP");
+        // Entries that nobody writes again may point to the memory.
+        if let Some(backing) = record.phys_backing {
+            self.memory.end_return(backing);
+        }
         if !dma_sparse {
             record.client = 0;
             record.dma = 0;
@@ -12950,17 +13135,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         if removed_full {
             let _ = self.dma_map_clear(idx);
         } else {
-            self.dma_map_set(
-                idx,
-                DmaMapRecord {
-                    va: rec.va.saturating_add(size),
-                    size: rec.size.saturating_sub(size),
-                    made: rec.made.and_then(|made| {
-                        DmaMapMade::new((u64::from(made.page) << 12).checked_add(size)?, made.flags)
-                    }),
-                    ..rec
-                },
-            );
+            self.dma_map_set(idx, rec.skip(size));
         }
         Some((rec, removed_full))
     }
@@ -15258,10 +15433,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(rec) = self.classes.dma_maps[idx] else {
             return;
         };
-        if !rec.pending_cleanup || (rec.mem_mapper_cleanup && !rec.hw_mapped) {
+        if !rec.pending_cleanup || (rec.mem_mapper && !rec.hw_mapped) {
             return;
         }
-        if rec.mem_mapper_cleanup
+        if rec.mem_mapper
             && self
                 .engine
                 .space_retired(rec.gpu, rec.space_pdb, rec.space_id)
@@ -15291,7 +15466,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 restore_sparse,
             );
             st == status::OK
-                || (!rec.mem_mapper_cleanup
+                || (!rec.mem_mapper
                     && self.engine.has_engine()
                     && !self
                         .engine
@@ -15328,7 +15503,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let Some(rec) = self.classes.dma_maps[idx] else {
                 continue;
             };
-            if rec.gpu == gpu && rec.mem_mapper_cleanup && rec.hw_mapped {
+            if rec.gpu == gpu && rec.mem_mapper && rec.pending_cleanup && rec.hw_mapped {
                 if hardware_quiesced {
                     self.retire_pending_unmap_cleanup_at(idx, rec);
                 } else {
@@ -16848,7 +17023,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             phys_backing: None,
                             pending_cleanup: true,
                             hw_mapped: true,
-                            mem_mapper_cleanup: false,
+                            mem_mapper: false,
                             dma_sparse: false,
                             made: None,
                         })
@@ -17788,6 +17963,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         .filter(|c| c.adc_count > 0 && c.nafll_read) =>
             {
                 crate::rmapi::nvml_ctrl::clk_adc_devices_info_tesla(
+                    clocks,
+                    gpu.tesla_gpc_mask(),
+                    |reg| self.engine.read_bar0(entry.gpu_id, reg),
+                    params,
+                )
+            }
+            ctrl_ext4::CMD_CLK_90A2
+                if gpu.is_physical()
+                    && let Some(clocks) = gpu
+                        .tesla_clocks()
+                        .filter(|c| c.adc_count > 0 && c.nafll_read) =>
+            {
+                crate::rmapi::nvml_ctrl::clk_adc_devices_control_tesla(
                     clocks,
                     gpu.tesla_gpc_mask(),
                     |reg| self.engine.read_bar0(entry.gpu_id, reg),
@@ -18957,6 +19145,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_cooler_identity,
                 params,
             ),
+            // 0x20808532 `_nv057644rm`: NV2080_CTRL_CMD_FAN_POLICY_GET_INFO (336 B).
+            ctrl_ext4::CMD_THERM_8532 => match gpu.vbios_fan_policies {
+                Some(p) => {
+                    p.with_table(|t| crate::rmapi::nvml_ctrl::fan_policy_get_info(t, params))
+                }
+                None => crate::rmapi::nvml_ctrl::fan_policy_get_info(None, params),
+            },
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.
             CMD_GR_INFO
             | ctrl_ext6::CMD_GR_1228
@@ -20716,7 +20911,7 @@ mod waiter_tests {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };
@@ -21009,7 +21204,7 @@ mod lowest_indexed_slot_tests {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };
@@ -21085,7 +21280,7 @@ mod lowest_indexed_slot_tests {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };
@@ -21149,7 +21344,7 @@ mod lowest_indexed_slot_tests {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };
@@ -21215,7 +21410,7 @@ mod lowest_indexed_slot_tests {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: true,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };
@@ -21336,7 +21531,7 @@ mod lowest_indexed_slot_tests {
             phys_backing: None,
             pending_cleanup: false,
             hw_mapped: false,
-            mem_mapper_cleanup: false,
+            mem_mapper: false,
             dma_sparse: false,
             made: None,
         };

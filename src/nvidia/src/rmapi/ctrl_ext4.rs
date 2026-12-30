@@ -770,3 +770,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
     };
     Some(st)
 }
+
+#[cfg(test)]
+#[path = "ctrl_ext4_tests.rs"]
+mod tests;

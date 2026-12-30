@@ -37,6 +37,7 @@
 #include <linux/timekeeping.h>
 #include <linux/workqueue.h>
 #include "hwmon_adapter.h"
+#include "nv_rs_pci_id.h"
 
 #define NV_RS_HWMON_MAX_GPUS 32
 #define NV_RS_HWMON_POLL_MAX_MS 60000u
@@ -323,13 +324,6 @@ static struct nv_rs_hwmon_slot *nv_rs_hwmon_lock_slot(u32 gpu_id,
                                                       unsigned long *flags)
 {
     return nv_rs_hwmon_lock_slot_at(gpu_id, nv_rs_hwmon_capture_reg_seq(), flags);
-}
-
-static u32 nv_rs_hwmon_gpu_id(struct pci_dev *pdev)
-{
-    return (((u32)pci_domain_nr(pdev->bus) & 0xffffu) << 16) |
-           ((u32)pdev->bus->number << 8) |
-           (u32)PCI_SLOT(pdev->devfn);
 }
 
 /* Board-specific live-TSENSE temp1_label. The owner's thermal controller
@@ -1547,7 +1541,7 @@ int nv_rs_hwmon_register(struct pci_dev *pdev)
 {
     if (!pdev)
         return -EINVAL;
-    return nv_rs_hwmon_register_dev(&pdev->dev, nv_rs_hwmon_gpu_id(pdev));
+    return nv_rs_hwmon_register_dev(&pdev->dev, nv_rs_pci_dev_id32(pdev));
 }
 
 void nv_rs_hwmon_unregister(struct pci_dev *pdev)

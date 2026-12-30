@@ -58,6 +58,10 @@ bool nv_rs_uvm_pma_window_enabled(void);
 bool nv_rs_unlock_ada_tensor(void);
 bool nv_rs_gsp_sleep_selftest(void);
 void nv_rs_ada_tensor_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 ss0, u32 ss1);
+bool nv_rs_unlock_ada_tpc(void);
+u32 nv_rs_ada_tpc_drop_ms(void);
+void nv_rs_ada_tpc_unlock_log(u32 gpu_id, u8 status, u32 plm, u32 active_tpcs,
+                              u32 candidate_tpcs, u32 detail);
 bool nv_rs_unlock_nvenc_sessions(void);
 bool nv_rs_disable_cuda_p2(void);
 struct nv_rs_gsp_clk_snapshot {

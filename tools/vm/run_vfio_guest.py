@@ -278,7 +278,8 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
     The source directory (the override, else dkms then target/stock-580-kmods) is opened once and every
     module is opened relative to that fd with O_NOFOLLOW. nvidia.ko is required. nvidia-uvm.ko is required
     for an automatically selected source and whenever `require_uvm`; an explicitly chosen directory may lack
-    it otherwise, and the record then says `uvm_loaded: false`. A missing directory moves on to the next
+    it otherwise, and the record then says `uvm_staged: false, uvm_loaded: false` (when staged, `uvm_loaded`
+    stays None until the guest emits `NV_RS_VFIO_UVM_LOADED`). A missing directory moves on to the next
     default source; any other error opening it is reported, not skipped.
     Returns the report record: source kind, directory, per-module SHA-256 of the staged bytes, version."""
     default = [Path(f"/usr/lib/modules/{kver}/updates/dkms"), ROOT / "target/stock-580-kmods"]
@@ -313,8 +314,10 @@ def stage_stock_modules(override: Optional[Path], kver: str, dst_dir: Path,
                     mods[ko.name] = digest
         finally:
             os.close(dfd)
+        uvm_staged = "nvidia-uvm.ko" in mods
         return {"source": "override" if override else "default", "dir": str(d), "modules": mods,
-                "uvm_loaded": "nvidia-uvm.ko" in mods,
+                "uvm_staged": uvm_staged,
+                "uvm_loaded": False if not uvm_staged else None,
                 "version": module_version(dst_dir / "nvidia.ko")}
     raise ValueError("no stock nvidia.ko the guest can load (--stock-kmods-dir, dkms, target/stock-580-kmods)")
 
@@ -1911,6 +1914,16 @@ def serial_lines(text: str) -> List[str]:
     return re.split(r"[\r\n]+", text)
 
 
+def guest_loaded_uvm(text: str) -> bool:
+    """True when the guest init marked UVM as loaded: the marker on its own line (printk timestamp allowed)
+    before the NV_RS_VFIO_RUN_START line, so nothing the workload prints can count."""
+    for line in serial_lines(text):
+        mark = re.fullmatch(r"(?:\[[^\]]*\]\s*)*(NV_RS_VFIO_UVM_LOADED|NV_RS_VFIO_RUN_START)", line.strip())
+        if mark:
+            return mark[1] == "NV_RS_VFIO_UVM_LOADED"
+    return False
+
+
 def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
@@ -2728,7 +2741,11 @@ def build_initramfs(
 
     if driver == "stock":
         stock_dir_init = 'STOCK_DIR="/kmods/stock"'
-        uvm_load = '( [ ! -f "$STOCK_DIR/nvidia-uvm.ko" ] || insmod "$STOCK_DIR/nvidia-uvm.ko" )'
+        uvm_load = (
+            '( if [ -f "$STOCK_DIR/nvidia-uvm.ko" ]; then '
+            'insmod "$STOCK_DIR/nvidia-uvm.ko" && mark "NV_RS_VFIO_UVM_LOADED"; '
+            'else mark "NV_RS_VFIO_UVM_ABSENT"; fi )'
+        )
         load_block = f"""
 {stock_dir_init}
 {stock_drm_preload_line(kver)}
@@ -3883,9 +3900,9 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
     if kernel_sha256 is None:
         ap.error(f"{vmlinuz_path}: cannot hash staged guest kernel (nothing was locked or unbound)")
     stock_version = stock["version"] if stock else None
-    if stock and not stock["uvm_loaded"]:
+    if stock and not stock["uvm_staged"]:
         print("NOTE: nvidia-uvm.ko is not in the chosen stock module directory; the guest runs WITHOUT UVM "
-              "(recorded as stock.uvm_loaded=false in the report)", flush=True)
+              "(recorded as stock.uvm_staged=false, stock.uvm_loaded=false in the report)", flush=True)
     if args.require_stock_version and not stock_version:
         ap.error("cannot determine stock nvidia.ko version (host phase: nothing was locked or unbound)")
     if args.expect_stock_version and stock_version != args.expect_stock_version:
@@ -4088,7 +4105,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
-        return {
+        result: Dict[str, Any] = {
             "passed": passed,
             "booted": booted,
             "elapsed_ms": elapsed_ms,
@@ -4110,6 +4127,10 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "host_oops_error": host_oops_error,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
+        if stock is not None:
+            uvm_loaded = bool(stock.get("uvm_staged")) and guest_loaded_uvm(out)
+            result["stock"] = {**stock, "uvm_loaded": uvm_loaded}
+        return result
 
     try:
         report = run_lifecycle(report_out, run_id, base, do_run, flag=flag, phase=phase, workspace=workspace)

@@ -113,6 +113,17 @@ void mutex_unlock(struct mutex *m);
 #endif
 """
 
+MOCK_SPINLOCK_H = r"""
+#ifndef _MOCK_LINUX_SPINLOCK_H
+#define _MOCK_LINUX_SPINLOCK_H
+typedef struct { int locked; } spinlock_t;
+#define DEFINE_SPINLOCK(x) spinlock_t x = { 0 }
+static inline void spin_lock_init(spinlock_t *l) { l->locked = 0; }
+#define spin_lock_irqsave(l, flags) do { (flags) = 0; (l)->locked++; } while (0)
+#define spin_unlock_irqrestore(l, flags) do { (void)(flags); (l)->locked--; } while (0)
+#endif
+"""
+
 MOCK_SLAB_H = r"""
 #ifndef _MOCK_LINUX_SLAB_H
 #define _MOCK_LINUX_SLAB_H
@@ -1033,6 +1044,7 @@ def _write_mock_headers(inc_dir: Path) -> None:
         ),
         "linux/list.h": MOCK_LIST_H,
         "linux/mutex.h": MOCK_MUTEX_H,
+        "linux/spinlock.h": MOCK_SPINLOCK_H,
         "linux/slab.h": MOCK_SLAB_H,
         "linux/module.h": MOCK_MODULE_H,
         "linux/ctype.h": MOCK_CTYPE_H,

@@ -1,5 +1,6 @@
 """Check both Tensor Core benchmark kernels without opening a CUDA device."""
 import ctypes
+import json
 import re
 import runpy
 import shutil
@@ -43,6 +44,40 @@ class TensorPtxTests(unittest.TestCase):
         for sm in (52, 61, 70, 72):
             with self.subTest(sm=sm), self.assertRaisesRegex(RuntimeError, "requires sm_75"):
                 build_mma_ptx(sm, True)
+
+    def test_rate_uses_unrounded_event_milliseconds_at_the_threshold(self):
+        cases = (
+            (38.9999, 39.0, 0.78, "half"),
+            (39.0, 39.0, 0.78, "full"),
+            (39.0001, 39.0, 0.78, "full"),
+            (62.6875, 62.688, 1.254, "full"),
+        )
+        for fp16_ms, displayed_ms, ratio, rate in cases:
+            with self.subTest(fp16_ms=fp16_ms):
+                attrs = iter((1, 8, 0))
+                times = iter((50.0, fp16_ms))
+
+                def write(out, values):
+                    out._obj.value = next(values)
+                    return 0
+
+                cu = mock.MagicMock()
+                for name in ("cuInit", "cuDeviceGet", "cuDeviceGetName", "cuCtxCreate_v2", "cuMemAlloc_v2",
+                             "cuModuleLoadDataEx", "cuModuleGetFunction", "cuEventCreate", "cuLaunchKernel",
+                             "cuCtxSynchronize", "cuEventRecord", "cuEventSynchronize", "cuModuleUnload"):
+                    getattr(cu, name).return_value = 0
+                cu.cuDeviceGetAttribute.side_effect = lambda out, *_: write(out, attrs)
+                cu.cuEventElapsedTime.side_effect = lambda out, *_: write(out, times)
+                main = TOOL["main"]
+                with mock.patch.dict(main.__globals__, load_cuda=lambda: cu), \
+                        mock.patch("sys.argv", ["bench", "--repeats", "1"]), mock.patch("builtins.print") as output:
+                    self.assertEqual(main(), 0)
+                report = json.loads(output.call_args.args[0])
+                # A single sample must give identical best and median times.
+                self.assertEqual(report["fp16_to_fp16_acc"]["median_ms"], displayed_ms)
+                self.assertEqual(report["fp16_to_fp16_acc"]["best_ms"], displayed_ms)
+                self.assertEqual(report["fp32_to_fp16_ratio"], ratio)
+                self.assertEqual(report["inferred_rate"], rate)
 
     def test_throughput_counts_the_operations_of_the_shape(self):
         def elapsed(out, _start, _stop):

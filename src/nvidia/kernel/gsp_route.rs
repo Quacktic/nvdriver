@@ -18,6 +18,7 @@ use nv_rs_core::gpu::fb_heap_gmc;
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::rm_ctrl_cache::{tail_route_is_default, Lookup, RmCtrlCache};
 use nv_rs_core::rmapi::channel::Engine;
+use nv_rs_core::rmapi::gpu::{BoundMemory, DmaMapMade};
 use nv_rs_core::rmapi::mem_mapper::{
     classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperPoolState, MemMapperQueue,
 };
@@ -7778,9 +7779,9 @@ fn post_map_memory_dma(
     }
 }
 
-/// Writes the page table entries of every RM API mapping of `client`'s memory `handle` again, for the backing that it has
-/// now. The caller has stopped the channels of the space and holds both backings. After false some of them may still
-/// point to the other backing, or to nothing.
+/// Writes the page table entries of every RM API mapping and memory mapper bind of `client`'s memory `handle` again, for
+/// the backing that it has now. The caller has stopped the channels of the space and holds both backings. After false
+/// some of them may still point to the other backing, or to nothing.
 #[inline(never)]
 pub(crate) fn rewrite_dma_maps(node: &Node, gpu: u32, client: u32, handle: u32) -> bool {
     let (Some(g), Some(mem)) = (ga10x::get(gpu), node.classes.memory.find(client, handle)) else {
@@ -7813,7 +7814,7 @@ pub(crate) fn rewrite_dma_maps(node: &Node, gpu: u32, client: u32, handle: u32) 
             space: 0,
             access_ro,
         };
-        matches!(map_dma_ga10x(node, g, &map, handle, made.flags, 0), Ok(true))
+        matches!(map_dma_ga10x(node, g, &map, handle, made.flags, u32::from(made.kind)), Ok(true))
     })
 }
 
@@ -8191,6 +8192,7 @@ fn exec_mm_map(
     if eff_phys_off > phys.size || op.size > phys.size - eff_phys_off {
         return Err(ST_INVALID_ARGUMENT);
     }
+    // May be a page more than an unbind of `op.size` covers (stock divergence SD-4852).
     let span = (eff_phys_off & 0xfff)
         .checked_add(op.size)
         .and_then(|s| s.div_ceil(0x1000).checked_mul(0x1000))
@@ -8252,7 +8254,11 @@ fn exec_mm_map(
         .and_then(|g| map_dma_ga10x(node, g, &map, op.h_phys, op.dma_flags, op.kind_override))
         .and_then(|mapped| {
             if mapped {
-                Ok(())
+                Ok(BoundMemory {
+                    memory: op.h_phys,
+                    resolved_mem: resolved_phys,
+                    made: DmaMapMade::new(map.aligned_off, op.dma_flags, op.kind_override),
+                })
             } else {
                 Err((ST_INVALID_ARGUMENT, 0, true))
             }
@@ -8312,23 +8318,17 @@ fn exec_mm_op(
             else {
                 return Ok(true);
             };
-            // Live RMAPI DMA mappings must be unmapped via NV04_UNMAP_MEMORY_DMA.
-            node.check_mem_mapper_dma_ownership(
-                mm.client,
-                op.h_virt,
-                mm.gpu,
-                unmap.root,
-                unmap.space_id,
-                unmap.va..unmap.end,
-            )
-            .map_err(|st| st.0)?;
-            let result = unmap_dma_ga10x_no_flush(g, &unmap);
-            // The range may hold several binds, and holes: what the unmap saw of it says nothing about the rest.
-            if g.mem.cached_sysmem {
-                g.mem.set_l2_stale(unmap.root);
-            }
-            sync_dma_vas(g, unmap.root)?;
-            result.map_err(|_| ST_NO_MEMORY)?;
+            let os = &mut crate::rmapi_node::memory_os::KernelOs;
+            let space = (mm.gpu, unmap.root, unmap.space_id);
+            node.unbind_mem_mapper(os, engine, (mm.client, op.h_virt), space, unmap.va..unmap.end, || {
+                let result = unmap_dma_ga10x_no_flush(g, &unmap);
+                // The range may hold several binds, and holes: what the unmap saw of it says nothing about the rest.
+                if g.mem.cached_sysmem {
+                    g.mem.set_l2_stale(unmap.root);
+                }
+                sync_dma_vas(g, unmap.root)?;
+                result.map_err(|_| ST_NO_MEMORY)
+            })?;
             Ok(true)
         }
         // 3: SEMAPHORE_WAIT (non-blocking check; lowers monitoredFenceThreshold on block)
@@ -23473,7 +23473,7 @@ mod tests {
                     phys_backing: None,
                     pending_cleanup: true,
                     hw_mapped: true,
-                    mem_mapper_cleanup: false,
+                    mem_mapper: false,
                     dma_sparse: false,
                     made: None,
                 };
@@ -25215,7 +25215,9 @@ mod tests {
                 test(node.node, written);
                 assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
                 assert!(!park_gsp().test_parked().0);
-                PARK_PROGRAMS.map(|(_, client, _)| drop_client(gpu, client));
+                for (_, client, _) in PARK_PROGRAMS {
+                    drop_client(gpu, client);
+                }
             });
         });
         // SAFETY: as above.
@@ -28609,7 +28611,7 @@ mod tests {
                         phys_backing: None,
                         pending_cleanup: false,
                         hw_mapped: true,
-                        mem_mapper_cleanup: false,
+                        mem_mapper: false,
                         dma_sparse: true,
                         made: None,
                     })

@@ -4465,7 +4465,7 @@ impl LiveEngine {
     /// so a later retry clears and retires it.
     #[inline(never)]
     fn unlink_native_space_pdb_tree(&mut self, root: u64) -> bool {
-        let mut detach = |this: &mut Self,
+        let detach = |this: &mut Self,
                           pde3_index: u8,
                           slot: u64,
                           child: u64,
@@ -29639,7 +29639,7 @@ mod tests {
             eng.pci = mock.pci();
             eng.arch_mode = mode;
             for ch in CHANNELS {
-                eng.record_channel(ch);
+                assert!(eng.record_channel(ch));
             }
             mock.with(|m| m.plain_regs.insert(LAST, word));
             pool

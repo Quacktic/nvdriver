@@ -29,11 +29,11 @@ KERNEL_SRC := $(shell find kernel -name '*.rs')
 all: $(OUT)/nv-rust.o_binary
 rlibs: $(RLIB_DIR)/libnv_rs_abi.rlib $(RLIB_DIR)/libnv_rs_core.rlib
 $(RLIB_DIR)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk $(NV_RS_ARM_SYSROOT_READY)
-	@mkdir -p $(RLIB_DIR); \
+	$(nv_rs_rustc_jobs)@mkdir -p $(RLIB_DIR); \
 	tmp="$@.tmp.$$$$"; \
 	"$(RUSTC)" $(RUST_COMMON) --crate-name nv_rs_abi --crate-type=rlib $< -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
 $(RLIB_DIR)/libnv_rs_core.rlib: src/lib.rs $(CORE_SRC) $(RLIB_DIR)/libnv_rs_abi.rlib Makefile
-	@mkdir -p $(RLIB_DIR); \
+	$(nv_rs_rustc_jobs)@mkdir -p $(RLIB_DIR); \
 	tmp="$@.tmp.$$$$"; \
 	"$(RUSTC)" $(RUST_COMMON) --crate-name nv_rs_core --crate-type=rlib $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
 $(OUT)/libnv_rs_abi.rlib: $(RLIB_DIR)/libnv_rs_abi.rlib
@@ -41,7 +41,7 @@ $(OUT)/libnv_rs_abi.rlib: $(RLIB_DIR)/libnv_rs_abi.rlib
 $(OUT)/libnv_rs_core.rlib: $(RLIB_DIR)/libnv_rs_core.rlib
 	@tmp="$@.tmp.$$$$"; cp "$<" "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
 $(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml
-	"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $@
+	$(nv_rs_rustc_jobs)"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $@
 # Keep precompiled compiler_builtins strlen out of the kernel link: it was not
 # compiled with this kernel's return-thunk/IBT flags. Linux exports strlen.
 $(OUT)/libnv_rs_kernel.kernel.a: $(OUT)/libnv_rs_kernel.a $(ROOT)/tools/prepare_kernel_archive.py Makefile
@@ -66,7 +66,7 @@ audit-codegen: $(AUDIT_CFG_DIR)/audit.o
 	fi
 $(AUDIT_CFG_DIR)/audit-rustc.a: kernel/lib.rs $(KERNEL_SRC) $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml Makefile $(ROOT)/utils.mk
 	@mkdir -p $(AUDIT_CFG_DIR)
-	@tmp="$@.tmp.$$$$"; \
+	$(nv_rs_rustc_jobs)@tmp="$@.tmp.$$$$"; \
 	"$(RUSTC)" $(RUST_COMMON) --cfg 'feature="codegen_audit"' --crate-type=staticlib -C lto=fat --crate-name nv_rs_codegen_audit $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
 $(AUDIT_CFG_DIR)/audit.a: $(AUDIT_CFG_DIR)/audit-rustc.a $(ROOT)/tools/prepare_kernel_archive.py Makefile
 	@tmp="$@.tmp.$$$$"; \
@@ -83,7 +83,7 @@ $(AUDIT_CFG_DIR)/audit.o: $(AUDIT_CFG_DIR)/audit.a Makefile
 .PHONY: audit-os-event
 audit-os-event: $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib
 	@mkdir -p $(ROOT)/target/codegen
-	"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $(ROOT)/target/codegen/os-event-production-rustc.a
+	$(nv_rs_rustc_jobs)"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $(ROOT)/target/codegen/os-event-production-rustc.a
 	python3 $(ROOT)/tools/prepare_kernel_archive.py $(ROOT)/target/codegen/os-event-production-rustc.a $(ROOT)/target/codegen/os-event-production.a --ar "$(AR)" --nm "$(NM)"
 	$(LD) -r --gc-sections --whole-archive $(ROOT)/target/codegen/os-event-production.a --no-whole-archive -u vm_os_event -o $(ROOT)/target/codegen/os-event-production.o
 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $(ROOT)/target/codegen/os-event-production.o

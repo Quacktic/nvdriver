@@ -296,6 +296,16 @@ out_unlock:
     return blocked;
 }
 
+static void nv_rs_dmabuf_clear_blocked_slot(struct nv_rs_dmabuf_blocked_slot *slot)
+{
+    slot->pdev = NULL;
+    slot->reasons = 0;
+    slot->aer_disconnect_seq = 0;
+    slot->pm_gen = 0;
+    slot->runtime_gen = 0;
+    slot->runtime_established = false;
+}
+
 static void nv_rs_dmabuf_mark_aer_disconnect_locked(struct pci_dev *pdev, u64 max_export_seq)
 {
     struct nv_rs_dmabuf_blocked_overflow_node *ov;
@@ -324,9 +334,17 @@ static void nv_rs_dmabuf_mark_aer_disconnect_locked(struct pci_dev *pdev, u64 ma
         }
     }
     if (free_slot >= 0) {
-        nv_rs_dmabuf_blocked_pdevs[free_slot].pdev = pdev;
-        nv_rs_dmabuf_blocked_pdevs[free_slot].reasons = NV_RS_DMABUF_BLOCK_AER_DISCONNECT;
-        nv_rs_dmabuf_blocked_pdevs[free_slot].aer_disconnect_seq = max_export_seq;
+        struct nv_rs_dmabuf_blocked_slot *slot = &nv_rs_dmabuf_blocked_pdevs[free_slot];
+
+        slot->pdev = pdev;
+        slot->reasons = NV_RS_DMABUF_BLOCK_AER_DISCONNECT;
+        slot->aer_disconnect_seq = max_export_seq;
+        slot->pm_gen = 0;
+        slot->runtime_gen = 0;
+        slot->runtime_established = false;
+    } else {
+        /* Fail closed when the 64-slot table is full and the device has no overflow node. */
+        nv_rs_dmabuf_blocked_all = true;
     }
 }
 
@@ -374,12 +392,8 @@ void nv_rs_dmabuf_unregister_block_pdev(struct pci_dev *pdev)
         return;
     spin_lock_irqsave(&nv_rs_dmabuf_block_lock, flags);
     for (i = 0; i < NV_RS_DMABUF_MAX_BLOCKED_PDEVS; i++) {
-        if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev) {
-            nv_rs_dmabuf_blocked_pdevs[i].pdev = NULL;
-            nv_rs_dmabuf_blocked_pdevs[i].reasons = 0;
-            nv_rs_dmabuf_blocked_pdevs[i].aer_disconnect_seq = 0;
-            nv_rs_dmabuf_blocked_pdevs[i].pm_gen = 0;
-        }
+        if (nv_rs_dmabuf_blocked_pdevs[i].pdev == pdev)
+            nv_rs_dmabuf_clear_blocked_slot(&nv_rs_dmabuf_blocked_pdevs[i]);
     }
     list_for_each_entry_safe(ov, tmp, &nv_rs_dmabuf_blocked_overflow, list) {
         if (ov->pdev == pdev) {
@@ -464,6 +478,7 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
             if (free_slot >= 0) {
                 nv_rs_dmabuf_blocked_pdevs[free_slot].pdev = pdev;
                 nv_rs_dmabuf_blocked_pdevs[free_slot].reasons = reason_mask;
+                nv_rs_dmabuf_blocked_pdevs[free_slot].aer_disconnect_seq = 0;
                 nv_rs_dmabuf_blocked_pdevs[free_slot].pm_gen = assigned_gen;
                 nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_gen = assigned_rt_gen;
                 nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_established = false;
@@ -539,6 +554,7 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                     if (free_slot >= 0) {
                         nv_rs_dmabuf_blocked_pdevs[free_slot].pdev = pdev;
                         nv_rs_dmabuf_blocked_pdevs[free_slot].reasons = reason_mask;
+                        nv_rs_dmabuf_blocked_pdevs[free_slot].aer_disconnect_seq = 0;
                         nv_rs_dmabuf_blocked_pdevs[free_slot].pm_gen = assigned_gen;
                         nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_gen = assigned_rt_gen;
                         nv_rs_dmabuf_blocked_pdevs[free_slot].runtime_established = false;
@@ -566,8 +582,10 @@ static u64 nv_rs_dmabuf_block_pdev_reason_gen_out(struct pci_dev *pdev, u32 reas
                     nv_rs_dmabuf_blocked_pdevs[i].runtime_gen = 0;
                     nv_rs_dmabuf_blocked_pdevs[i].runtime_established = false;
                 }
+                if (reason_mask & NV_RS_DMABUF_BLOCK_AER_DISCONNECT)
+                    nv_rs_dmabuf_blocked_pdevs[i].aer_disconnect_seq = 0;
                 if (!nv_rs_dmabuf_blocked_pdevs[i].reasons)
-                    nv_rs_dmabuf_blocked_pdevs[i].pdev = NULL;
+                    nv_rs_dmabuf_clear_blocked_slot(&nv_rs_dmabuf_blocked_pdevs[i]);
             }
         }
         list_for_each_entry_safe(ov, tmp, &nv_rs_dmabuf_blocked_overflow, list) {
@@ -602,6 +620,7 @@ u64 nv_rs_dmabuf_block_pdev_runtime(struct pci_dev *pdev, bool *was_held)
                                                   true, was_held);
 }
 
+/* silent-ok: nv_rs_dmabuf_block_pdev_reason_gen returns a u64 block generation, not an error status */
 void nv_rs_dmabuf_block_pdev_reason(struct pci_dev *pdev, u32 reason_mask, bool blocked)
 {
     (void)nv_rs_dmabuf_block_pdev_reason_gen(pdev, reason_mask, blocked);
@@ -2850,6 +2869,7 @@ static int nv_rs_dmabuf_commit_pdev_suspend_mode(struct pci_dev *pdev,
     return ret;
 }
 
+/* silent-ok: unbounded (has_deadline=false) suspend commit cannot return -EBUSY */
 void nv_rs_dmabuf_commit_pdev_suspend(struct pci_dev *pdev)
 {
     (void)nv_rs_dmabuf_commit_pdev_suspend_mode(pdev, false, 0);
@@ -2950,7 +2970,7 @@ static void nv_rs_dmabuf_clear_pm_if_gen(struct pci_dev *pdev, u64 expected_pm_g
             nv_rs_dmabuf_blocked_pdevs[i].reasons &= ~NV_RS_DMABUF_BLOCK_PM;
             nv_rs_dmabuf_blocked_pdevs[i].pm_gen = 0;
             if (!nv_rs_dmabuf_blocked_pdevs[i].reasons)
-                nv_rs_dmabuf_blocked_pdevs[i].pdev = NULL;
+                nv_rs_dmabuf_clear_blocked_slot(&nv_rs_dmabuf_blocked_pdevs[i]);
         }
     }
     list_for_each_entry_safe(ov, tmp, &nv_rs_dmabuf_blocked_overflow, list) {
@@ -3230,7 +3250,7 @@ static bool nv_rs_dmabuf_try_clear_runtime_if_gen(struct pci_dev *pdev,
             nv_rs_dmabuf_blocked_pdevs[i].runtime_gen = 0;
             nv_rs_dmabuf_blocked_pdevs[i].runtime_established = false;
             if (!nv_rs_dmabuf_blocked_pdevs[i].reasons)
-                nv_rs_dmabuf_blocked_pdevs[i].pdev = NULL;
+                nv_rs_dmabuf_clear_blocked_slot(&nv_rs_dmabuf_blocked_pdevs[i]);
         }
     }
     list_for_each_entry_safe(ov, tmp, &nv_rs_dmabuf_blocked_overflow, list) {
@@ -3248,6 +3268,7 @@ static bool nv_rs_dmabuf_try_clear_runtime_if_gen(struct pci_dev *pdev,
     return true;
 }
 
+/* silent-ok: require_other_blocked=false always clears and returns true */
 static void nv_rs_dmabuf_clear_runtime_if_gen(struct pci_dev *pdev, u64 expected_rt_gen)
 {
     (void)nv_rs_dmabuf_try_clear_runtime_if_gen(pdev, expected_rt_gen, false);
@@ -3426,6 +3447,7 @@ bool nv_rs_dmabuf_restore_runtime_bounded(struct pci_dev *pdev, unsigned long de
     return nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, true, deadline, false);
 }
 
+/* silent-ok: unbounded (has_deadline=false) runtime restore never defers and returns true */
 void nv_rs_dmabuf_restore_runtime_gen(struct pci_dev *pdev, u64 expected_rt_gen)
 {
     (void)nv_rs_dmabuf_restore_runtime_gen_impl(pdev, expected_rt_gen, false, 0, false);
@@ -3793,6 +3815,7 @@ int nv_rs_dmabuf_ext_commit_bar1_until(struct dma_buf *dmabuf,
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_ext_commit_bar1_until);
 
+/* silent-ok: unbounded (has_deadline=false) external BAR1 commit cannot fail */
 void nv_rs_dmabuf_ext_commit_bar1(struct nv_rs_dmabuf_priv *priv, bool permanent)
 {
     (void)nv_rs_dmabuf_ext_commit_bar1_until(NULL, priv, permanent, false, 0);
@@ -3819,6 +3842,7 @@ int nv_rs_dmabuf_ext_restore_bar1_until(struct nv_rs_dmabuf_priv *priv,
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_ext_restore_bar1_until);
 
+/* silent-ok: unbounded (has_deadline=false) external BAR1 restore cannot fail */
 void nv_rs_dmabuf_ext_restore_bar1(struct nv_rs_dmabuf_priv *priv)
 {
     (void)nv_rs_dmabuf_ext_restore_bar1_until(priv, false, 0);

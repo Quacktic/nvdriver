@@ -104,13 +104,23 @@ class Cuda:
 class Log:
     def __init__(self, d, role):
         self.d, self.role = d, role
-        self.f = open(os.path.join(d, role + ".log"), "a", buffering=1)
+        self.f = open(os.path.join(d, role + ".log"), "a", buffering=1)  # noqa: SIM115
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    def close(self):
+        self.f.close()
 
     def __call__(self, *a):
         self.f.write(f"{time.time():.6f} " + " ".join(str(x) for x in a) + "\n")
 
     def ready(self):
-        open(os.path.join(self.d, "ready." + self.role), "w").close()
+        with open(os.path.join(self.d, "ready." + self.role), "w"):
+            pass
         self("ready")
 
     def stop(self):
@@ -205,7 +215,8 @@ def holder(log, path, lib):
     while not os.path.exists(start) and not log.stop():
         time.sleep(0.01)
     time.sleep(0.2)
-    begin = float(open(start).read())
+    with open(start) as handle:
+        begin = float(handle.read())
     while time.time() < begin + hold and not log.stop():
         time.sleep(0.01)
     fcntl.ioctl(timeline, SW_SYNC_IOC_INC, struct.pack("I", 1))
@@ -274,10 +285,10 @@ ROLES = {"reader": reader, "holder": holder, "rmcall": rmcall, "exporter": expor
 
 if __name__ == "__main__":
     role, d, path, lib = sys.argv[1:5]
-    log = Log(d, role)
-    try:
-        ROLES[role](log, path, lib)
-        log("exit")
-    except Exception as e:  # noqa: BLE001
-        log("EXCEPTION", type(e).__name__, e)
-        sys.exit(1)
+    with Log(d, role) as log:
+        try:
+            ROLES[role](log, path, lib)
+            log("exit")
+        except Exception as e:  # noqa: BLE001
+            log("EXCEPTION", type(e).__name__, e)
+            sys.exit(1)

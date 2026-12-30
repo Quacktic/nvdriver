@@ -899,6 +899,7 @@ struct World {
 fn v100() -> Gpu {
     let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0x1249_10de, 0xa1);
     facts.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+    facts.ce = gpu::CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
     facts.video = Some(VideoRegion {
         base: 0,
         last: 0x7_eef5_ffff,
@@ -2624,6 +2625,33 @@ fn engine_objects_fix_the_runlist() {
             .group(world.client, COPY_TSG)
             .unwrap()
             .runlist_assigned
+    );
+}
+
+#[test]
+fn gv100_unknown_ce_rejects_copy_class_until_loaded() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    world.node.gpus.facts_mut(GPU).unwrap().ce = gpu::CeState::Unknown;
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        status::INVALID_CLASS.0
+    );
+    world.node.gpus.facts_mut(GPU).unwrap().ce =
+        gpu::CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0051, channel::CLASS_COPY, &copy_params(0, 1))
+            .0,
+        0
     );
 }
 
