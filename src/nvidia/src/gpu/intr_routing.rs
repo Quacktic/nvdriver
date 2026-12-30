@@ -73,52 +73,26 @@ impl Routing {
         Ok(out)
     }
 
-    /// The PMC bits of the event slots in `slots`: bit 0 = GR0, bit `1 + i` = LCE `i`.
-    pub fn bits_for_slots(&self, slots: u32) -> u32 {
-        let mut mask = if slots & 1 != 0 {
-            self.gr_stall_mask()
-        } else {
-            0
-        };
-        for (index, &bit) in self.ce_bit.iter().enumerate() {
-            if bit < 32 && slots & (1 << (index + 1)) != 0 {
-                mask |= 1 << bit;
-            }
-        }
-        mask
-    }
-    /// The PMC non-stall bits to enable.
+    /// The PMC non-stall bits of GR and the LCEs.
     pub fn nonstall_mask(&self) -> u32 {
-        self.bits_for_slots(u32::MAX)
-    }
-    /// The PMC stall bit of GR (0 when not decoded).
-    pub fn gr_stall_mask(&self) -> u32 {
-        if self.gr_bit < 32 {
-            1 << self.gr_bit
-        } else {
-            0
-        }
+        let bits = core::iter::once(&self.gr_bit).chain(self.ce_bit.iter());
+        bits.filter(|&&bit| bit < 32)
+            .fold(0, |mask, bit| mask | 1 << bit)
     }
 }
 
-pub mod flags {
-    pub const TRIPPED: u32 = 1;
-    pub const STALL_PARKED: u32 = 2;
-    pub const POST_DEFERRED: u32 = 4;
-    pub const STALL_LOCK_BUSY: u32 = 8;
-    pub const STALL_STORM: u32 = 16;
-}
-
-/// `note::SEEN`.
-pub fn pack_seen(slots: u32, registered: u32) -> u32 {
-    (slots & 0xffff) | registered.min(0xffff) << 16
-}
-
-pub fn sat(value: u64) -> u32 {
-    u32::try_from(value).unwrap_or(u32::MAX)
-}
-pub fn errno_note(rc: i32) -> u32 {
-    0x8000_0000 | rc.unsigned_abs()
+/// PTOP LCE presence mask for a board with PCI ID `id` (`0x8_8000`). The three-engine
+/// restriction [`GP100_PCIE_PRESENT`] belongs to the PCIe P100 (`0x15f8_10de`) only; the other
+/// GP100 boards (`0x15f9_10de`, ...) keep every LCE PTOP decodes, as the runtime does in
+/// `rmapi_engine.rs` (`read_ptop_copy_runlists`).
+pub fn pci_present_mask(id: u32) -> u32 {
+    use crate::gpu::gp100_cold_post::P100_PCI_ID;
+    use crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+    if id == P100_PCI_ID {
+        GP100_PCIE_PRESENT
+    } else {
+        u32::MAX
+    }
 }
 
 /// One event counted against the window `[start, start + window_ns)`. Returns the new window start,
@@ -344,5 +318,61 @@ mod tests {
             assert_eq!(old_gv100.gr_bit, 12);
             assert_eq!(shared.gr_bit, u32::MAX);
         }
+    }
+
+    const CHAIN: u32 = 0x8000_0000;
+
+    fn engine_type(kind: u32) -> u32 {
+        kind << 2 | 3 | CHAIN
+    }
+    fn data(inst: u32) -> u32 {
+        inst << 26 | 1 | CHAIN
+    }
+    fn enum_intr(intr: u32) -> u32 {
+        intr << 15 | 8 | 2
+    }
+
+    /// Synthetic GP100-like table: GR on bit 12, LCE0..5 on bits 5, 6, 7, 10, 11, 13.
+    fn ptop() -> Vec<u32> {
+        let mut t = std::vec![engine_type(0), data(0), enum_intr(12)];
+        for (inst, intr) in [(0, 5), (1, 6), (2, 7), (3, 10), (4, 11), (5, 13)] {
+            t.extend([engine_type(0x13), data(inst), enum_intr(intr)]);
+        }
+        // a non-engine record (type 0x0e, no interrupt) and padding
+        t.extend([engine_type(0x0e), data(0), 2]);
+        t.resize(64, 0);
+        t
+    }
+
+    fn routing() -> Routing {
+        let t = ptop();
+        Routing::from_ptop(|i| Some(t[i as usize]), 0x07).expect("valid PTOP")
+    }
+
+    #[test]
+    fn pci_present_mask_limits_lces_to_the_pcie_p100_only() {
+        use crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+        assert_eq!(GP100_PCIE_PRESENT, 0x07);
+        assert_eq!(pci_present_mask(0x15f8_10de), GP100_PCIE_PRESENT);
+        assert_eq!(pci_present_mask(0x15f9_10de), u32::MAX);
+        assert_eq!(pci_present_mask(u32::MAX), u32::MAX);
+        assert_eq!(pci_present_mask(0), u32::MAX);
+        let t = ptop();
+        let read = |i: u32| Some(t[i as usize]);
+        let p100 = Routing::from_ptop(read, pci_present_mask(0x15f8_10de)).expect("valid PTOP");
+        assert_eq!(&p100.ce_bit[..4], &[5, 6, 7, u32::MAX]);
+        let other = Routing::from_ptop(read, pci_present_mask(0x15f9_10de)).expect("valid PTOP");
+        assert_eq!(other.ce_bit[..6], [5, 6, 7, 10, 11, 13]);
+        assert_eq!(other.ce_bit[6..], [u32::MAX, u32::MAX, u32::MAX]);
+        assert_eq!(p100.gr_bit, other.gr_bit);
+    }
+
+    #[test]
+    fn ptop_decodes_gr_and_present_lces_only() {
+        let r = routing();
+        assert_eq!(r.gr_bit, 12);
+        assert_eq!(&r.ce_bit[..4], &[5, 6, 7, u32::MAX]);
+        assert!(r.ce_bit[3..].iter().all(|&b| b == u32::MAX));
+        assert_eq!(r.nonstall_mask(), 1 << 12 | 1 << 5 | 1 << 6 | 1 << 7);
     }
 }

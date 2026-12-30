@@ -11556,28 +11556,6 @@ fn deactivate_runtime_gpu(gpu_id: u32, engines: &mut LiveEnginePool) -> bool {
 /// Deactivates the live GV100/legacy/GSP-RM engine before teardown.
 ///
 /// # Safety
-/// Drops `nv_rs_rm_api_lock`, runs `op` under `nv_rs_rmapi_node_lock`, and re-acquires
-/// `nv_rs_rm_api_lock` in the same order as `deactivate_runtime` (preserving lock ordering with
-/// `ga10x::open`).
-///
-/// # Safety
-/// Caller holds `nv_rs_rm_api_lock` and no other locks.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn with_rmapi_node_lock_from_api(op: &mut dyn FnMut()) {
-    // SAFETY: Caller holds `nv_rs_rm_api_lock` and no other locks; releasing it around
-    // `nv_rs_rmapi_node_lock` preserves lock ordering with `ga10x::open`.
-    unsafe {
-        nv_rs_rm_api_unlock();
-        nv_rs_rmapi_node_lock();
-    }
-    op();
-    // SAFETY: Balances the `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_unlock` calls above.
-    unsafe {
-        nv_rs_rmapi_node_unlock();
-        nv_rs_rm_api_lock();
-    }
-}
-
 /// Caller holds `nv_rs_rm_api_lock` (e.g. `ApiGuard`). Releases `nv_rs_rm_api_lock` before
 /// acquiring `nv_rs_rmapi_lock` to preserve lock ordering with `ga10x::open`, then re-acquires
 /// `nv_rs_rm_api_lock` before returning so the caller's guard remains balanced.
@@ -11613,8 +11591,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             let restore_seq = nv_rs_rmapi_commit_runtime_bar1(gpu_id);
             nv_rs_rmapi_node_lock();
-            #[cfg(not(nv_rs_edu_guest))]
-            crate::gp102_events::release_stopped(pci);
             let node_ptr = RMAPI_NODE_PTR;
             let had_gsp_session = crate::gsp_bringup::has_live_session(gpu_id);
             if !node_ptr.is_null() {
@@ -11686,13 +11662,6 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
-        } else {
-            #[cfg(not(nv_rs_edu_guest))]
-            if crate::gp102_events::awaits_release(pci) {
-                with_rmapi_node_lock_from_api(&mut || {
-                    crate::gp102_events::release_stopped(pci);
-                });
-            }
         }
         Ok(())
     }
@@ -14526,18 +14495,6 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
             *end = 0;
         }
     }
-}
-
-/// Services pending PFIFO/PGRAPH interrupts on `gpu_id` under the RM API node lock, without
-/// the IRQ quiesce of `nv_rs_rmapi_service_interrupts_for_gpu`: the GP100 IRQ thread already
-/// owns the stall service (`gp100_events.rs`) and only needs the engine-side service.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock`.
-#[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
-    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.service_interrupts_for_gpu(gpu_id);
 }
 
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
@@ -20797,9 +20754,6 @@ unsafe fn execute(
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
                             nv_rs_rmapi_service_interrupts_for_gpu(gid);
-                            // a GP100 GR stall bit left masked goes on again (report 34)
-                            #[cfg(not(nv_rs_edu_guest))]
-                            crate::gp100_events::kick_parked(gid);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);
