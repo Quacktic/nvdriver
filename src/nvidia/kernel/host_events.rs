@@ -590,6 +590,11 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
+        // No healthy stall source means no stall enable was attempted: it is not an arm failure, and the
+        // healthy non-stall sources below must still be armed.
+        if rc == crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL {
+            rc = 0;
+        }
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
         if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
             || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)

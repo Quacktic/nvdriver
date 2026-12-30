@@ -606,6 +606,71 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
     assert_eq!(e.pending.load(Ordering::Acquire), 0);
 }
 
+    /// What the inner stall unmask returns in [`no_healthy_stall_source_does_not_fail_the_arm`].
+    static INNER_UNMASK_RC: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+
+    unsafe extern "C" fn inner_unmask_test(_: *mut c_void) -> i32 {
+        INNER_UNMASK_RC.load(Ordering::Acquire)
+    }
+    unsafe extern "C" fn inner_mask_test(_: *mut c_void) -> i32 {
+        0
+    }
+    unsafe extern "C" fn inner_top_test(_: *mut c_void, _: u32) -> u32 {
+        0
+    }
+    unsafe extern "C" fn inner_thread_test(_: *mut c_void, _: u32) {}
+
+    /// With no healthy managed stall source the inner unmask returns before any enable. That is not
+    /// a failed arm: the entry is still on and the result is 0. A failed stall enable keeps its error.
+    #[test]
+    fn no_healthy_stall_source_does_not_fail_the_arm() {
+        let inner = IrqCallbacks {
+            mask: inner_mask_test,
+            unmask: inner_unmask_test,
+            top: inner_top_test,
+            thread: inner_thread_test,
+        };
+        let idx = ENTRIES
+            .0
+            .iter()
+            .position(|c| {
+                // SAFETY: test-only single-threaded fixture setup; no IRQ is bound to a free slot.
+                unsafe { (*c.get()).pci.load(Ordering::Acquire).is_null() }
+            })
+            .expect("free entry");
+        let owner = 0x6100usize as *mut c_void;
+        let pci = 0x6200usize as *mut c_void;
+        {
+            let _lock = EventsLock::acquire();
+            // SAFETY: test owns the free slot under `EventsLock`; no IRQ callbacks are bound.
+            let m = unsafe { &mut *ENTRIES.0[idx].get() };
+            m.pci.store(pci, Ordering::Release);
+            m.owner = owner;
+            m.gpu.store(7, Ordering::Release);
+            m.inner = Some(inner);
+            m.inner_ctx = core::ptr::null_mut();
+            m.mask.store(0, Ordering::Release);
+            m.pending.store(0, Ordering::Release);
+            m.on.store(false, Ordering::Release);
+        }
+        let ctx = ENTRIES.0[idx].get().cast::<c_void>();
+        // SAFETY: the slot is owned by this single-threaded test until `owner_closed` below.
+        let e = unsafe { &*ENTRIES.0[idx].get() };
+
+        INNER_UNMASK_RC.store(crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL, Ordering::Release);
+        // SAFETY: `ctx` is the live slot bound above.
+        assert_eq!(unsafe { unmask_mode(ctx, false) }, 0);
+        assert!(e.on.load(Ordering::Acquire));
+
+        // A real stall enable failure is still reported.
+        INNER_UNMASK_RC.store(-5, Ordering::Release);
+        // SAFETY: as above.
+        assert_eq!(unsafe { unmask_mode(ctx, false) }, -5);
+
+        owner_closed(owner);
+        assert!(e.pci.load(Ordering::Acquire).is_null());
+    }
+
     #[test]
     fn gp104_p4_top_mask_unmask_and_close() {
         use nv_rs_core::gpu::timeout::GpuId;

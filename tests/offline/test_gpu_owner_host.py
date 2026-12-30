@@ -1990,8 +1990,11 @@ static void test_runtime_kthread_and_requests(void)
      * register the diagnostic device of this owner before it is dereferenced. */
     M.first_open_runs_runtime_loop = false;
     M.worker_state_owner = NULL;
-    if (!owner->open_registered)
-        assert(nv_rs_gpu_owner_register_open(owner) == 0);
+    {
+        /* -EINVAL: the open device is already registered. */
+        int reg = nv_rs_gpu_owner_register_open(owner);
+        assert(reg == 0 || reg == -EINVAL);
+    }
     assert(M.registered_misc != NULL);
     {
         struct inode direct_inode = {0};

@@ -944,6 +944,8 @@ impl LiveIrqContext {
 
     /// Enables healthy managed stall sources.
     ///
+    /// Returns [`UNMASK_NO_HEALTHY_STALL`] when no managed stall source is healthy, before any enable.
+    ///
     /// When `top_lock_held` is true, the caller (`nv_rs_irq_arm_with` ->
     /// `unmask_preserving_pfifo`) already holds BOTH `owner->transition`
     /// (after quiesce/`synchronize_irq`) and `owner->top_lock`, so neither
@@ -961,8 +963,12 @@ impl LiveIrqContext {
         // (`stuck_mask != 0`) so post-sync rollback in `irq_adapter.c::irq_quiesce`
         // restores still-healthy sources consistently with first-mask recovery.
         let healthy = self.healthy_active_mask();
-        if pci.is_null() || healthy == 0 || (top_lock_held && pci_is_removed(pci)) {
+        if pci.is_null() || (top_lock_held && pci_is_removed(pci)) {
             return -5;
+        }
+        if healthy == 0 {
+            // Nothing was enabled, so this is not a failed arm (see `host_events.rs`).
+            return UNMASK_NO_HEALTHY_STALL;
         }
         self.armed.store(true, Ordering::SeqCst);
         let res = if top_lock_held {
@@ -2002,6 +2008,9 @@ pub struct SignedGraphics<'a> {
     pub regions: &'a nv_rs_core::gpu::gr_golden::GoldenRegions<'a>,
     pub pascal: &'a nv_rs_core::gpu::gr_golden::PascalTopology,
 }
+
+/// `unmask` result when no managed stall source is healthy: nothing was enabled (`-ENODATA`).
+pub(crate) const UNMASK_NO_HEALTHY_STALL: i32 = -61;
 
 const PRAMIN_WIN_REG: u64 = 0x1700;
 const PRAMIN_BASE: u64 = 0x70_0000;
