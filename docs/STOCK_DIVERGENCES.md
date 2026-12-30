@@ -1886,7 +1886,15 @@ Existing entries keep their original numbers.
   `MoveMaxRequest` moves nothing. The lines `Stays...` show the rest of the programs' video memory by the reason why it
   stays (`Stay` in `rmapi/memory.rs`), each memory once, however many handles it has. A smaller one moves whole objects, at most 64, until it is covered, so the last one
   can take the total above the request. Memory that nothing has mapped is
-  not in `Movable` but in `StaysUnmapped`. GPUs without GSP firmware show `# unavailable`.
+  not in `Movable` but in `StaysUnmapped`. On a Quadro GV100 (`0x1dba`) or Tesla V100 PCIe 16 GiB (`0x1db4`)
+  with an active pre-GSP runtime, the file reports the client heap's total, free and largest-free space
+  from the same publication as sysfs. Both total and free exclude firmware reserves. It reports
+  `Movable: unknown` and a zero `MoveMaxRequest`. A cold, stopped, suspended or lost runtime and a missing
+  or concurrently updated snapshot yield `# unavailable`.
+  Other pre-GSP GPUs also show `# unavailable`. The same two PCI IDs expose effective VRAM capacity, client heap
+  counts and a snapshot revision under `nvdriver/vram_*`. Stock has no such PCI attributes (580.178.04 `nv-pci.c`, `nv_pci_driver`).
+  These let a monitor read a consistent sample without waking a GPU or opening an RM client. A read during
+  retirement or publication can return `ENODATA`. Stock likely expects memory queries through RM instead.
   `HEAP_FREE`, and so `cuMemGetInfo`, does not count movable memory.
 - **Why**: more than one program can use more video memory than the card has, as on Windows.
 - **Stock's likely reason**: guess: such memory may have been handed to a peer device by its physical address, so stock
@@ -1894,11 +1902,15 @@ Existing entries keep their original numbers.
 - **Suspect it when**: a CUDA program becomes much slower after a pause of some seconds in which another one started; a
   program hangs right after another one allocated (channels that were not started again); a page fault in a program
   whose memory was moved; short stalls once a second in a program that works again after a pause.
+  A monitor gets `ENODATA` from `nvdriver/vram_*`, or `/proc/driver/nvidia/gpus/<address>/memory` shows
+  `# unavailable`, while the runtime is cold, stopped, suspended or lost.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`evict_mapped_one`, `return_mapped`, comment `Stock divergence SD-243`),
   `src/nvidia/kernel/rmapi_node.rs` (`evict_mapped`, `with_mapped_eviction`, `rewrite_rm_mapped`, `nv_rs_rmapi_memory_report`), `src/nvidia/kernel/gsp_route.rs`
   (`rewrite_dma_maps`, `refuse_uncertain_start`), `src/nvidia/kernel/ga10x_objects.rs` (`starts_channel`), `src/nvidia/src/rmapi/gpu.rs`
   (`move_mapped`, `return_mapped`, `video_by_stay`, `must_stay_stopped`), `src/nvidia/src/gpu/channel_idle.rs`,
-  `src/nvidia/src/rmapi/node.rs` (`complete_mem_mapper_dma_map`, `unbind_mem_mapper`).
+  `src/nvidia/src/rmapi/node.rs` (`complete_mem_mapper_dma_map`, `unbind_mem_mapper`),
+  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_proc_gpu_client_vram_show`) and `kernel-open/nvidia/pci_driver.c`
+  (`nv_rs_emit_vram`).
 - **Status**: Open. Run on an RTX 2080 with 580.178.04 firmware (2026-12-23): two CUDA programs with 11 GiB on the 8 GiB
   card, 15 blocks of 256 MiB moved from the computing one, all data correct, and neither program stands still. A round
   over a moved block takes 24 instead of 1.4 ms. The failure paths ran in host tests only. That run was before the idle

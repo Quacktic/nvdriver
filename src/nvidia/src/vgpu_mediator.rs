@@ -1224,6 +1224,7 @@ const fn is_known_rpc_function(function: u32) -> bool {
             | vgpu_func::CTRL_DMA_SET_DEFAULT_VASPACE
             | vgpu_func::CTRL_STOP_CHANNEL
             | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB
+            | vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
             | vgpu_func::SET_PAGE_DIRECTORY
             | vgpu_func::UNSET_PAGE_DIRECTORY
             | vgpu_func::LOG
@@ -1273,16 +1274,18 @@ const fn min_payload_bytes(function: u32) -> usize {
         | vgpu_func::CTRL_FIFO_SETUP_VF_ZOMBIE_SUBCTX_PDB => 8,
         vgpu_func::INVALIDATE_TLB => 12,
         vgpu_func::CTRL_GPFIFO_SCHEDULE => 0x0d,
-        vgpu_func::ALLOC_SHARE_DEVICE => 0x10,
+        vgpu_func::ALLOC_SHARE_DEVICE | vgpu_func::UNSET_PAGE_DIRECTORY => 0x10,
         vgpu_func::FREE => FREE_PARAMS_BYTES,
         vgpu_func::ALLOC_OBJECT | vgpu_func::UPDATE_BAR_PDE => 24,
-        vgpu_func::DUP_OBJECT => 28,
+        vgpu_func::DUP_OBJECT | vgpu_func::ALLOC_EVENT => 28,
         vgpu_func::GSP_RM_ALLOC | vgpu_func::RM_API_CONTROL => 0x20,
         vgpu_func::ALLOC_SUBDEVICE => 36,
         vgpu_func::GSP_RM_CONTROL => 0x28,
         vgpu_func::UNMAP_MEMORY_DMA => 0x2c,
+        vgpu_func::SET_PAGE_DIRECTORY => 0x30,
         vgpu_func::MAP_MEMORY_DMA => 0x38,
         vgpu_func::ALLOC_MEMORY => 0x3c,
+        vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => 8 + 0x54,
         vgpu_func::ALLOC_CHANNEL_DMA => 0xf4,
         vgpu_func::SET_GUEST_SYSTEM_INFO_EXT => 0x10c,
         _ => 0,
@@ -1294,6 +1297,40 @@ const fn min_payload_bytes(function: u32) -> usize {
 /// instead of superseding the owed replies before the dispatcher rejects it.
 const fn request_frame_valid(function: u32, len: usize, msg_buf_bytes: usize) -> bool {
     frame_len_valid(len, msg_buf_bytes) && len - RPC_HEADER_BYTES >= min_payload_bytes(function)
+}
+
+/// True when the declared length at `off` is larger than the bytes `payload` holds after `hdr`.
+/// Shared by `pre_admit_payload_error` and `dispatch_vrpc` so the bound is written once.
+fn declared_overruns(payload: &[u8], off: usize, hdr: usize) -> bool {
+    (rd_u32(payload, off) as usize) > payload.len().saturating_sub(hdr)
+}
+
+const fn promote_fault_method_buffers_entries_valid(num_entries: u32) -> bool {
+    num_entries <= 2
+}
+
+/// Validates function-specific payload invariants before request admission so malformed requests
+/// return a definite header-only error reply without superseding owed replies or invoking the host
+/// backend.
+fn pre_admit_payload_error(function: u32, payload: &[u8]) -> Option<u32> {
+    match function {
+        vgpu_func::ALLOC_OBJECT if payload.len() >= 24 => {
+            declared_overruns(payload, 0x10, 24).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+        }
+        vgpu_func::GSP_RM_CONTROL if payload.len() >= 0x28 => {
+            declared_overruns(payload, 0x10, 0x28).then_some(rpc_result::RPC_INVALID_MESSAGE_FORMAT)
+        }
+        vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS if payload.len() >= 8 + 0x54 => {
+            (!promote_fault_method_buffers_entries_valid(rd_u32(payload, 8 + 0x50)))
+                .then_some(rpc_result::INVALID_ARGUMENT)
+        }
+        vgpu_func::IDLE_CHANNELS => {
+            let malformed =
+                payload.len() < 12 || (rd_u32(payload, 8) as usize) > (payload.len() - 12) / 12;
+            malformed.then_some(rpc_result::INVALID_ARGUMENT)
+        }
+        _ => None,
+    }
 }
 
 /// Per-VF vGPU-GSP mediator state machine (`VGPU_GSP_CTRL_BUF_V1` v2 + raw `"VRPC"`).
@@ -2767,6 +2804,26 @@ impl VgpuSession {
             }
         }
 
+        let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
+        if let Some(err_status) = pre_admit_payload_error(
+            rpc.function,
+            &self.frames[staging][RPC_HEADER_BYTES..RPC_HEADER_BYTES + payload_len],
+        ) {
+            return self.write_rpc_error_and_ack(
+                backend,
+                msg_ap,
+                msg_gpa,
+                msg_bar2_off,
+                msg_buf_bytes,
+                resp_gpa,
+                request_id,
+                rpc,
+                rpc.function,
+                rpc.sequence,
+                err_status,
+            );
+        }
+
         if !is_known_rpc_function(rpc.function) {
             return self.write_rpc_error_and_ack(
                 backend,
@@ -2783,7 +2840,6 @@ impl VgpuSession {
             );
         }
 
-        let payload_len = effective_len.saturating_sub(RPC_HEADER_BYTES);
         self.admit_request(rpc.function, backend)?;
         let status = self.dispatch_vrpc(&mut rpc, payload_len, backend);
         self.record_and_publish_dispatched_reply(
@@ -2950,8 +3006,11 @@ impl VgpuSession {
                 let h_parent = rd_u32(payload, 0x04);
                 let h_object = rd_u32(payload, 0x08);
                 let guest_class = rd_u32(payload, 0x0c);
-                let param_len =
-                    (rd_u32(payload, 0x10) as usize).min(payload.len().saturating_sub(24));
+                let declared_param_len = rd_u32(payload, 0x10) as usize;
+                if declared_overruns(payload, 0x10, 24) {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let param_len = declared_param_len;
                 let host_class = Self::map_class(&mut self.stats, guest_class);
                 if host_class == rm_class::FERMI_VASPACE_A && param_len >= 32 {
                     // Repack `alloc_object_FERMI_VASPACE_A_v2B_04` (40 B) -> SDK `NV_VASPACE_ALLOCATION_PARAMETERS` (56 B).
@@ -2972,6 +3031,17 @@ impl VgpuSession {
                         wr_u64(wire, 0x18, rd_u64(&sdk_vas, 0x28));
                     }
                     st
+                } else if host_class == rm_class::KEPLER_CHANNEL_GROUP_A && declared_param_len == 12
+                {
+                    // Repack `param_KEPLER_CHANNEL_GROUP_A` (12 B: hObjectError, hVASpace, engineType;
+                    // `rpc.c:2852-2861`) -> SDK `NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS` (32 B on R620;
+                    // `vf_alloc_params_for_firmware` truncates the zeroed tail to 20 B on R580).
+                    let wire = &payload[24..24 + 12];
+                    let mut sdk_tsg = [0u8; 32];
+                    wr_u32(&mut sdk_tsg, 0x00, rd_u32(wire, 0x00)); // hObjectError
+                    wr_u32(&mut sdk_tsg, 0x08, rd_u32(wire, 0x04)); // hVASpace
+                    wr_u32(&mut sdk_tsg, 0x0c, rd_u32(wire, 0x08)); // engineType
+                    backend.rm_alloc(h_client, h_parent, h_object, host_class, &mut sdk_tsg)
                 } else {
                     backend.rm_alloc(
                         h_client,
@@ -2981,6 +3051,31 @@ impl VgpuSession {
                         &mut payload[24..24 + param_len],
                     )
                 }
+            }
+
+            vgpu_func::ALLOC_EVENT => {
+                // `rpc_alloc_event_v03_00` (`g_rpc-structures.h:268-277`): +0x00 hClient,
+                // +0x04 hParentClient, +0x08 hChannel, +0x0c hObject, +0x10 hEvent, +0x14 hClass,
+                // +0x18 notifyIndex. Allocated as `NV_RM_RPC_ALLOC_EVENT` does on a firmware client
+                // (`rpc.h:340-351`): `NV0005_ALLOC_PARAMETERS` with the RM-client notify bit, no data.
+                if payload.len() < 0x1c {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let mut event = [0u8; 24];
+                wr_u32(&mut event, 0x00, rd_u32(payload, 0x04));
+                wr_u32(&mut event, 0x08, rd_u32(payload, 0x14));
+                wr_u32(
+                    &mut event,
+                    0x0c,
+                    rd_u32(payload, 0x18) | NV01_EVENT_CLIENT_RM,
+                );
+                backend.rm_alloc(
+                    rd_u32(payload, 0x00),
+                    rd_u32(payload, 0x0c),
+                    rd_u32(payload, 0x10),
+                    rd_u32(payload, 0x14),
+                    &mut event,
+                )
             }
 
             vgpu_func::GSP_RM_ALLOC => {
@@ -3054,8 +3149,11 @@ impl VgpuSession {
                 let h_client = rd_u32(payload, 0x00);
                 let h_object = rd_u32(payload, 0x04);
                 let cmd = rd_u32(payload, 0x08);
-                let params_size =
-                    (rd_u32(payload, 0x10) as usize).min(payload.len().saturating_sub(0x28));
+                let declared_params_size = rd_u32(payload, 0x10) as usize;
+                if declared_overruns(payload, 0x10, 0x28) {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let params_size = declared_params_size;
                 let st = Self::handle_rm_control(
                     &self.profile,
                     backend,
@@ -3349,17 +3447,75 @@ impl VgpuSession {
                 )
             }
 
+            vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS => {
+                // `rpc_ctrl_internal_promote_fault_method_buffers_v1E_07`:
+                // +0x00 hClient, +0x04 hObject, +0x08 NVA06C_CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS_PARAMS
+                // (`methodBufferMemdesc[2]` 64 B, `bar2Addr[2]` 16 B, `numValidEntries` at +0x50,
+                // plus 4 B trailing alignment padding -> 0x58 B host SDK struct).
+                if payload.len() < 8 + 0x54 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_object = rd_u32(payload, 0x04);
+                let num_entries = rd_u32(payload, 8 + 0x50);
+                if !promote_fault_method_buffers_entries_valid(num_entries) {
+                    return rpc_result::INVALID_ARGUMENT;
+                }
+                let mut params = [0u8; 0x58];
+                let wire_len = (payload.len() - 8).min(params.len());
+                crate::le::idx::copy(&mut params[..wire_len], &payload[8..8 + wire_len]);
+                let st = backend.rm_control(
+                    h_client,
+                    h_object,
+                    CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
+                    &mut params,
+                );
+                crate::le::idx::copy(&mut payload[8..8 + wire_len], &params[..wire_len]);
+                st
+            }
+
+            vgpu_func::SET_PAGE_DIRECTORY => {
+                // `rpc_set_page_directory_v1E_05` (`g_rpc-structures.h:458-464`):
+                // +0x00 hClient, +0x04 hDevice, +0x08 pasid, +0x0c pad[4],
+                // +0x10 NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS (32 B).
+                if payload.len() < 0x30 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_device = rd_u32(payload, 0x04);
+                backend.rm_control(
+                    h_client,
+                    h_device,
+                    CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                    &mut payload[0x10..0x30],
+                )
+            }
+
+            vgpu_func::UNSET_PAGE_DIRECTORY => {
+                // `rpc_unset_page_directory_v1E_05` (`g_rpc-structures.h:468-473`):
+                // +0x00 hClient, +0x04 hDevice,
+                // +0x08 NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS (8 B).
+                if payload.len() < 0x10 {
+                    return rpc_result::RPC_INVALID_MESSAGE_FORMAT;
+                }
+                let h_client = rd_u32(payload, 0x00);
+                let h_device = rd_u32(payload, 0x04);
+                backend.rm_control(
+                    h_client,
+                    h_device,
+                    CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY,
+                    &mut payload[0x08..0x10],
+                )
+            }
+
             vgpu_func::LOG => rpc_result::SUCCESS,
 
             vgpu_func::ALLOC_VIDMEM
             | vgpu_func::ALLOC_VIRTMEM
             | vgpu_func::ALLOC_CTX_DMA
-            | vgpu_func::ALLOC_EVENT
             | vgpu_func::DMA_CONTROL
             | vgpu_func::DMA_FILL_PTE_MEM
             | vgpu_func::UPDATE_PDE_2
-            | vgpu_func::SET_PAGE_DIRECTORY
-            | vgpu_func::UNSET_PAGE_DIRECTORY
             | vgpu_func::UPDATE_GPU_PDES
             | vgpu_func::REGISTER_VIRTUAL_EVENT_BUFFER
             | vgpu_func::CTRL_EVENT_BUFFER_UPDATE_GET
@@ -3436,6 +3592,8 @@ pub struct MockVgpuHostBackend {
     pub alloc_count: u32,
     pub last_alloc_host_class: u32,
     pub last_alloc_params_len: usize,
+    pub last_alloc_handles: (u32, u32, u32),
+    pub last_alloc_params_head: [u8; 32],
     pub last_alloc_vas_va_base: u64,
     pub last_alloc_dev_va_mode: u32,
     pub alloc_mem_count: u32,
@@ -3445,8 +3603,10 @@ pub struct MockVgpuHostBackend {
     pub last_chan_chid: u32,
     pub idle_chan_count: u32,
     pub control_count: u32,
+    pub last_control_handles: (u32, u32),
     pub last_control_cmd: u32,
     pub last_control_params_len: usize,
+    pub last_control_params_head: [u8; 32],
     pub last_sched_params: [u8; 3],
     pub free_count: u32,
     pub unload_count: u32,
@@ -3469,6 +3629,8 @@ impl MockVgpuHostBackend {
             alloc_count: 0,
             last_alloc_host_class: 0,
             last_alloc_params_len: 0,
+            last_alloc_handles: (0, 0, 0),
+            last_alloc_params_head: [0; 32],
             last_alloc_vas_va_base: 0,
             last_alloc_dev_va_mode: 0,
             alloc_mem_count: 0,
@@ -3478,8 +3640,10 @@ impl MockVgpuHostBackend {
             last_chan_chid: 0,
             idle_chan_count: 0,
             control_count: 0,
+            last_control_handles: (0, 0),
             last_control_cmd: 0,
             last_control_params_len: 0,
+            last_control_params_head: [0; 32],
             last_sched_params: [0u8; 3],
             free_count: 0,
             unload_count: 0,
@@ -3580,15 +3744,19 @@ impl VgpuHostBackend for MockVgpuHostBackend {
 
     fn rm_alloc(
         &mut self,
-        _client: u32,
-        _parent: u32,
-        _object: u32,
+        client: u32,
+        parent: u32,
+        object: u32,
         host_class: u32,
         params: &mut [u8],
     ) -> u32 {
         self.alloc_count += 1;
         self.last_alloc_host_class = host_class;
         self.last_alloc_params_len = params.len();
+        self.last_alloc_handles = (client, parent, object);
+        crate::le::idx::zero(&mut self.last_alloc_params_head);
+        let head = params.len().min(self.last_alloc_params_head.len());
+        crate::le::idx::copy(&mut self.last_alloc_params_head[..head], &params[..head]);
         if host_class == rm_class::FERMI_VASPACE_A && params.len() >= 56 {
             self.last_alloc_vas_va_base = rd_u64(params, 0x28);
         } else if host_class == rm_class::NV01_DEVICE_0 && params.len() >= 56 {
@@ -3602,12 +3770,19 @@ impl VgpuHostBackend for MockVgpuHostBackend {
         rpc_result::SUCCESS
     }
 
-    fn rm_control(&mut self, _client: u32, _object: u32, cmd: u32, params: &mut [u8]) -> u32 {
+    fn rm_control(&mut self, client: u32, object: u32, cmd: u32, params: &mut [u8]) -> u32 {
         self.control_count += 1;
+        self.last_control_handles = (client, object);
         self.last_control_cmd = cmd;
         self.last_control_params_len = params.len();
+        crate::le::idx::zero(&mut self.last_control_params_head);
+        let head = params.len().min(self.last_control_params_head.len());
+        crate::le::idx::copy(&mut self.last_control_params_head[..head], &params[..head]);
         if cmd == CTRL_CMD_MC_GET_ARCH_INFO && params.len() >= 16 {
             wr_u32(params, 12, 0);
+        } else if cmd == CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS && params.len() >= 0x48
+        {
+            wr_u32(params, 0x40, rd_u32(params, 0x40) ^ 0x00ff_00ff);
         } else if cmd == CTRL_CMD_CH_GPFIFO_SCHEDULE && params.len() >= 3 {
             self.last_sched_params = [params[0], params[1], params[2]];
         } else if cmd == CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN && params.len() >= 4 {
@@ -4857,7 +5032,7 @@ mod tests {
             &mut backend,
             4,
             3,
-            vgpu_func::SET_PAGE_DIRECTORY,
+            vgpu_func::UPDATE_PDE_2,
             &[0u8; 16],
         );
         assert_eq!(h.rpc_result, rpc_result::NOT_SUPPORTED);
@@ -5921,16 +6096,12 @@ mod tests {
             vf::NOP,
             vf::FREE,
             vf::GSP_RM_CONTROL,
+            vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
             vf::UNLOADING_GUEST_DRIVER,
         ] {
             assert!(is_known_rpc_function(f));
         }
-        for f in [
-            vf::CONTINUATION_RECORD,
-            vf::ALLOC_DEVICE,
-            vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS,
-            0xdead_beef,
-        ] {
+        for f in [vf::CONTINUATION_RECORD, vf::ALLOC_DEVICE, 0xdead_beef] {
             assert!(!is_known_rpc_function(f));
         }
 
@@ -5940,11 +6111,13 @@ mod tests {
             (vf::ALLOC_ROOT, 8),
             (vf::INVALIDATE_TLB, 12),
             (vf::CTRL_GPFIFO_SCHEDULE, 0x0d),
+            (vf::UNSET_PAGE_DIRECTORY, 0x10),
             (vf::FREE, FREE_PARAMS_BYTES),
+            (vf::ALLOC_EVENT, 0x1c),
             (vf::GSP_RM_CONTROL, 0x28),
+            (vf::SET_PAGE_DIRECTORY, 0x30),
             (vf::ALLOC_MEMORY, 0x3c),
-            (vf::SET_PAGE_DIRECTORY, 0),
-            (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 0),
+            (vf::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS, 8 + 0x54),
             (vf::ALLOC_CHANNEL_DMA, 0xf4),
             (vf::SET_GUEST_SYSTEM_INFO_EXT, 0x10c),
             (0xdead_beef, 0),
@@ -6153,5 +6326,282 @@ mod tests {
             assert!(!session.has_pending_rpc_reply());
         }
         assert_eq!(fb.unload_count, 0);
+    }
+
+    fn send_vrpc_status(
+        s: &mut VgpuSession,
+        b: &mut MockVgpuHostBackend,
+        id: u32,
+        func: u32,
+        payload: &[u8],
+    ) -> u32 {
+        send_vrpc(s, b, id, id, func, payload).0.rpc_result
+    }
+
+    #[test]
+    fn alloc_object_kepler_channel_group_a_repack_and_bounds() {
+        let mut s = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut b = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut s, &mut b);
+
+        // 1. 12-byte `param_KEPLER_CHANNEL_GROUP_A` repacks into 32-byte SDK struct.
+        let mut p = [0u8; 24 + 12];
+        wr_u32(&mut p, 0x00, 0xc1d0_0001);
+        wr_u32(&mut p, 0x04, 0xde00_0002);
+        wr_u32(&mut p, 0x08, 0x7560_0003);
+        wr_u32(&mut p, 0x0c, rm_class::KEPLER_CHANNEL_GROUP_A);
+        wr_u32(&mut p, 0x10, 12);
+        wr_u32(&mut p, 24, 0xe000_0010); // hObjectError
+        wr_u32(&mut p, 28, 0x0a50_0020); // hVASpace
+        wr_u32(&mut p, 32, 0x0000_0001); // engineType
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 1, vgpu_func::ALLOC_OBJECT, &p),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.alloc_count, 1);
+        assert_eq!(
+            b.last_alloc_handles,
+            (0xc1d0_0001, 0xde00_0002, 0x7560_0003)
+        );
+        assert_eq!(b.last_alloc_host_class, rm_class::KEPLER_CHANNEL_GROUP_A);
+        assert_eq!(b.last_alloc_params_len, 32);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x00), 0xe000_0010);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x04), 0);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x08), 0x0a50_0020);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x0c), 0x0000_0001);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x10), 0);
+
+        // 2. Non-12-byte TSG params pass through without repacking.
+        let mut raw_tsg = [0u8; 24 + 20];
+        wr_u32(&mut raw_tsg, 0x0c, rm_class::KEPLER_CHANNEL_GROUP_A);
+        wr_u32(&mut raw_tsg, 0x10, 20);
+        wr_u32(&mut raw_tsg, 24 + 4, 0x55aa_1234);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 2, vgpu_func::ALLOC_OBJECT, &raw_tsg),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.last_alloc_params_len, 20);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x04), 0x55aa_1234);
+
+        // 3. Declared `param_len > avail_param_len` is rejected pre-admission without calling rm_alloc.
+        let mut over = [0u8; 24 + 8];
+        wr_u32(&mut over, 0x0c, rm_class::KEPLER_CHANNEL_GROUP_A);
+        wr_u32(&mut over, 0x10, 12);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 3, vgpu_func::ALLOC_OBJECT, &over),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        assert_eq!(b.alloc_count, 2);
+    }
+
+    #[test]
+    fn alloc_event_repack_and_short_frame_rejection() {
+        let mut s = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut b = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut s, &mut b);
+
+        let mut p = [0u8; 0x1c];
+        wr_u32(&mut p, 0x00, 0xc100_0001); // hClient
+        wr_u32(&mut p, 0x04, 0xc100_0002); // hParentClient
+        wr_u32(&mut p, 0x0c, 0x0b00_0003); // hObject (parent)
+        wr_u32(&mut p, 0x10, 0xe000_0004); // hEvent
+        wr_u32(&mut p, 0x14, 0x0000_0005); // hClass (NV01_EVENT)
+        wr_u32(&mut p, 0x18, 0x0000_0017); // notifyIndex
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 1, vgpu_func::ALLOC_EVENT, &p),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.alloc_count, 1);
+        assert_eq!(
+            b.last_alloc_handles,
+            (0xc100_0001, 0x0b00_0003, 0xe000_0004)
+        );
+        assert_eq!(b.last_alloc_host_class, 0x0000_0005);
+        assert_eq!(b.last_alloc_params_len, 24);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x00), 0xc100_0002);
+        assert_eq!(rd_u32(&b.last_alloc_params_head, 0x08), 0x0000_0005);
+        assert_eq!(
+            rd_u32(&b.last_alloc_params_head, 0x0c),
+            0x0000_0017 | NV01_EVENT_CLIENT_RM
+        );
+        assert_eq!(rd_u64(&b.last_alloc_params_head, 0x10), 0);
+
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 2, vgpu_func::ALLOC_EVENT, &[0u8; 0x1b]),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        assert_eq!(b.alloc_count, 1);
+    }
+
+    #[test]
+    fn set_and_unset_page_directory_rpc_dispatch() {
+        let mut s = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut b = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut s, &mut b);
+
+        let mut set_pd = [0u8; 0x30];
+        wr_u32(&mut set_pd, 0x00, 0xc100_0010);
+        wr_u32(&mut set_pd, 0x04, 0xde00_0020);
+        wr_u64(&mut set_pd, 0x10, 0x0000_0001_2345_0000);
+        wr_u32(&mut set_pd, 0x18, 0x0000_0008);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 1, vgpu_func::SET_PAGE_DIRECTORY, &set_pd),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.control_count, 1);
+        assert_eq!(b.last_control_handles, (0xc100_0010, 0xde00_0020));
+        assert_eq!(b.last_control_cmd, CTRL_CMD_DMA_SET_PAGE_DIRECTORY);
+        assert_eq!(b.last_control_params_len, 32);
+        assert_eq!(
+            rd_u64(&b.last_control_params_head, 0x00),
+            0x0000_0001_2345_0000
+        );
+        assert_eq!(rd_u32(&b.last_control_params_head, 0x08), 0x0000_0008);
+
+        let mut unset_pd = [0u8; 0x10];
+        wr_u32(&mut unset_pd, 0x00, 0xc100_0010);
+        wr_u32(&mut unset_pd, 0x04, 0xde00_0020);
+        wr_u32(&mut unset_pd, 0x08, 0x0a50_0099);
+        assert_eq!(
+            send_vrpc_status(
+                &mut s,
+                &mut b,
+                2,
+                vgpu_func::UNSET_PAGE_DIRECTORY,
+                &unset_pd
+            ),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.control_count, 2);
+        assert_eq!(b.last_control_handles, (0xc100_0010, 0xde00_0020));
+        assert_eq!(b.last_control_cmd, CTRL_CMD_DMA_UNSET_PAGE_DIRECTORY);
+        assert_eq!(b.last_control_params_len, 8);
+        assert_eq!(rd_u32(&b.last_control_params_head, 0x00), 0x0a50_0099);
+
+        assert_eq!(
+            send_vrpc_status(
+                &mut s,
+                &mut b,
+                3,
+                vgpu_func::SET_PAGE_DIRECTORY,
+                &[0u8; 0x2f]
+            ),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        assert_eq!(
+            send_vrpc_status(
+                &mut s,
+                &mut b,
+                4,
+                vgpu_func::UNSET_PAGE_DIRECTORY,
+                &[0u8; 0x0f]
+            ),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        assert_eq!(b.control_count, 2);
+    }
+
+    #[test]
+    fn promote_fault_method_buffers_and_pre_admission_validation() {
+        let mut s = VgpuSession::new(1, VgpuStaticProfile::ga106_vgpu(256 * 1024 * 1024, None));
+        let mut b = MockVgpuHostBackend::new(BASE_GPA);
+        setup_test_session(&mut s, &mut b);
+
+        let mut promote = [0u8; 8 + 0x54];
+        wr_u32(&mut promote, 0x00, 0xc100_00aa);
+        wr_u32(&mut promote, 0x04, 0x7560_00bb);
+        wr_u32(&mut promote, 8, 0x1122_3344);
+        wr_u32(&mut promote, 8 + 0x40, 0x5566_7788);
+        wr_u32(&mut promote, 8 + 0x50, 2);
+        let f = vgpu_func::CTRL_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS;
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 1, f, &promote),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.control_count, 1);
+        assert_eq!(b.last_control_handles, (0xc100_00aa, 0x7560_00bb));
+        assert_eq!(
+            b.last_control_cmd,
+            CTRL_CMD_TSG_INTERNAL_PROMOTE_FAULT_METHOD_BUFFERS
+        );
+        assert_eq!(b.last_control_params_len, 0x58);
+        let mut out = [0u8; RPC_HEADER_BYTES + 8 + 0x54];
+        b.read_guest_mem(MSG_GPA, &mut out).unwrap();
+        assert_eq!(
+            (
+                rd_u32(&out, RPC_HEADER_BYTES + 8),
+                rd_u32(&out, RPC_HEADER_BYTES + 8 + 0x40),
+                rd_u32(&out, RPC_HEADER_BYTES + 8 + 0x50),
+            ),
+            (0x1122_3344, 0x5566_7788 ^ 0x00ff_00ff, 2)
+        );
+
+        // Record an outstanding saved owed reply and verify malformed pre-admission refusals
+        // leave it intact and recoverable without re-dispatching.
+        let owed_slot = s
+            .replies
+            .record(
+                PendingRpcReply {
+                    request_id: 99,
+                    reply_len: RPC_HEADER_BYTES,
+                    stat_func: vgpu_func::NOP,
+                    stat_seq: 99,
+                    status: rpc_result::SUCCESS,
+                },
+                ReplyBody::Saved(0),
+            )
+            .unwrap();
+        assert_eq!(s.replies.saved(), Some(owed_slot));
+
+        wr_u32(&mut promote, 8 + 0x50, 3);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 2, f, &promote),
+            rpc_result::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 3, f, &[0u8; 8 + 0x53]),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+
+        let mut bad_ctrl = [0u8; 0x28 + 8];
+        wr_u32(&mut bad_ctrl, 0x10, 16);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 4, vgpu_func::GSP_RM_CONTROL, &bad_ctrl),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        let mut bad_alloc = [0u8; 24 + 4];
+        wr_u32(&mut bad_alloc, 0x10, 12);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 8, vgpu_func::ALLOC_OBJECT, &bad_alloc),
+            rpc_result::RPC_INVALID_MESSAGE_FORMAT
+        );
+        assert_eq!(b.control_count, 1);
+
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 5, vgpu_func::IDLE_CHANNELS, &[]),
+            rpc_result::INVALID_ARGUMENT
+        );
+        let mut bad_idle = [0u8; 12];
+        wr_u32(&mut bad_idle, 8, 1);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 6, vgpu_func::IDLE_CHANNELS, &bad_idle),
+            rpc_result::INVALID_ARGUMENT
+        );
+        assert_eq!(b.idle_chan_count, 0);
+        // Saved owed reply 99 survived every malformed pre-admission refusal and recovers cleanly.
+        assert_eq!(s.replies.saved(), Some(owed_slot));
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 99, vgpu_func::NOP, &[]),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(s.replies.saved(), None);
+
+        let mut good_idle = [0u8; 24];
+        wr_u32(&mut good_idle, 8, 1);
+        assert_eq!(
+            send_vrpc_status(&mut s, &mut b, 7, vgpu_func::IDLE_CHANNELS, &good_idle),
+            rpc_result::SUCCESS
+        );
+        assert_eq!(b.idle_chan_count, 1);
     }
 }

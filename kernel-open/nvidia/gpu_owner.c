@@ -62,6 +62,7 @@ struct nv_rs_gpu_owner {
     wait_queue_head_t diagnostic_wait;
     atomic_t operation_waiters;
     struct nv_rs_gpu_key key;
+    int rm_minor;
     struct miscdevice open_device;
     bool open_registered;
     bool open_removing;
@@ -2387,6 +2388,11 @@ void nv_rs_runtime_bar1_sample_retire(u64 ticket)
     nv_rs_rmapi_bar1_sample_update(ticket, NULL);
 }
 
+void nv_rs_gpu_owner_set_rm_minor(struct nv_rs_gpu_owner *owner, int minor)
+{
+    WRITE_ONCE(owner->rm_minor, minor);
+}
+
 static bool nv_rs_gpu_owner_saved_runtime_ready(const struct nv_rs_gpu_owner *owner)
 {
     return smp_load_acquire(&owner->worker_state) == NV_RS_WORKER_STARTED &&
@@ -2405,6 +2411,18 @@ static int nv_rs_gpu_owner_finish_read(const struct nv_rs_gpu_owner *owner, int 
      * closes admission before the runtime can withdraw its publication. */
     smp_rmb();
     return nv_rs_gpu_owner_saved_runtime_ready(owner) ? 0 : -ENODATA;
+}
+
+int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                    struct nv_rs_client_vram_snapshot *out)
+{
+    int minor = READ_ONCE(owner->rm_minor);
+
+    if (minor < 0 || !nv_rs_gpu_owner_saved_runtime_ready(owner))
+        return -ENODATA;
+
+    return nv_rs_gpu_owner_finish_read(owner,
+        nv_rs_rmapi_read_client_vram(minor, owner->key.generation, out));
 }
 
 int nv_rs_gpu_owner_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 *bytes)
@@ -2802,6 +2820,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     owner = kzalloc(sizeof(*owner), GFP_KERNEL);
     if (!owner) return -ENOMEM;
     owner->pci = pci;
+    WRITE_ONCE(owner->rm_minor, -1);
     mutex_init(&owner->operation);
     mutex_init(&owner->diagnostic_open);
     init_waitqueue_head(&owner->diagnostic_wait);

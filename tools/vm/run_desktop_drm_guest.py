@@ -329,7 +329,8 @@ shutdown_guest
 
     errors: list[str] = []
     try:
-        p = subprocess.run(args, capture_output=True, text=True, check=False, timeout=90)
+        p = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace",
+                           check=False, timeout=90)
         out = (p.stdout or "") + (p.stderr or "")
         exit_code = p.returncode
     except subprocess.TimeoutExpired as exc:
@@ -349,7 +350,7 @@ shutdown_guest
 
     log_path = ROOT / "reports" / "vm-desktop-drm-serial.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_path.write_text(out)
+    log_path.write_text(out, encoding="utf-8")
     errors.extend(validate_desktop_serial(out))
 
     smoke_json = read_smoke_result(out, errors, expected_heads=virtual_heads)

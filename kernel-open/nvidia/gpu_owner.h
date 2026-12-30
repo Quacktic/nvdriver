@@ -3,6 +3,7 @@
 #define NV_RS_GPU_OWNER_H
 #include "gpu_bridge.h"
 struct nv_rs_gpu_owner;
+struct nv_rs_client_vram_snapshot;
 /* Open/remove path tracing (bring-up diagnostics, issue #24). */
 int nv_rs_open_trace_enabled(void);
 void nv_rs_open_trace(const char *where);
@@ -161,6 +162,11 @@ void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
 /* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
 const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);
+/* Set by PCI probe after RM registration and before binding sysfs is installed. */
+void nv_rs_gpu_owner_set_rm_minor(struct nv_rs_gpu_owner *owner, int minor);
+/* The caller pins the PCI owner. Reads saved state and one published tuple. */
+int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                    struct nv_rs_client_vram_snapshot *out);
 /* Only the runtime worker can acquire a ticket. Zero bytes is a valid sample. */
 u64 nv_rs_runtime_bar1_sample_begin(struct nv_rs_pci *pci);
 void nv_rs_runtime_bar1_sample_publish(u64 ticket, u64 bytes);

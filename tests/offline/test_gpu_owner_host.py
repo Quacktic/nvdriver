@@ -632,6 +632,7 @@ HARNESS_C = r"""
 #include "pci_adapter.h"
 #include "gpu_owner.h"
 #include "hwmon_adapter.h"
+#include "rmapi_node.h"
 
 /* Parameter accessors emitted by our mock module_param / module_param_cb macros */
 extern void *mock_param_allow_laptop_tgp_override(void);
@@ -726,6 +727,9 @@ static struct {
     bool pm_is_suspended;
     bool pm_is_runtime_suspended;
     bool pm_has_resume_failed;
+    int vram_read_calls;
+    int vram_read_error;
+    struct nv_rs_gpu_owner *vram_aer_owner;
     bool retry_dma_leases_ok;
     int retry_dma_leases_calls;
     int release_driver_calls;
@@ -791,6 +795,9 @@ static void reset_mock(void)
     M.pm_is_suspended = false;
     M.pm_is_runtime_suspended = false;
     M.pm_has_resume_failed = false;
+    M.vram_read_calls = 0;
+    M.vram_read_error = 0;
+    M.vram_aer_owner = NULL;
     M.retry_dma_leases_ok = true;
     M.retry_dma_leases_calls = 0;
     M.release_driver_calls = 0;
@@ -1312,6 +1319,18 @@ int nv_rs_rmapi_read_bar1_static_bytes(const struct nv_rs_gpu_owner *owner, u64 
         nv_rs_gpu_owner_set_aer_recovering(M.worker_state_owner, true);
     return 0;
 }
+int nv_rs_rmapi_read_client_vram(u32 minor, u64 generation, struct nv_rs_client_vram_snapshot *out)
+{
+    assert(minor == 3 && generation == 7);
+    assert(M.rmapi_lock_depth == 0);
+    M.vram_read_calls++;
+    if (M.vram_read_error)
+        return M.vram_read_error;
+    *out = (struct nv_rs_client_vram_snapshot){8, 100, 90, 70, 60};
+    if (M.vram_aer_owner)
+        nv_rs_gpu_owner_set_aer_recovering(M.vram_aer_owner, true);
+    return 0;
+}
 int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return 0; }
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return 0; }
 bool nv_rs_rmapi_pm_lost_latched(u32 gpu_id) { (void)gpu_id; return false; }
@@ -1378,10 +1397,12 @@ int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     if (M.first_open_cancel_blocks && M.signed_gr_cancel)
         return -ESHUTDOWN;
     if (M.worker_state_owner) {
+        struct nv_rs_client_vram_snapshot sample;
         bool staging_blocked = M.active_pci->suspend_revoked ||
             nv_rs_gpu_owner_aer_recovering(M.worker_state_owner);
 
         assert(strcmp(nv_rs_gpu_owner_worker_state(M.worker_state_owner), "starting") == 0);
+        assert(nv_rs_gpu_owner_read_client_vram(M.worker_state_owner, &sample) == -ENODATA);
         assert(!M.signed_gr_cancel);
         assert(mock_hwmon_state() == (staging_blocked ? MOCK_HWMON_RETIRED : MOCK_HWMON_STAGED));
         if (M.stop_before_runtime_ready) {
@@ -1753,8 +1774,10 @@ static void test_runtime_kthread_and_requests(void)
 
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(!nv_rs_gpu_owner_aer_recovering(NULL));
+    struct nv_rs_client_vram_snapshot sample;
     u64 bar1_bytes = 1;
     assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
     assert(bar1_bytes == 1 && !M.bar1_reads);
     assert(nv_rs_runtime_bar1_sample_begin(&pci) == 0);
     assert(M.first_open_calls == 0 && pci.power_refs == 0);
@@ -1784,12 +1807,26 @@ static void test_runtime_kthread_and_requests(void)
     assert(nv_rs_is_runtime_kthread() == false);
     assert(nv_rs_runtime_bar1_sample_begin(&pci) == 0);
     assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == 0 && bar1_bytes == 0);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(M.vram_read_calls == 0);
+    nv_rs_gpu_owner_set_rm_minor(owner, 3);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == 0);
+    assert(sample.revision == 8 && sample.effective_total == 100 && sample.heap_total == 90 &&
+           sample.heap_free == 70 && sample.largest_free == 60 && M.vram_read_calls == 1);
+
     bool *pm_gates[] = { &M.pm_is_suspended, &M.pm_is_runtime_suspended, &M.pm_has_resume_failed };
     for (size_t i = 0; i < ARRAY_SIZE(pm_gates); i++) {
         *pm_gates[i] = true;
+        assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
         assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
         *pm_gates[i] = false;
     }
+    assert(M.vram_read_calls == 1);
+    M.vram_read_error = -ENODATA;
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    M.vram_read_error = 0;
+    assert(M.vram_read_calls == 2 && M.first_open_calls == 1);
+
     assert(M.bar1_reads == 1);
     M.bar1_trigger_aer = true;
     assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
@@ -1826,6 +1863,8 @@ static void test_runtime_kthread_and_requests(void)
      * until worker exits, then reclaims cleanly and restarts! */
     __atomic_store_n(&M.first_open_ignore_stop_once, true, __ATOMIC_RELEASE);
     assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 25) == false);
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(M.vram_read_calls == 2);
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopping") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(nv_rs_gpu_owner_read_bar1_static_bytes(owner, &bar1_bytes) == -ENODATA);
@@ -1845,7 +1884,12 @@ static void test_runtime_kthread_and_requests(void)
     assert(restart_rc == 0);
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "started") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_READY);
-    nv_rs_gpu_owner_set_aer_recovering(owner, true);
+    /* Enter AER during the snapshot read and check both readers retire. */
+    M.vram_aer_owner = owner;
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    M.vram_aer_owner = NULL;
+    assert(nv_rs_gpu_owner_read_client_vram(owner, &sample) == -ENODATA);
+    assert(M.vram_read_calls == 3);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     nv_rs_gpu_owner_set_aer_recovering(owner, false);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);

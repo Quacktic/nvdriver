@@ -108,6 +108,27 @@ publishes its verified initial mapping or the verified extended length when avai
 and on runtimes without a verified publisher, including GSP. The PCI group goes away on unbind.
 Callbacks without a bound owner return `ENODEV`. DMA-BUF access continues to use its independently enforced BAR1 ceiling.
 
+### Client VRAM in sysfs
+
+The same PCI binding directory exposes five additional read-only files for the Quadro GV100
+(`10de:1dba`) and Tesla V100 PCIe 16 GiB (`10de:1db4`). Each read returns one unsigned decimal value
+and a newline. A missing publication or a runtime that is starting, retiring, suspended or recovering
+returns `ENODATA`. These files use saved allocator state and are independent of `/proc/driver/nvidia` ownership.
+
+| File | Value |
+|---|---|
+| `vram_total_bytes` | Effective VRAM capacity after ECC and configured limits, in bytes. |
+| `vram_heap_total_bytes` | Capacity of the allocatable client heap, in bytes. |
+| `vram_heap_free_bytes` | Unallocated bytes in that heap. |
+| `vram_largest_free_bytes` | Largest contiguous free extent in that heap, in bytes. |
+| `vram_snapshot_seq` | Nonzero even revision of a committed publication, unique while the module remains loaded. |
+
+Pin the binding's `nvdriver` directory and open the files relative to that directory. Read the revision,
+the four byte counts and the revision again. Accept equal revisions from the same binding and require
+`largest_free <= heap_free <= heap_total <= total`. Retry once on a revision change or `ENODATA`, then report
+the data as unavailable. After rebind, open the directory again. Client usage is `heap_total - heap_free`.
+Reserved capacity is `total - heap_total`. Zero is valid for a byte count.
+
 ## Adding a release
 
 On a machine that has the release's `.run` and network access to GitHub, with `gcc`, `gdb` (UVM struct layouts),

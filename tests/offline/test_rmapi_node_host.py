@@ -2288,6 +2288,12 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void nv_rs_gpu_owner_put(struct nv_rs_gpu_owner *o) { if (o && o->refs > 0) o->refs--; }
     int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *o) { if (o) o->starts++; return 0; }
     int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *o) { if (o) o->stops++; return 0; }
+    int nv_rs_gpu_owner_read_client_vram(const struct nv_rs_gpu_owner *owner,
+                                        struct nv_rs_client_vram_snapshot *out) {
+        (void)owner;
+        (void)out;
+        return -ENODATA;
+    }
     struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) {
         if (!o)
             return NULL;
@@ -2918,6 +2924,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
     void *nv_rs_sysmem_pool_pop_for_trim(u64 retain) { (void)retain; return NULL; }
     u64 nv_rs_sysmem_pool_len(void) { return 0; }
     void nv_rs_sysmem_pool_release_storage(void) {}
+    void nv_rs_rmapi_commit_client_vram(void) {}
     bool nv_rs_rmapi_memory_report(u32 g, u32 p, void *o) { (void)g; (void)p; memset(o, 0, 48); return true; }
     u32 nv_rs_rmapi_reg_ext_user_pages(u32 c, u32 d, u32 h, u32 g, u64 t, u64 b) {
         (void)c; (void)d; (void)h; (void)g; (void)t; (void)b; M.reg_ext_user_pages_calls++; return 0;

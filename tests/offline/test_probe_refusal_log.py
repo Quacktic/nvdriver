@@ -71,6 +71,9 @@ static void pci_set_drvdata(struct pci_dev *pdev, void *data) { (void)pdev; boun
 static int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs_gpu_owner *owner) {
     (void)pdev; (void)boot0; (void)owner; return 0;
 }
+static void nv_rs_gpu_owner_set_rm_minor(struct nv_rs_gpu_owner *owner, int minor) {
+    assert(owner == &gpu && minor == 0);
+}
 static void nv_rs_pci_rmapi_read32(void) {}
 static void nv_rs_pci_rmapi_release(void) {}
 static int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev, void (*read)(void), void (*release)(void), void *lease) {

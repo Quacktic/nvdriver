@@ -1,11 +1,70 @@
 """Verify the structured result from the desktop guest smoke executable."""
+import io
 import json
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools/vm"))
+import run_desktop_drm_guest as guest
 from run_desktop_drm_guest import read_smoke_result
+
+
+class DesktopGuestReportTests(unittest.TestCase):
+    def test_non_utf8_diagnostics_preserve_smoke_result_and_exit_status(self):
+        smoke = {"passed": True, "checks": {"atomic_modeset_vblank": True},
+                 "counts": {"crtcs": 1, "encoders": 1, "connectors": 1}}
+        serial = (
+            "NV_RS_DESKTOP_VM_START\nNV_RS_DESKTOP_MODULES_LOADED\n"
+            f"NV_RS_DESKTOP_JSON {json.dumps(smoke)}\nNV_RS_DESKTOP_SMOKE_OK\n"
+            "NV_RS_DESKTOP_OUTPUT card0-DP-1 connected 1920x1080\nNV_RS_DESKTOP_CLEAN_UNLOAD\n"
+        )
+        run = subprocess.run
+
+        def fake_command(args, **kwargs):
+            if args[0] == "gcc":
+                return
+            self.assertEqual(args[0], "fixture-qemu")
+            # Exercise subprocess decoding on both pipes with the runner's own options.
+            return run([sys.executable, "-c",
+                        r"import os, sys; os.write(1, b'guest:\xc3\xa5\xff\n' + sys.argv[1].encode()); "
+                        r"os.write(2, b'qemu:\xfe\n'); sys.exit(int(sys.argv[2]))",
+                        serial, args[1]], **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/desktop_drm_smoke.c").touch()
+            (root / "kernel-open").mkdir()
+            for name in guest.PROJECT_MODULES:
+                (root / "kernel-open" / name).touch()
+            for status in (0, 7):
+                with (
+                    self.subTest(status=status),
+                    mock.patch.object(guest, "ROOT", root),
+                    mock.patch.object(guest, "OUT", root / "target"),
+                    mock.patch.object(guest.os, "uname"),
+                    mock.patch.dict(guest.os.environ, NV_RS_VMLINUZ=str(root / "kernel")),
+                    mock.patch.object(guest.shutil, "copy2"),
+                    mock.patch.object(guest, "resolve_kernel_dep_closure", return_value=[]),
+                    mock.patch.object(guest, "stage_busybox"),
+                    mock.patch.object(guest, "write_initramfs"),
+                    mock.patch.object(guest, "qemu_command", return_value=["fixture-qemu", str(status)]),
+                    mock.patch.object(subprocess, "run", fake_command),
+                    mock.patch.object(sys, "argv", ["guest"]),
+                    mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output,
+                ):
+                    self.assertEqual(guest.main(), 0 if status == 0 else 1)
+                    report = json.loads(output.getvalue())
+                    self.assertEqual(report["smoke_result"], smoke)
+                    self.assertEqual(report["exit_code"], status)
+                    self.assertIs(report["passed"], status == 0)
+                    log = root / "reports/vm-desktop-drm-serial.log"
+                    expected = "guest:\u00e5\ufffd\n" + serial + "qemu:\ufffd\n"
+                    self.assertEqual(log.read_text(encoding="utf-8"), expected)
 
 
 class DesktopSmokeResultTests(unittest.TestCase):

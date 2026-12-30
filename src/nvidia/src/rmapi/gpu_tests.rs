@@ -21496,6 +21496,16 @@ fn video_engine_utilisation_is_measured_or_refused() {
     // Nothing can use the video engines of these GPUs under nvdriver.
     assert_eq!(ask(&mut p40, 1), (0, 0, 166_667));
     assert_eq!(ask(&mut gm107, 2), (0, 0, 166_667));
+    // GP108 (GT 1030) has NVDEC but no NVENC; GM108 has neither; GP104 (Quadro P4000) has both.
+    let mut gt1030 = Gp100Subdevice::with_chip(0x1380_00a1, 0x1d01_10de);
+    assert_eq!(ask(&mut gt1030, 1), (0x56, KEPT, KEPT));
+    assert_eq!(ask(&mut gt1030, 2), (0, 0, 166_667));
+    let mut gm108 = Gp100Subdevice::with_chip(0x1180_00a2, 0x1341_10de);
+    assert_eq!(ask(&mut gm108, 1), (0x56, KEPT, KEPT));
+    assert_eq!(ask(&mut gm108, 2), (0x56, KEPT, KEPT));
+    let mut p4000 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb1_10de);
+    assert_eq!(ask(&mut p4000, 1), (0, 0, 166_667));
+    assert_eq!(ask(&mut p4000, 2), (0, 0, 166_667));
     // GP100 has the period that stock 580.178.04 gave on a Tesla P100 PCIe [O].
     let mut p100 = Gp100Subdevice::new();
     assert_eq!(ask(&mut p100, 1), (0, 0, 167_000));
@@ -44202,7 +44212,7 @@ fn tesla_p4_freq_controllers_info_matches_stock_0x20809025() {
     let cleared = |t: &super::nvml_ctrl::VbiosTeslaClocks| {
         t.read
             && !t.freq_ctrl_read
-            && t.freq_controllers.iter().all(|c| *c == [0; 38])
+            && t.freq_controllers.iter().all(|c| *c == [0; 46])
             && (
                 t.freq_ctrl_sampling_ms,
                 t.freq_ctrl_continuous,
@@ -44344,6 +44354,187 @@ fn tesla_p4_nafll_devices_control_matches_stock_0x208090b2() {
     let mut fb = std::vec![0xa5u8; 236];
     assert_eq!(no_nafll.control(CMD_CLK_90B2, &mut fb), 0);
     assert!(fb.iter().all(|&b| b == 0xa5));
+}
+
+#[test]
+fn tesla_p4_freq_controllers_control_matches_stock_0x20809027() {
+    use super::nvml_ctrl::clk_freq_controllers_control_tesla as fc_ctrl;
+    use crate::le::idx::{put_u16, put_u32};
+    use crate::rmapi::ctrl_ext4::CMD_CLK_9027;
+
+    const FC: usize = 0xd00;
+    let mut rom = P4_ROM.prom();
+    rom[0x10e] = 0x1c;
+    put_u32(&mut rom, 0x218, FC as u32);
+    rom[FC..FC + 6].copy_from_slice(&[0x10, 6, 34, 9, 0x64, 0x00]);
+    #[rustfmt::skip]
+    let p4_rows: [(u8, u8); 6] = [(0, 3), (0, 4), (0, 5), (0, 6), (3, 0), (1, 2)];
+    for (i, &(dom, id)) in p4_rows.iter().enumerate() {
+        #[rustfmt::skip]
+        let raw: [u8; 34] = [
+            1, dom, id, 1, 0, 1, 0x00, 0x70, 0x0f, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+            0x60, 0x79, 0xfe, 0xff, 0xa0, 0x86, 0x01, 0x00, 0x1a, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        rom[FC + 6 + i * 34..FC + 6 + (i + 1) * 34].copy_from_slice(&raw);
+    }
+    for i in 6..9 {
+        rom[FC + 6 + i * 34 + 1] = 0xff;
+    }
+
+    let mut p4 = tesla_subdevice(P4_IDS.0, P4_IDS.1, &rom);
+    let clocks = *p4.facts().tesla_clocks().unwrap();
+
+    // Independent raw-byte stock 580.178.04 0x20809027 expectations (`_nv012662rm` -> `_nv020389rm`
+    // -> `_nv018077rm`, 5520 B, stride 0xac from 0x10). Fill with 0xa5 sentinel to prove header
+    // bytes `1..4`/`8..0x10`, unselected slots, `at+3`, and `at+0x26..0xac` remain untouched.
+    let req_mask: u32 = 0x29; // slots 0, 3, 5
+    let mut want = std::vec![0xa5u8; 5520];
+    want[0] = 0xff;
+    put_u32(&mut want, 0x04, req_mask);
+    for slot in [0usize, 3, 5] {
+        let at = 0x10 + slot * 0xac;
+        (want[at], want[at + 1], want[at + 2]) = (1, 1, 0);
+        put_u16(&mut want, at + 0x04, 26); // real Tesla P4 VBIOS +0x1a..+0x22 = (26, 0, 0, 0)
+        put_u16(&mut want, at + 0x06, 0);
+        put_u16(&mut want, at + 0x08, 0);
+        put_u16(&mut want, at + 0x0a, 0);
+        put_u32(&mut want, at + 0x0c, 0x000f_7000);
+        put_u32(&mut want, at + 0x10, 0);
+        put_u32(&mut want, at + 0x14, 0);
+        put_u32(&mut want, at + 0x18, (-100_000i32) as u32);
+        put_u32(&mut want, at + 0x1c, 100_000);
+        (want[at + 0x20], want[at + 0x21]) = (0, 1);
+        put_u16(&mut want, at + 0x22, 0);
+        put_u16(&mut want, at + 0x24, 0);
+    }
+    let mut buf = std::vec![0xa5u8; 5520];
+    put_u32(&mut buf, 0x04, req_mask);
+    assert_eq!(p4.control(CMD_CLK_9027, &mut buf), 0);
+    assert_eq!(buf, want);
+
+    // caller_mask == 0 writes super.type = 0xff and leaves header 1..4/8..16 and entries untouched.
+    let mut empty_req = std::vec![0x5au8; 5520];
+    put_u32(&mut empty_req, 0x04, 0);
+    let mut empty_want = empty_req.clone();
+    empty_want[0] = 0xff;
+    assert_eq!(p4.control(CMD_CLK_9027, &mut empty_req), 0);
+    assert_eq!(empty_req, empty_want);
+
+    // Requesting a disabled/floorswept slot writes super.type = 0xff, returns INVALID_DATA (0x25),
+    // and leaves all other bytes untouched (`_nv017919rm` -> `_nv018067rm`).
+    let mut bad_req = std::vec![0x5au8; 5520];
+    put_u32(&mut bad_req, 0x04, 0x41);
+    let mut bad_want = bad_req.clone();
+    bad_want[0] = 0xff;
+    assert_eq!(
+        p4.control(CMD_CLK_9027, &mut bad_req),
+        status::INVALID_DATA.0
+    );
+    assert_eq!(bad_req, bad_want);
+    let mut swept_req = std::vec![0x5au8; 5520];
+    put_u32(&mut swept_req, 0x04, 0x04); // slot 2 floorswept under gpc_mask 0b1011
+    let mut swept_want = swept_req.clone();
+    swept_want[0] = 0xff;
+    assert_eq!(
+        fc_ctrl(&clocks, 0b1011, &mut swept_req),
+        status::INVALID_DATA
+    );
+    assert_eq!(swept_req, swept_want);
+
+    // 42-byte entry emits non-zero cap/hyst, integGain/integDecay, and ba/hw fields while keeping
+    // padding `at+3` and tail `at+0x26..0xac` untouched; esz=0x21 (33) and esz=0x1a (26) zero caps.
+    let mut p40_rom = P40_ROM.prom();
+    p40_rom.resize(0x1400, 0);
+    p40_rom[0x10e] = 0x1c;
+    put_u32(&mut p40_rom, 0x218, 0x1000);
+    p40_rom[0x1000..0x1006].copy_from_slice(&[0x10, 6, 42, 1, 50, 0]);
+    p40_rom[0x1006..0x100c].copy_from_slice(&[1, 0, 3, 2, 15, 0]);
+    put_u32(&mut p40_rom, 0x1006 + 6, 0x10_0000);
+    put_u32(&mut p40_rom, 0x1006 + 10, 0x20_0000);
+    put_u32(&mut p40_rom, 0x1006 + 14, 0x30_0000);
+    put_u32(&mut p40_rom, 0x1006 + 18, (-50_000i32) as u32);
+    put_u32(&mut p40_rom, 0x1006 + 22, 75_000);
+    put_u16(&mut p40_rom, 0x1006 + 26, 0x1111);
+    put_u16(&mut p40_rom, 0x1006 + 28, 0x2222);
+    put_u16(&mut p40_rom, 0x1006 + 30, 0x3333);
+    put_u16(&mut p40_rom, 0x1006 + 32, 0x4444);
+    put_u32(&mut p40_rom, 0x1006 + 34, 0x02 | (0x0123 << 8));
+    put_u32(&mut p40_rom, 0x1006 + 38, 0x05 | (0x0456 << 8));
+    let mut p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &p40_rom);
+    let mut p40_buf = std::vec![0x77u8; 5520];
+    put_u32(&mut p40_buf, 0x04, 1);
+    assert_eq!(p40.control(CMD_CLK_9027, &mut p40_buf), 0);
+    let e0 = &p40_buf[0x10..0x10 + 0xac];
+    #[rustfmt::skip]
+    let want_e0: [u8; 0x26] = [
+        1, 1, 0, 0x77,
+        0x11, 0x11, 0x22, 0x22, 0x33, 0x33, 0x44, 0x44,
+        0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x30, 0x00,
+        0xb0, 0x3c, 0xff, 0xff, 0xf8, 0x24, 0x01, 0x00,
+        15, 0, 0x56, 0x04, 0x23, 0x01,
+    ];
+    assert_eq!(&e0[..0x26], &want_e0);
+    assert!(e0[0x26..].iter().all(|&b| b == 0x77));
+    for esz in [33u8, 26u8] {
+        p40_rom[0x1002] = esz;
+        let c_short = tesla_tables(&p40_rom);
+        let mut b_short = std::vec![0x77u8; 5520];
+        put_u32(&mut b_short, 0x04, 1);
+        assert_eq!(fc_ctrl(&c_short, 0x3f, &mut b_short), status::OK);
+        assert_eq!(&b_short[0x10 + 0x04..0x10 + 0x0c], &[0; 8]);
+    }
+
+    // PROM fault on entry 1 cap-only word (`off + 28`, 0x30_0d44) after `off + 22` max-delta
+    // and entry 0 succeed rolls back cleanly.
+    let mut reader = tesla_try_reader(&rom);
+    let mut cap_fault = super::nvml_ctrl::VbiosTeslaClocks::EMPTY;
+    let fault_word = 0x30_0000 + (((FC + 6 + 34 + 28) as u64) & !3);
+    let mut hit_cap_fault = false;
+    super::nvml_ctrl::read_prom_vbios_tesla_clocks(
+        |a| {
+            if a == fault_word {
+                hit_cap_fault = true;
+                None
+            } else {
+                reader(a)
+            }
+        },
+        &mut cap_fault,
+    );
+    drop(reader);
+    assert!(hit_cap_fault);
+    assert!(cap_fault.read && !cap_fault.freq_ctrl_read && cap_fault.freq_ctrl_count == 0);
+    assert!(cap_fault.freq_controllers.iter().all(|c| *c == [0; 46]));
+
+    // Empty active mask, absent table, and short buffer fail closed untouched (`_nv057535rm`).
+    let mut only_gpc = clocks;
+    only_gpc.freq_ctrl_count = 4;
+    let mut empty_mask = std::vec![0x5au8; 5520];
+    put_u32(&mut empty_mask, 0x04, 1);
+    let empty_mask_before = empty_mask.clone();
+    assert_eq!(
+        fc_ctrl(&only_gpc, 0, &mut empty_mask),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(empty_mask, empty_mask_before);
+    let mut no_fc = tesla_subdevice(P4_IDS.0, P4_IDS.1, &P4_ROM.prom());
+    let mut no_fc_buf = std::vec![0x5au8; 5520];
+    let no_fc_before = no_fc_buf.clone();
+    assert_eq!(
+        no_fc.control(CMD_CLK_9027, &mut no_fc_buf),
+        status::NOT_SUPPORTED.0
+    );
+    assert_eq!(no_fc_buf, no_fc_before);
+    let mut short = std::vec![0xa5u8; 5519];
+    assert_eq!(
+        p4.control(CMD_CLK_9027, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        fc_ctrl(&clocks, 0xf, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0xa5));
 }
 
 #[rustfmt::skip]
@@ -49081,12 +49272,13 @@ fn semsurf_pending_threshold_defer_and_rescan_progress() {
         let slots = step as u64 + extra;
         let mut g = GpuClasses::<16>::new();
         let s = g.insert_test_monitored_semsurf(id, pages, slots);
+        if !unbuf {
+            crate::rmapi::slab::without_growth(|| g.record_pending_semsurf_threshold(s.id, 0));
+        }
         reg(&mut g, &s, slots - 1, wait, &mut os);
         os.set(pages, off(slots - 1), 0);
         if unbuf {
             g.arm_semsurf_threshold_rescan_from(pages, 0);
-        } else {
-            crate::rmapi::slab::without_growth(|| g.record_pending_semsurf_threshold(s.id, 0));
         }
         os.cnt[1] = 0;
         let run = |g: &mut GpuClasses<16>, os: &mut RollbackTestOs| {
@@ -49103,21 +49295,183 @@ fn semsurf_pending_threshold_defer_and_rescan_progress() {
         assert!(!g.has_pending_semsurf_thresholds() && os.cnt[1] == slots as usize);
         assert_eq!(os.get(pages, off(slots - 1)), wait);
         if unbuf {
-            let s2 = g.insert_test_monitored_semsurf(3, pages + 10, 4);
-            reg(&mut g, &s2, 1, 77, &mut os);
-            os.set(pages + 10, off(1), 0);
+            let mut g2 = GpuClasses::<16>::new();
+            let s1 = g2.insert_test_monitored_semsurf(2, pages, 4);
+            let s2 = g2.insert_test_monitored_semsurf(3, pages + 10, 4);
             os.err.insert(pages, BUSY_RETRY);
             crate::rmapi::slab::without_growth(|| {
-                g.record_pending_semsurf_threshold(s.id, 0);
-                g.record_pending_semsurf_threshold(s2.id, 1);
-                g.flush_pending_semsurf_thresholds(&mut os);
-                g.flush_pending_semsurf_thresholds(&mut os);
+                g2.record_pending_semsurf_threshold(s1.id, 0);
+                g2.record_pending_semsurf_threshold(s2.id, 1);
             });
-            assert!(g.pending_semsurf_threshold_rescan_armed() && os.get(pages + 10, off(1)) == 77);
-            g.clear_semsurf_threshold_rescan();
-            assert!(!g.has_pending_semsurf_thresholds());
+            reg(&mut g2, &s2, 1, 77, &mut os);
+            os.set(pages + 10, off(1), 0);
+            crate::rmapi::slab::without_growth(|| {
+                g2.flush_pending_semsurf_thresholds(&mut os);
+                g2.flush_pending_semsurf_thresholds(&mut os);
+            });
+            assert!(
+                g2.pending_semsurf_threshold_rescan_armed() && os.get(pages + 10, off(1)) == 77
+            );
+            g2.clear_semsurf_threshold_rescan();
+            assert!(!g2.has_pending_semsurf_thresholds());
         }
     }
+}
+
+#[test]
+fn semsurf_waiter_removal_threshold_defer_and_poll_anchor() {
+    use super::gpu::*;
+    use super::status::{BUSY_RETRY, INSUFFICIENT_RESOURCES, NO_MEMORY, OK};
+    let off = |s: u64| s * SEMSURF_STRIDE + SEMSURF_MONITORED_FENCE_OFF;
+    let mk = |id, cli, h, idx, wv, nv, cb, rec| SemSurfWaiter {
+        semsurf_id: id,
+        gpu: 1,
+        client: cli,
+        handle: h,
+        index: idx,
+        wait_val: wv,
+        new_val: nv,
+        notify_handle: 0,
+        callback_fn: cb,
+        callback_arg: wv,
+        os_record: rec,
+        order: 0,
+        threshold_pending: false,
+    };
+    let (mut c, mut os) = (GpuClasses::<16>::new(), RollbackTestOs::default());
+    let s1 = c.insert_test_monitored_semsurf(1, 50, 4);
+    let s2 = c.insert_test_monitored_semsurf(2, 50, 4);
+    assert!(!c.has_pending_semsurf_work());
+    let w0 = mk(s1.id, 1, 0x10, 0, 5, 0, 0, 0);
+    assert_eq!(
+        crate::rmapi::slab::without_growth(|| c.add_semsurf_waiter(w0)),
+        Err(NO_MEMORY)
+    );
+    os.err.insert(50, BUSY_RETRY);
+    let reg = |c: &mut GpuClasses<16>, os: &mut RollbackTestOs, s: &SemSurfEntry, w| {
+        assert_eq!(c.register_semsurf_waiter(s, w, os), OK);
+    };
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 10, 0, 0, 7));
+    let o1 = c.oldest_semsurf_waiter_order(1, s1.id, 0, 10, 0).unwrap();
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 10, 0, 0, 8));
+    assert_eq!(c.oldest_semsurf_waiter_order(1, s1.id, 0, 10, 0), Some(o1));
+    assert!(c.has_pending_semsurf_work() && c.has_pending_semsurf_threshold_entry(50, 0));
+    assert!(c.remove_semsurf_waiter_for_event(1, 0x10, 0, 10, (0, Some(8)), &mut os));
+    assert!(c.remove_semsurf_waiter_for_event(1, 0x10, 0, 10, (0, Some(99)), &mut os));
+    assert!(!c.has_semsurf_waiters() && c.has_pending_semsurf_work());
+    os.err.remove(&50);
+    os.set(50, 0, 2);
+    reg(&mut c, &mut os, &s2, mk(s2.id, 2, 0x20, 0, 4, 0, 1, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 2, 4, 1, 0));
+    let (mut fired, mut cap) = (std::vec::Vec::new(), 1usize);
+    let (n, wrote) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| cap.checked_sub(1).inspect(|&rem| cap = rem),
+        |_, f, _| fired.push(f.callback_arg),
+    );
+    assert_eq!(
+        (n, wrote, fired.as_slice(), os.get(50, 0)),
+        (1, true, &[2][..], 4)
+    );
+    assert!(!c.has_pending_semsurf_thresholds() && os.get(50, off(0)) == 4);
+    let (n2, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, f, _| fired.push(f.callback_arg),
+    );
+    assert_eq!(
+        (n2, fired.as_slice(), os.get(50, off(0))),
+        (1, &[2, 4][..], u64::MAX)
+    );
+    // Mixed-GPU anchor group under gpu_filter: polling GPU 1 must not emit GPU 2's waiter.
+    let mut w_gpu2 = mk(s2.id, 2, 0x20, 0, 4, 0, 1, 0);
+    w_gpu2.gpu = 2;
+    reg(&mut c, &mut os, &s2, w_gpu2);
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 4, 0, 1, 0));
+    fired.clear();
+    let (n_g1, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, f, _| fired.push(f.gpu as u64),
+    );
+    assert_eq!((n_g1, fired.as_slice()), (1, &[1][..]));
+    assert!(c.has_semsurf_waiters());
+    let (n_g2, _) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(2),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, f, _| fired.push(f.gpu as u64),
+    );
+    assert_eq!((n_g2, fired.as_slice()), (1, &[1, 2][..]));
+    // Backpressure: a blocked callback waiter must not allow a later new_val write to overtake it,
+    // while a ready non-callback read-only waiter can still complete without HOL blocking.
+    os.set(50, 0, 10);
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 10, 0, 1, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 3, 0x30, 0, 10, 12, 0, 0));
+    reg(&mut c, &mut os, &s1, mk(s1.id, 2, 0x20, 0, 10, 0, 0, 0));
+    let (n_bp, wrote_bp) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Option::<()>::None,
+        |_, _, _| {},
+    );
+    assert_eq!((n_bp, wrote_bp, os.get(50, 0)), (0, false, 10));
+    assert!(c.oldest_semsurf_waiter_order(2, s1.id, 0, 10, 0).is_none());
+    assert!(c.oldest_semsurf_waiter_order(1, s1.id, 0, 10, 0).is_some());
+    assert!(c.oldest_semsurf_waiter_order(3, s1.id, 0, 10, 0).is_some());
+    let (n_cb, wrote_cb) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, _, _| {},
+    );
+    assert_eq!(
+        (n_cb, wrote_cb, os.get(50, 0), c.has_semsurf_waiters()),
+        (1, true, 12, false)
+    );
+    // Permanent read/write errors fail closed: retain waiter and emit no false-success callback.
+    os.set(50, 0, 20);
+    reg(&mut c, &mut os, &s1, mk(s1.id, 1, 0x10, 0, 20, 25, 1, 0));
+    os.err.insert(50, status::INVALID_STATE);
+    let (n_err, wrote_err) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, _, _| {},
+    );
+    assert_eq!(
+        (n_err, wrote_err, c.has_semsurf_waiters()),
+        (0, false, true)
+    );
+    os.err.remove(&50);
+    let (n_ok, wrote_ok) = c.poll_ready_semsurf_waiters_with_callback_reservations(
+        Some(1),
+        &mut os,
+        4,
+        |_| Some(()),
+        |_, _, _| {},
+    );
+    assert_eq!(
+        (n_ok, wrote_ok, os.get(50, 0), c.has_semsurf_waiters()),
+        (1, true, 25, false)
+    );
+    for i in 0..SEMSURF_WAITERS_PER_CLIENT {
+        assert!(c
+            .add_semsurf_waiter(mk(s1.id, 9, 0x30, 1, i as u64 + 1, 0, 0, 0))
+            .is_ok());
+    }
+    let extra = mk(s1.id, 9, 0x30, 1, 999, 0, 0, 0);
+    assert_eq!(c.add_semsurf_waiter(extra), Err(INSUFFICIENT_RESOURCES));
 }
 
 #[test]

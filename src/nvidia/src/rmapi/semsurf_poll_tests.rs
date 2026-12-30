@@ -1036,7 +1036,7 @@ fn a_close_frees_the_surfaces_that_a_gpu_teardown_left() {
         order: 0,
         threshold_pending: false,
     };
-    assert!(classes.add_semsurf_waiter(waiter).is_some());
+    assert!(classes.add_semsurf_waiter(waiter).is_ok());
 
     // client 2 is pinned: its entry keeps the surface, with the one reference it has
     classes.remove_gpu_except(GPU, |client| client == 2);

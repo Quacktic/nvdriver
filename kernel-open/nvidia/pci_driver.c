@@ -327,6 +327,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {
+        nv_rs_gpu_owner_set_rm_minor(owner, error);
         if (nv_rs_pci_get(lease) &&
             nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_pci_rmapi_read32, nv_rs_pci_rmapi_release, lease))
             nv_rs_pci_put(lease);
@@ -2236,7 +2237,7 @@ ATTRIBUTE_GROUPS(nv_rs_driver);
 /* The driver core adds dev_groups after probe and drains active reads before
  * .remove drops drvdata. The callbacks can read the owner without taking the
  * device lock or acquiring a runtime/PCI reference. Each file is independent. */
-#define NV_RS_BINDING_ATTR_RO(_name, _emit)                                      \
+#define NV_RS_BINDING_SHOW(_name, _emit)                                         \
     static ssize_t _name##_show(struct device *dev,                              \
                                 struct device_attribute *attr, char *buf)       \
     {                                                                           \
@@ -2245,7 +2246,10 @@ ATTRIBUTE_GROUPS(nv_rs_driver);
         if (!owner)                                                             \
             return -ENODEV;                                                      \
         return (_emit);                                                         \
-    }                                                                           \
+    }
+
+#define NV_RS_BINDING_ATTR_RO(_name, _emit)                                      \
+    NV_RS_BINDING_SHOW(_name, _emit)                                              \
     static DEVICE_ATTR_RO(_name)
 
 #define NV_RS_BINDING_VALUE_RO(_name, _format, _value) \
@@ -2281,6 +2285,56 @@ static ssize_t nv_rs_emit_bar1_static_bytes(const struct nv_rs_gpu_owner *owner,
 NV_RS_BINDING_ATTR_RO(bar1_static_bytes, nv_rs_emit_bar1_static_bytes(owner, buf));
 #undef NV_RS_BINDING_ATTR_RO
 
+/* Stock divergence SD-243. Report effective capacity and client heap counts from one publication. */
+struct nv_rs_vram_attribute {
+    struct device_attribute dev_attr;
+    size_t offset;
+};
+
+static ssize_t nv_rs_emit_vram(const struct nv_rs_gpu_owner *owner,
+                             struct device_attribute *attr, char *buf)
+{
+    const struct nv_rs_vram_attribute *vram =
+        container_of(attr, struct nv_rs_vram_attribute, dev_attr);
+    struct nv_rs_client_vram_snapshot snapshot;
+    const u64 *value;
+    int error;
+
+    error = nv_rs_gpu_owner_read_client_vram(owner, &snapshot);
+    if (error)
+        return error;
+
+    value = (const u64 *)((const char *)&snapshot + vram->offset);
+    return sysfs_emit(buf, "%llu\n", (unsigned long long)*value);
+}
+NV_RS_BINDING_SHOW(nv_rs_vram, nv_rs_emit_vram(owner, attr, buf))
+#undef NV_RS_BINDING_SHOW
+
+#define NV_RS_VRAM_ATTR_RO(_name, _field)                                            \
+    static struct nv_rs_vram_attribute nv_rs_attr_##_name = {                        \
+        .dev_attr = __ATTR(_name, 0444, nv_rs_vram_show, NULL),                       \
+        .offset = offsetof(struct nv_rs_client_vram_snapshot, _field),              \
+    }
+
+NV_RS_VRAM_ATTR_RO(vram_snapshot_seq, revision);
+NV_RS_VRAM_ATTR_RO(vram_total_bytes, effective_total);
+NV_RS_VRAM_ATTR_RO(vram_heap_total_bytes, heap_total);
+NV_RS_VRAM_ATTR_RO(vram_heap_free_bytes, heap_free);
+NV_RS_VRAM_ATTR_RO(vram_largest_free_bytes, largest_free);
+#undef NV_RS_VRAM_ATTR_RO
+
+static umode_t nv_rs_binding_attr_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+    struct device_attribute *dev_attr = container_of(attr, struct device_attribute, attr);
+    struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
+
+    /* Match the verified VRAM publisher's PCI IDs. Hwmon has its own admission policy. */
+    if (dev_attr->show == nv_rs_vram_show &&
+        (pdev->vendor != PCI_VENDOR_ID_NVIDIA || (pdev->device != 0x1dba && pdev->device != 0x1db4)))
+        return 0;
+    return attr->mode;
+}
+
 static struct attribute *nv_rs_binding_attrs[] = {
     &dev_attr_chip_id.attr,
     &dev_attr_diagnostic_only.attr,
@@ -2290,11 +2344,17 @@ static struct attribute *nv_rs_binding_attrs[] = {
     &dev_attr_aer_recovering.attr,
     &dev_attr_worker_state.attr,
     &dev_attr_bar1_static_bytes.attr,
+    &nv_rs_attr_vram_snapshot_seq.dev_attr.attr,
+    &nv_rs_attr_vram_total_bytes.dev_attr.attr,
+    &nv_rs_attr_vram_heap_total_bytes.dev_attr.attr,
+    &nv_rs_attr_vram_heap_free_bytes.dev_attr.attr,
+    &nv_rs_attr_vram_largest_free_bytes.dev_attr.attr,
     NULL
 };
 static const struct attribute_group nv_rs_binding_group = {
     .name = "nvdriver",
     .attrs = nv_rs_binding_attrs,
+    .is_visible = nv_rs_binding_attr_visible,
 };
 static const struct attribute_group *nv_rs_binding_groups[] = {
     &nv_rs_binding_group,

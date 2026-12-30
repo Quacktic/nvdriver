@@ -31,6 +31,7 @@ static struct mutex nv_rs_dyn_bar1_lock, nv_rs_rmapi_lock;
 static unsigned int publish_calls;
 
 static void nv_rs_rmapi_lock_acquire(void) { mutex_lock(&nv_rs_rmapi_lock); }
+static void nv_rs_rmapi_node_unlock(void) { mutex_unlock(&nv_rs_rmapi_lock); }
 static void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end)
 {
     (void)pdev;
