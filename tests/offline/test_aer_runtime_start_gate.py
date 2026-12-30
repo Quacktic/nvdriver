@@ -662,6 +662,14 @@ static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = false
 static bool pci_dev_is_disconnected(struct pci_dev *pdev) { (void)pdev; return false; }
 static struct nv_rs_pci *nv_rs_gpu_owner_pci_get(struct nv_rs_gpu_owner *o) { return o ? o->pci : NULL; }
 static void nv_rs_pci_put(struct nv_rs_pci *p) { (void)p; }
+static int gp100_stopped;
+static int nv_rs_gp100_check_stopped(struct nv_rs_pci *pci) { (void)pci; return gp100_stopped; }
+static int signed_gr_clear_calls;
+static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_clear_calls++;
+}
 static bool nv_rs_gpu_owner_trylock_diagnostic_open(struct nv_rs_gpu_owner *o)
 { (void)o; if (!diagnostic_lock_available) return false; diagnostic_lock_available = false; return true; }
 static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *o) { (void)o; diagnostic_lock_available = true; }
@@ -741,6 +749,7 @@ int main(void)
     assert(rc == PCI_ERS_RESULT_NEED_RESET && !pci.removed && owner.aer_recovering && drain_ok);
     nv_rs_aer_resume(&pdev);
     assert(!owner.aer_recovering && !pci.removed && !drain_ok && restore_calls == 2);
+    assert(signed_gr_clear_calls == 1);
 
     /* Timeout closes access before returning, and late retirement cannot reopen it. */
     stop_result = false; diagnostic_lock_available = true;
