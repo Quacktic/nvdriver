@@ -138,11 +138,11 @@ pub(crate) fn fast_post_nonstall(_gpu: u32, mask: u32) -> u32 {
 pub(crate) const SLOTS: usize = 29;
 pub(crate) const SLOT_GSP: usize = 11;
 pub(crate) const SLOT_DISP: usize = 12;
-const SLOT_NVDEC0: usize = 13;
-const SLOT_NVENC0: usize = 21;
+pub(crate) const SLOT_NVDEC0: usize = 13;
+pub(crate) const SLOT_NVENC0: usize = 21;
 const SLOT_NVJPG0: usize = 25;
 const SLOT_OFA0: usize = 26;
-const SLOT_SEC2: usize = 27;
+pub(crate) const SLOT_SEC2: usize = 27;
 pub(crate) const SLOT_FIFO: usize = 28;
 
 /// Snapshot of deferred modeset IRQ work (vblank heads + hotplug masks) for one GPU,

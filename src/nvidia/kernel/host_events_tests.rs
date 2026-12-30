@@ -1,4 +1,5 @@
 use super::*;
+use crate::irq::INTX;
 
 unsafe extern "C" {
     fn fixture_gp102_engine_events_set(rc: i32);
