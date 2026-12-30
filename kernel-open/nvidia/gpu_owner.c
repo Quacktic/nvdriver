@@ -709,6 +709,11 @@ MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork
 bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
+    if (stage == 28) {
+        pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used for the requested clock, because the driver has no speed fuse of this die from the PMU, or no curve that it knows; voltage and clock limits are those of every card\n",
+                gpu_id);
+        return;
+    }
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
             gpu_id, stage, a, b, c);
 }
@@ -887,7 +892,7 @@ void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz)
 }
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz)
 {
-    pr_info("nvidia_rs: GV100 P0 GPC NDIV request capped gpu=0x%08x: requested %u (%u.%u MHz), applied %u (%u.%u MHz); boot-voltage cap active (LOGIC rail raise not confirmed)\n",
+    pr_info("nvidia_rs: GV100 P0 GPC NDIV request capped gpu=0x%08x: requested %u (%u.%u MHz), applied %u (%u.%u MHz); GPC clock limited by the rail\n",
             gpu_id,
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);

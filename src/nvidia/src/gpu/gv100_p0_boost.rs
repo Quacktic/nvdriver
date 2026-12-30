@@ -8,7 +8,10 @@
 //! Includes a 1 Hz on-die thermal guard (`NV_THERM_TEMPENC_TEMP_FIXED_POINT` `0x20400`)
 //! with hysteresis that smoothly steps GPC clock & voltage down at `>= 75 C` (`1380 MHz`)
 //! and `>= 81 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
-use crate::gpu::{nafll_clock::MAX_NAFLL_NDIV, pmu_volt, registers::RegisterIo};
+use crate::gpu::{
+    gv100_pmu_tables::card_rail::CardRail, nafll_clock::MAX_NAFLL_NDIV, pmu_volt,
+    registers::RegisterIo,
+};
 
 /// `NV_PMC_BOOT_0` chip-ID canary (`0x000000`).
 pub const PMC_BOOT_0: u32 = 0x0000_0000;
@@ -535,11 +538,32 @@ impl P0GpcRetune {
 pub struct P0GpcClampNotice {
     /// Last capped request already reported; `0` = none.
     reported: u16,
+    /// The last request reported by [`Self::lowered_on_card`].
+    on_card: u16,
 }
 
 impl P0GpcClampNotice {
     pub const fn new() -> Self {
-        Self { reported: 0 }
+        Self {
+            reported: 0,
+            on_card: 0,
+        }
+    }
+
+    /// Whether to report that the curve of the card lowered the clock `asked` to `allowed`: once for each
+    /// request, and only when the lower clock runs. The clock changes get `allowed`, so they can't see this.
+    /// A clock change that failed still has the old clock in `applied`, so it does not count as reported.
+    pub fn lowered_on_card(&mut self, asked: u16, allowed: u16, step: &P0GpcRetune) -> bool {
+        if allowed >= asked {
+            self.on_card = 0;
+            return false;
+        }
+        let runs = step.applied != 0 && (step.retuned || step.applied == step.target);
+        let report = runs && step.applied < asked && self.on_card != asked;
+        if report {
+            (self.on_card, self.reported) = (asked, asked);
+        }
+        report
     }
 
     /// `applied` is the NDIV currently in effect (`0` before the first boost) and
@@ -669,6 +693,15 @@ pub const fn request_under_safety_cap(
 pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     let target_uv = super::pmu_volt::target_volt_uv_for_ndiv(ndiv);
     target_uv.saturating_sub(300_000) / super::pmu_volt::VOLT_STEP_UV
+}
+
+/// [`vid_duty_for_ndiv`], raised to what the curve of this card asks for (stock divergence SD-5031).
+fn vid_duty_on_card(card: Option<&CardRail>, ndiv: u16) -> u32 {
+    let line = vid_duty_for_ndiv(ndiv);
+    match CardRail::floor_uv(card, ndiv) {
+        0 | u32::MAX => line,
+        floor => line.max((floor - 300_000) / super::pmu_volt::VOLT_STEP_UV),
+    }
 }
 
 #[inline]
@@ -1058,6 +1091,16 @@ fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> boo
     }
 }
 
+/// The highest GPC clock up to `ndiv` that the rail, as the PWM reads now, carries by the curve of this card
+/// (stock divergence SD-5031). An unreadable PWM counts as no rail. Without a curve there is no register read.
+fn live_rail_ndiv_on_card<R: RegisterIo>(regs: &mut R, card: Option<&CardRail>, ndiv: u16) -> u16 {
+    if CardRail::floor_uv(card, ndiv) == 0 {
+        return ndiv;
+    }
+    let (pwm0, pwm1) = (rd(regs, VID0_PWM_0), rd(regs, VID0_PWM_1));
+    CardRail::cap(card, ndiv, vid_pwm_to_rail_uv(pwm0, pwm1).unwrap_or(0))
+}
+
 #[inline]
 const fn vid_pwm_matches(v0: u32, v1: u32, period: u32, duty: u32) -> bool {
     (v0 & 0x0fff) == (period & 0x0fff) && (v1 & 0x0fff) == (duty & 0x0fff)
@@ -1260,12 +1303,32 @@ pub fn boost_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 ///
 /// `lower_without_pwm` permits a clock-only reduction after a PWM read fault.
 /// The caller must have reserved recovery and retained the P0 baseline.
-#[inline(never)]
 pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     target_gpc_ndiv: u16,
     fabric_cap: u16,
     lower_without_pwm: bool,
+    delay_us: D,
+) -> P0BoostStatus {
+    boost_gv100_p0_on_card(
+        regs,
+        target_gpc_ndiv,
+        fabric_cap,
+        lower_without_pwm,
+        None,
+        delay_us,
+    )
+}
+
+/// [`boost_gv100_p0_capped`] on a card whose curve may ask for a higher PWM duty. The caller has already
+/// limited `target_gpc_ndiv` to what the rail carries ([`CardRail::cap`]).
+#[inline(never)]
+pub fn boost_gv100_p0_on_card<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    target_gpc_ndiv: u16,
+    fabric_cap: u16,
+    lower_without_pwm: bool,
+    card: Option<&CardRail>,
     mut delay_us: D,
 ) -> P0BoostStatus {
     if target_gpc_ndiv == 0 {
@@ -1305,7 +1368,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         return P0BoostStatus::NafllNotReady(LDIV_1);
     }
 
-    let duty = vid_duty_for_ndiv(target_gpc_ndiv);
+    let duty = vid_duty_on_card(card, target_gpc_ndiv);
 
     // Step 0: Before writing a VID PWM duty that supports lower clocks than the
     // currently active NAFLLs (e.g. a live downclock retune), ramp those domains
@@ -1359,7 +1422,8 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
             let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
             return P0BoostStatus::NafllNotReady(VID0_PWM_1);
         }
-    };
+    }
+    .min(live_rail_ndiv_on_card(regs, card, target_gpc_ndiv));
     let eff_gpc = target_gpc_ndiv.min(live_cap);
     let [eff_xbar, eff_nvd, eff_sys] = fabric_ndiv_for_gpc(eff_gpc, fabric_cap);
 
@@ -1371,7 +1435,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         orig_ndiv,
         max_gpc_ndiv: eff_gpc,
         cur_gpc_ndiv: eff_gpc,
-        cur_vid_duty: vid_duty_for_ndiv(eff_gpc),
+        cur_vid_duty: vid_duty_on_card(card, eff_gpc),
         tier: ThermalTier::Full,
         fabric_cap,
         fabric_pending: false,
@@ -1458,6 +1522,7 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     volt_raised: bool,
     rail_uv: Option<u32>,
     hold_rail: bool,
+    card: Option<&CardRail>,
     delay_us: D,
 ) -> bool {
     if state.fabric_pending && !state.fabric_retry_lower_only {
@@ -1465,14 +1530,15 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
         refresh_thermal_gpc(regs, state, low, state.cur_gpc_ndiv);
     }
     let max_ndiv = state.max_gpc_ndiv;
-    let need_uv = super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv);
+    let floor_uv = CardRail::floor_uv(card, max_ndiv);
+    let need_uv = super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv).max(floor_uv);
     if volt_raised
         && max_ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV
         && !rail_uv.is_some_and(|uv| uv >= need_uv)
     {
         state.max_gpc_ndiv = max_ndiv.min(state.cur_gpc_ndiv);
     }
-    let _ = thermal_tick_gv100_p0(regs, state, hold_rail, delay_us);
+    let _ = thermal_tick_gv100_p0(regs, state, hold_rail, card, delay_us);
     let held = state.max_gpc_ndiv < max_ndiv.min(state.tier.max_gpc_ndiv());
     state.max_gpc_ndiv = max_ndiv;
     held
@@ -1480,9 +1546,14 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
 
 /// Whether a thermal step may set the rail for `ndiv`: a confirmed raise may proceed immediately. Otherwise all four
 /// clocks must be locked at or below what they have at that NDIV (stock divergence SD-200).
-fn thermal_rail_may_change<R: RegisterIo>(regs: &mut R, duty: u32, ndiv: u16) -> bool {
+fn thermal_rail_may_change<R: RegisterIo>(
+    regs: &mut R,
+    duty: u32,
+    ndiv: u16,
+    card: Option<&CardRail>,
+) -> bool {
     let limits = p0_targets(ndiv, u16::MAX);
-    (duty < vid_duty_for_ndiv(ndiv) && vid_pwm_settled_at(regs, P0_VID_PERIOD, duty))
+    (duty < vid_duty_on_card(card, ndiv) && vid_pwm_settled_at(regs, P0_VID_PERIOD, duty))
         || locked_ndivs(regs)
             .is_ok_and(|live| live.into_iter().zip(limits).all(|(ndiv, max)| ndiv <= max))
 }
@@ -1493,21 +1564,56 @@ fn lower_thermal_rail<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
     ndiv: u16,
+    card: Option<&CardRail>,
     delay_us: &mut D,
 ) {
-    if !thermal_rail_may_change(regs, state.cur_vid_duty, ndiv) {
+    if !thermal_rail_may_change(regs, state.cur_vid_duty, ndiv, card) {
         return;
     }
-    let duty = vid_duty_for_ndiv(ndiv);
+    let duty = vid_duty_on_card(card, ndiv);
     state.cur_vid_duty = match write_vid_pwm(regs, P0_VID_PERIOD, duty, delay_us) {
         VidWriteResult::Applied => {
             delay_us(VR_SETTLE_US);
             duty
         }
-        VidWriteResult::Unchanged if live_rail_supports_ndiv(regs, ndiv) => duty,
+        VidWriteResult::Unchanged
+            if live_rail_supports_ndiv(regs, ndiv)
+                && live_rail_ndiv_on_card(regs, card, ndiv) == ndiv =>
+        {
+            duty
+        }
         VidWriteResult::PreWriteFailed => state.cur_vid_duty,
-        VidWriteResult::Unchanged | VidWriteResult::PostWriteAmbiguous => VID_DUTY_UNKNOWN,
+        VidWriteResult::Unchanged => {
+            lower_gpc_to_settled_rail(regs, state, card, delay_us);
+            VID_DUTY_UNKNOWN
+        }
+        VidWriteResult::PostWriteAmbiguous => VID_DUTY_UNKNOWN,
     };
+}
+
+/// Lowers the running clock if the rail settled below what the curve of this card asks for it. The next ticks
+/// try the rail again, and then the clock.
+fn lower_gpc_to_settled_rail<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    card: Option<&CardRail>,
+    delay_us: &mut D,
+) {
+    let Some(live) = ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)) else {
+        return;
+    };
+    let ndiv = live_rail_ndiv_on_card(regs, card, live);
+    if ndiv < live {
+        let followed = lower_fabric(regs, ndiv, state.fabric_cap, delay_us);
+        state.fabric_pending = true;
+        state.fabric_retry_lower_only |=
+            !followed && fabric_cap_requires_reduction(ndiv, state.fabric_cap, [u16::MAX; 3]);
+        if ramp_single_gpc(regs, live, ndiv, delay_us) {
+            state.cur_gpc_ndiv = ndiv;
+        } else {
+            refresh_thermal_gpc(regs, state, ndiv, live);
+        }
+    }
 }
 
 /// Reads GV100 temperature sensors and computes `(temp_c, next_tier)` with hysteresis.
@@ -1588,6 +1694,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
     hold_rail: bool,
+    card: Option<&CardRail>,
     mut delay_us: D,
 ) -> Option<(u32, u32)> {
     let (temp_c, next_tier) = read_gv100_thermal_tier(regs, state.tier)?;
@@ -1602,7 +1709,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     } else {
         thermal_ndiv
     };
-    let next_duty = vid_duty_for_ndiv(next_ndiv);
+    let next_duty = vid_duty_on_card(card, next_ndiv);
     let skip_pwm = hold_rail || state.cur_vid_duty == next_duty;
     let live = ramp_ndiv(rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ))?;
     if live < next_ndiv && state.cur_gpc_ndiv == next_ndiv && !retry_lower {
@@ -1631,7 +1738,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         state.fabric_pending = !followed;
         state.fabric_retry_lower_only &= !followed;
         if !skip_pwm {
-            lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
+            lower_thermal_rail(regs, state, next_ndiv, card, &mut delay_us);
         }
     } else if retry_lower || (at_target && !skip_pwm) {
         let followed = lower_fabric(regs, next_ndiv, state.fabric_cap, &mut delay_us);
@@ -1640,12 +1747,12 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             state.fabric_retry_lower_only = !followed;
         }
         if !skip_pwm {
-            lower_thermal_rail(regs, state, next_ndiv, &mut delay_us);
+            lower_thermal_rail(regs, state, next_ndiv, card, &mut delay_us);
         }
     } else {
         if !skip_pwm {
             lower_fabric(regs, live, state.fabric_cap, &mut delay_us);
-            if !thermal_rail_may_change(regs, state.cur_vid_duty, next_ndiv) {
+            if !thermal_rail_may_change(regs, state.cur_vid_duty, next_ndiv, card) {
                 return None;
             }
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
@@ -1658,8 +1765,14 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 }
             }
         }
-        if !live_rail_supports_ndiv(regs, next_ndiv) {
+        // With the rail held, the caller has checked the curve on the PMU's voltage.
+        if !live_rail_supports_ndiv(regs, next_ndiv)
+            || (!hold_rail && live_rail_ndiv_on_card(regs, card, next_ndiv) < next_ndiv)
+        {
             state.cur_vid_duty = VID_DUTY_UNKNOWN;
+            if !hold_rail {
+                lower_gpc_to_settled_rail(regs, state, card, &mut delay_us);
+            }
             return None;
         }
         if !hold_rail {
@@ -1965,7 +2078,7 @@ mod tests {
         state: &mut SavedP0State,
         delay_us: D,
     ) -> Option<(u32, u32)> {
-        super::thermal_tick_gv100_p0(regs, state, false, delay_us)
+        super::thermal_tick_gv100_p0(regs, state, false, None, delay_us)
     }
     use nv_rs_abi::NvStatus;
     extern crate std;
@@ -1975,6 +2088,8 @@ mod tests {
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
         fail_read: Option<u32>,
+        /// The duty that the PWM reads after each write, if it is not the written one.
+        settles_at: Option<u32>,
     }
 
     impl MockGv100 {
@@ -1994,6 +2109,7 @@ mod tests {
             Self {
                 regs,
                 fail_read: None,
+                settles_at: None,
             }
         }
     }
@@ -2007,13 +2123,180 @@ mod tests {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             let stored = if offset == VID0_PWM_1 {
-                value & !VID_PWM_TRIGGER
+                self.settles_at.unwrap_or(value & !VID_PWM_TRIGGER)
             } else {
                 value
             };
             self.regs.insert(offset, stored);
             Ok(())
         }
+    }
+
+    /// On a board whose PWM the CPU can write, a boost and a thermal step keep the duty that the curve asks for.
+    #[test]
+    fn the_cpu_pwm_write_keeps_the_rail_of_the_curve() {
+        // A curve with 1,000 mV at every clock.
+        let mut card = CardRail::BLANK;
+        card.set_reach(|uv| if uv >= 1_000_000 { 255 } else { 0 });
+        let need = Some(&card);
+        let duty = |gpu: &MockGv100| gpu.regs[&VID0_PWM_1] & 0xfff;
+        let floor = (1_043_750 - 300_000) / 6_250;
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let status = boost_gv100_p0_on_card(&mut gpu, 190, u16::MAX, false, need, |_| {});
+        let P0BoostStatus::Boosted { mut saved, .. } = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!((duty(&gpu), saved.cur_vid_duty), (floor, floor));
+        // The warm step is above 1290 MHz and keeps the curve. The hot step is below it and takes the fixed line.
+        for (temp_c, ndiv, expected) in [
+            (TEMP_WARM_ENTER_C, WARM_GPC_NDIV, floor),
+            (
+                TEMP_HOT_ENTER_C,
+                HOT_GPC_NDIV,
+                vid_duty_for_ndiv(HOT_GPC_NDIV),
+            ),
+        ] {
+            gpu.regs.insert(THERM_TEMP_C, temp_c);
+            super::thermal_tick_gv100_p0(&mut gpu, &mut saved, false, need, |_| {});
+            assert_eq!((saved.cur_gpc_ndiv, duty(&gpu)), (ndiv, expected));
+        }
+        // A rail with the fixed line only does not let the clock go back up. The rail of the curve does.
+        gpu.regs.insert(THERM_TEMP_C, 40);
+        for (rail_uv, ndiv) in [(837_500, HOT_GPC_NDIV), (1_043_750, 190)] {
+            thermal_tick_gv100_p0_on_rail(
+                &mut gpu,
+                &mut saved,
+                true,
+                Some(rail_uv),
+                false,
+                need,
+                |_| {},
+            );
+            assert_eq!(saved.cur_gpc_ndiv, ndiv, "{rail_uv}");
+        }
+        // Without a curve the duty is the one of the fixed line.
+        boost_gv100_p0_on_card(&mut gpu, 190, u16::MAX, false, None, |_| {});
+        assert_eq!(duty(&gpu), vid_duty_for_ndiv(190));
+    }
+
+    /// A curve that asks for 800 mV at 1290 MHz and one step more for each NDIV above, so 912.5 mV with the
+    /// margin at NDIV 183.
+    fn steep_card() -> CardRail {
+        let mut card = CardRail::BLANK;
+        card.set_reach(|uv| (172 + uv.saturating_sub(800_000) / 6_250).min(255) as u8);
+        card
+    }
+
+    #[test]
+    fn a_pwm_that_settles_lower_than_written_limits_the_boost_by_the_curve() {
+        let card = steep_card();
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        // 887.5 mV: enough for NDIV 190 by the fixed line. The curve plus 43.75 mV allows NDIV 179.
+        gpu.settles_at = Some(94);
+        let status = boost_gv100_p0_on_card(&mut gpu, 190, u16::MAX, false, Some(&card), |_| {});
+        let P0BoostStatus::Boosted { saved, .. } = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!((saved.cur_gpc_ndiv, saved.max_gpc_ndiv), (179, 179));
+        assert_eq!(
+            ramp_ndiv(gpu.regs[&(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)]),
+            Some(179)
+        );
+        // Without a curve the same rail carries the request.
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        gpu.settles_at = Some(94);
+        let status = boost_gv100_p0_on_card(&mut gpu, 190, u16::MAX, false, None, |_| {});
+        assert!(
+            matches!(status, P0BoostStatus::Boosted { saved, .. } if saved.cur_gpc_ndiv == 190)
+        );
+    }
+
+    #[test]
+    fn a_pwm_that_settles_lower_than_written_stops_a_thermal_raise() {
+        let card = steep_card();
+        let mut gpu = MockGv100::new(BOOT0_GV100);
+        let status = boost_gv100_p0_on_card(&mut gpu, 183, u16::MAX, false, Some(&card), |_| {});
+        let P0BoostStatus::Boosted { mut saved, .. } = status else {
+            panic!("{status:?}");
+        };
+        assert_eq!(saved.cur_gpc_ndiv, 183);
+        let mut tick = |gpu: &mut MockGv100, temp_c| {
+            gpu.regs.insert(THERM_TEMP_C, temp_c);
+            super::thermal_tick_gv100_p0(gpu, &mut saved, false, Some(&card), |_| {});
+            (saved.cur_gpc_ndiv, saved.cur_vid_duty)
+        };
+        assert_eq!(tick(&mut gpu, TEMP_HOT_ENTER_C).0, HOT_GPC_NDIV);
+        // Cool again, but the rail settles at 887.5 mV and the clock needs 912.5: it stays, and each tick tries again.
+        gpu.settles_at = Some(94);
+        for _ in 0..2 {
+            assert_eq!(tick(&mut gpu, 40), (HOT_GPC_NDIV, VID_DUTY_UNKNOWN));
+        }
+        gpu.settles_at = None;
+        assert_eq!(tick(&mut gpu, 40), (183, 98));
+    }
+
+    #[test]
+    fn a_pwm_that_settles_too_low_for_the_running_clock_lowers_it() {
+        // 887.5 mV carries NDIV 179. The warm clock is NDIV 180.
+        assert_eq!(WARM_GPC_NDIV, 180);
+        let card = steep_card();
+        for settles_low_in_the_warm_step in [true, false] {
+            let mut gpu = MockGv100::new(BOOT0_GV100);
+            let status =
+                boost_gv100_p0_on_card(&mut gpu, 183, u16::MAX, false, Some(&card), |_| {});
+            let P0BoostStatus::Boosted { mut saved, .. } = status else {
+                panic!("{status:?}");
+            };
+            let mut tick = |gpu: &mut MockGv100, temp_c| {
+                gpu.regs.insert(THERM_TEMP_C, temp_c);
+                super::thermal_tick_gv100_p0(gpu, &mut saved, false, Some(&card), |_| {});
+                let live = ramp_ndiv(gpu.regs[&(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ)]);
+                assert_eq!(live, Some(saved.cur_gpc_ndiv));
+                saved.cur_gpc_ndiv
+            };
+            if settles_low_in_the_warm_step {
+                gpu.settles_at = Some(94);
+                assert_eq!(tick(&mut gpu, TEMP_WARM_ENTER_C), 179);
+            } else {
+                assert_eq!(tick(&mut gpu, TEMP_WARM_ENTER_C), WARM_GPC_NDIV);
+                gpu.settles_at = Some(94);
+            }
+            for _ in 0..2 {
+                assert_eq!(tick(&mut gpu, 40), 179);
+            }
+            gpu.settles_at = None;
+            assert_eq!(tick(&mut gpu, 40), 183);
+        }
+    }
+
+    #[test]
+    fn a_clock_lowered_by_the_curve_is_reported_once_for_each_request() {
+        let step = |applied| P0GpcRetune {
+            target: applied,
+            applied,
+            retuned: true,
+            report_clamp: false,
+        };
+        let mut notice = P0GpcClampNotice::new();
+        // Nothing runs yet, then the lower clock, then the same request again.
+        assert!(!notice.lowered_on_card(190, 183, &step(0)));
+        assert!(notice.lowered_on_card(190, 183, &step(183)));
+        assert!(!notice.lowered_on_card(190, 183, &step(183)));
+        // Another request, a request that the rail carries, and the first one again.
+        assert!(notice.lowered_on_card(200, 183, &step(183)));
+        assert!(!notice.lowered_on_card(180, 180, &step(180)));
+        assert!(notice.lowered_on_card(190, 183, &step(183)));
+        // A failed clock change leaves the old clock, and the retry that works is reported.
+        let failed = P0GpcRetune {
+            target: 183,
+            applied: 180,
+            retuned: false,
+            report_clamp: false,
+        };
+        assert!(!notice.lowered_on_card(195, 183, &failed));
+        assert!(notice.lowered_on_card(195, 183, &step(183)));
+        // A power limit alone is not the curve.
+        assert!(!notice.lowered_on_card(180, 180, &step(100)));
     }
 
     #[test]
@@ -4404,7 +4687,7 @@ mod tests {
                     panic!("expected capped boost");
                 };
                 let mut tick = |io: &mut Readback| {
-                    thermal_tick_gv100_p0_on_rail(io, &mut saved, false, None, false, |_| {});
+                    thermal_tick_gv100_p0_on_rail(io, &mut saved, false, None, false, None, |_| {});
                     (saved.cur_gpc_ndiv, saved.fabric_pending)
                 };
                 io.io.0.regs.insert(THERM_TEMP_C, TEMP_HOT_ENTER_C);
@@ -4626,7 +4909,7 @@ mod tests {
                     (low - 1, high, ready),
                 ] {
                     gpu.regs.insert(VID0_PWM_1, live);
-                    let got = thermal_rail_may_change(&mut gpu, duty, HOT_GPC_NDIV);
+                    let got = thermal_rail_may_change(&mut gpu, duty, HOT_GPC_NDIV, None);
                     assert_eq!(
                         got, allowed,
                         "{base:#x} {word:#x} cached={duty} live={live}"
@@ -5362,14 +5645,22 @@ mod tests {
                 true,
                 hot,
                 false,
+                None,
                 |_| {}
             ));
             assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
             gpu.set_rail(rail_uv);
             gpu.0.regs.insert(THERM_TEMP_C, 65);
             saved.max_gpc_ndiv = ceiling;
-            let low =
-                thermal_tick_gv100_p0_on_rail(&mut gpu, &mut saved, true, reported, false, |_| {});
+            let low = thermal_tick_gv100_p0_on_rail(
+                &mut gpu,
+                &mut saved,
+                true,
+                reported,
+                false,
+                None,
+                |_| {},
+            );
             let running = (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
             assert_eq!(
                 (running, low),

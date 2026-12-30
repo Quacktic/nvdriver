@@ -2705,9 +2705,12 @@ pub mod fifo {
         legacy_chip_for_arch(arch).is_some_and(copy_runlists_from_ptop)
     }
 
-    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`).
+    /// Chips with a driver-owned Pascal BAR1 USERD pool (`GP100`/`GP104`/`GP106`/`GP107`).
     pub const fn supports_pascal_userd_bar1(chip: ChipId) -> bool {
-        matches!(chip, ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106)
+        matches!(
+            chip,
+            ChipId::Gp100 | ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107
+        )
     }
 
     /// Whether an RM `GpuFacts::arch()` triple (`[arch, impl_id, rev]`) uses the

@@ -17,6 +17,8 @@ FUNCTIONS = [
     "pmu_power_record",
     "runtime_pmu_power_poll_status",
     "log_card_rail",
+    "cap_on_rail",
+    "runtime_startup_card_rail",
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
@@ -158,7 +160,7 @@ def extract_tick(source: str) -> str:
         "let parts_ptr = io.state;\n"
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, *ina3221_loc);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, FIXED_UV.get(), 0, *ina3221_loc);\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 
@@ -202,6 +204,12 @@ def extract_production(bringup_path: Path) -> str:
                                 "(*parts_ptr.vbios_volt_bounds.borrow())")
         if name == "compute_startup_gpc_and_volt":
             body = body.replace("pci: *mut c_void", "pci: u32")
+        if name == "runtime_startup_card_rail":
+            body = body.replace("*field!(io, vbios_volt_bounds)", "*io.state.vbios_volt_bounds.borrow()")
+            body = body.replace("let parts_ptr: &State = io.parts;", "let parts_ptr = io.state;")
+            body, n = re.subn(r"io\.registers,(\s*)parts_ptr,", r"io,\1parts_ptr,", body)
+            assert n == 1
+            body = body.replace("cap_on_rail(io.registers,", "cap_on_rail(&mut io.registers,")
         if name == "runtime_rail_uv_for_ndiv":
             body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
@@ -283,8 +291,12 @@ def extract_production(bringup_path: Path) -> str:
 
     # The fan start in the start-up, through the shared failure assignment after power polling.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
-    tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
+    tail = source[start:source.index("    (raised, live_volt_uv)\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     tail = tail.replace("unsafe { nv_rs_v100_power_balance() }", "nv_rs_v100_power_balance()")
+    # The second voltage step needs the whole state of the start. `runtime_startup_pmu_volt_and_pmgr` runs it.
+    tail = tail.replace("log_card_rail(io, &mut st.card, ", "log_card_rail(io, &mut None, ")
+    tail, n = re.subn(r"    // A fixed voltage is.*?runtime_startup_card_rail\([^;]*\);\s*\}\n", "", tail, flags=re.S)
+    assert n == 1
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
