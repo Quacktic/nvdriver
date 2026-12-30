@@ -7,9 +7,12 @@
 #include <limits.h>
 #include <errno.h>
 #include <assert.h>
+typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
+typedef int32_t s32;
+typedef int64_t s64;
 typedef uint64_t resource_size_t;
 #define __iomem
 #define GFP_KERNEL 0
@@ -29,12 +32,15 @@ typedef uint64_t resource_size_t;
 #define PCI_EXP_DEVSTA_TRPND 0x20
 #define PCI_DEV_FLAGS_NO_RELAXED_ORDERING (1u << 11)
 #define U16_MAX UINT16_MAX
+#define U64_MAX UINT64_MAX
 #define PCI_BASE_CLASS_DISPLAY 3
 #define PCIBIOS_SUCCESSFUL 0
 #define PCI_DEVFN(slot,function) (((slot)<<3)|(function))
 #define DMA_BIT_MASK(bits) ((bits)==64?UINT64_MAX:((1ULL<<(bits))-1))
 #define READ_ONCE(v) (v)
 #define WRITE_ONCE(v,n) ((v)=(n))
+#define smp_store_release(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
+#define smp_load_acquire(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
 #define container_of(ptr,type,field) ((type*)((char*)(ptr)-offsetof(type,field)))
 #ifndef KERNEL_VERSION
 #define KERNEL_VERSION(a,b,c) (((a) << 16) + ((b) << 8) + (c))
@@ -60,6 +66,9 @@ struct mutex {int placeholder;};
 static void mutex_init(struct mutex*m){(void)m;}
 static void mutex_lock(struct mutex*m){(void)m;}
 static void mutex_unlock(struct mutex*m){(void)m;}
+#define mutex_destroy(m) ((void)(m))
+static u64 mock_now_ns;
+static inline u64 ktime_get_ns(void){return mock_now_ns;}
 typedef struct { bool held; } raw_spinlock_t;
 #define raw_spin_lock_init(lock) ((lock)->held = false)
 #define raw_spin_lock_irqsave(lock, flags) do { \
@@ -71,9 +80,18 @@ typedef struct { bool held; } raw_spinlock_t;
 struct kref {unsigned int count;};
 static void kref_init(struct kref*k){k->count=1;}
 static inline void kref_get(struct kref*k){assert(k->count);k->count++;}
+struct nv_rs_pci;
+static inline u32 nv_rs_pci_gpu_id(struct nv_rs_pci *p) { (void)p; return 0; }
+static inline bool nv_rs_gpu_pm_retry_dma_leases(u32 gpu_id) { (void)gpu_id; return true; }
 static bool kref_get_unless_zero(struct kref*k){if(!k->count)return false;k->count++;return true;}
 static void kref_put(struct kref*k,void(*release)(struct kref*)){assert(k->count);if(!--k->count)release(k);}
-struct device {u64 mask,stream;bool locked;};
+struct device {u64 mask,stream;bool locked;const void *dma_ops,*dma_range_map;bool iommu;};
+static inline const void *get_dma_ops(struct device *d) { return d->dma_ops; }
+static inline bool device_iommu_mapped(struct device *d) { return d->iommu; }
+static inline const void *iommu_get_domain_for_dev(struct device *d) { return d->iommu ? d : NULL; }
+/* This PCI-only fixture does not create an hwmon device. */
+static inline void nv_rs_hwmon_worker_stop(struct device *dev)
+{ (void)dev; }
 static inline void device_lock(struct device *d)
 { assert(!d->locked); d->locked = true; }
 static inline bool device_trylock(struct device *d)
@@ -164,6 +182,11 @@ kzalloc_calls++;if(kzalloc_fail_at&&kzalloc_calls==kzalloc_fail_at)return NULL;
 #endif
 void*p=calloc(1,n);if(p)allocations++;return p;}
 static void kfree(void*p){if(p){allocations--;free(p);}}
+typedef u64 dma_addr_t;
+static unsigned int fixture_pci_claim_refs;
+enum { BUS_NOTIFY_UNBOUND_DRIVER, BUS_NOTIFY_DEL_DEVICE };
+static inline void dma_free_coherent(struct device *dev, size_t len, void *cpu, dma_addr_t address)
+{ (void)dev; (void)len; (void)address; kfree(cpu); }
 static struct pci_dev*pci_dev_get(struct pci_dev*p){p->references++;return p;}
 static void pci_dev_put(struct pci_dev*p){assert(p->references>1);p->references--;if(p==lookup_device)lookup_puts++;}
 static struct pci_dev*pci_get_domain_bus_and_slot(int domain,unsigned int bus,unsigned int devfn){

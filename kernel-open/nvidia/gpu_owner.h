@@ -149,10 +149,13 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner);
 int nv_rs_gpu_owner_runtime_stop(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms);
 bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner);
+/* Snapshot of the dedicated worker lifecycle. The caller holds the owner alive. */
+const char *nv_rs_gpu_owner_worker_state(const struct nv_rs_gpu_owner *owner);
 /* Set while the runtime worker is parked: it holds its GpuLease, but no runtime-PM reference. The
  * worker clears it before it drops the lease, so read it after the reference count. */
 const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool recovering);
+bool nv_rs_gpu_owner_aer_recovering(const struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
 bool nv_rs_gpu_owner_take_modeset_resume_pending(struct nv_rs_gpu_owner *owner);
 void nv_rs_gpu_owner_set_aer_drain_ok(struct nv_rs_gpu_owner *owner, bool ok);

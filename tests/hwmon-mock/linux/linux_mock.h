@@ -73,6 +73,7 @@ typedef struct { long long counter; } atomic64_t;
 #define atomic_andnot(i, v) ((v)->counter &= ~(i))
 #define atomic64_read(v) ((v)->counter)
 #define atomic64_set(v, i) ((v)->counter = (i))
+#define atomic64_inc_return(v) (++(v)->counter)
 
 struct mutex { int locked; };
 #define DEFINE_MUTEX(name) struct mutex name = { .locked = 0 }
@@ -221,8 +222,13 @@ struct pci_dev {
     unsigned short vendor;
     unsigned short device;
     struct device dev;
+    bool disconnected;
 };
 static inline int pci_domain_nr(struct pci_bus *bus) { (void)bus; return 0; }
+static inline bool pci_dev_is_disconnected(const struct pci_dev *pdev)
+{
+    return pdev->disconnected;
+}
 #define PCI_SLOT(devfn) (((devfn) >> 3) & 0x1f)
 
 #define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))

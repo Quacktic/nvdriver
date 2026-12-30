@@ -16,7 +16,7 @@ TEXT = SCRIPT.read_text(encoding="utf-8")
 FUNC = re.search(r"^run_gl_egl_gbm_probe\(\) \{.*?^\}\n", TEXT, re.S | re.M).group(0)
 VEND = re.search(r"^nvidia_egl_vendor_json\(\) \{.*?^\}\n", TEXT, re.S | re.M).group(0)
 FIND = re.search(r"^find_nvidia_drm_card\(\) \{.*?^\}\n\n.*?^find_nvidia_render_node\(\) \{.*?^\}\n", TEXT, re.S | re.M)
-OK_PIXEL = "gl_pixel=64,128,191,255"
+OK_PIXEL = "gl_pixel=64,128,191,255 gl_pixels_matched=4096/4096"
 SUBPROCESS_TIMEOUT = 30
 
 
@@ -129,6 +129,24 @@ class GlProbeTests(unittest.TestCase):
 
     def test_wrong_pixel_fails(self):
         self.assertNotEqual(self.run_probe("gl_pixel=0,0,0,255\ngles_result=PASS renderer=NVIDIA"), 0)
+
+    def test_full_readback_uses_the_c_probes_pixel_tolerances(self):
+        for pixel, valid in (("60,124,188,250", True), ("68,132,196,255", True),
+                             ("63,128,191,255", True), ("64,128,191,256", False),
+                             ("59,128,191,255", False), ("64,133,191,255", False),
+                             ("64,128,197,255", False), ("64,128,191,249", False)):
+            with self.subTest(pixel=pixel):
+                report = f"gl_pixel={pixel} gl_pixels_matched=4096/4096\ngles_result=PASS renderer=NVIDIA"
+                self.assertEqual(self.run_probe(report) == 0, valid)
+
+    def test_center_pixel_alone_cannot_validate_a_full_readback(self):
+        passed = "gles_result=PASS renderer=NVIDIA"
+        for record in ("gl_pixel=64,128,191,255", OK_PIXEL.replace("4096/", "4095/"),
+                       OK_PIXEL + "0", "previous_" + OK_PIXEL, OK_PIXEL + "\n" + OK_PIXEL,
+                       OK_PIXEL + "\n" + passed, OK_PIXEL + "\n" + passed.replace("PASS", "FAIL")):
+            with self.subTest(record=record):
+                self.assertNotEqual(self.run_probe(record + "\n" + passed), 0)
+        self.assertNotEqual(self.run_probe(OK_PIXEL + "\n" + passed + "\ngles_result=FAIL renderer=NVIDIA"), 0)
 
     def test_probe_exit_status_and_missing_node_fail(self):
         self.assertNotEqual(self.run_probe(OK_PIXEL + "\ngles_result=PASS renderer=NVIDIA", fail_rc=3), 0)

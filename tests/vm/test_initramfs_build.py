@@ -722,6 +722,85 @@ class ArchiveBuildTests(unittest.TestCase):
                 self.assertEqual(self.kernel_output.read_bytes(), b"previous kernel")
                 self.assertEqual(self.shared_kernel.read_bytes(), b"running kernel")
 
+    def test_failed_rebuild_cannot_credit_a_new_module_for_an_old_boot(self):
+        runner = self.script.with_name("run_guest.py")
+        shutil.copyfile(SCRIPT.with_name("run_guest.py"), runner)
+        self.stub("ldd", 'echo "statically linked"')
+        if not shutil.which("cpio", path="/usr/bin:/bin"):
+            # Exercise the same publish/fail/retry sequence with just the module bytes.
+            self.stub("cpio", 'if [ "$1" = "--null" ]; then cat >/dev/null; cat test.ko; else cat; fi')
+        # Isolate archive verification from the guest payload and tracked serial logs.
+        self.stub("qemu-system-x86_64", 'echo \'NV_RS_VM_PASS {}\'')
+        shutil.copyfile(SCRIPT.with_name("emulated_qemu.py"), runner.with_name("emulated_qemu.py"))
+        runner.with_name("guest_results.py").write_text(
+            "def validate_guest_results(results, serial, iommu):\n"
+            "    return [] if results == [{}] else ['missing synthetic result']\n\n"
+            "def validate_gp100_result(serial, iommu):\n"
+            "    return []\n",
+            encoding="utf-8",
+        )
+
+        def boot(passed):
+            result = run(
+                [sys.executable, runner], capture_output=True, timeout=SUBPROCESS_TIMEOUT,
+                env={**os.environ, "PATH": f"{self.bin_dir}:/usr/bin:/bin",
+                     "NV_RS_VM_ACCEL": "tcg", "NV_RS_VM_RAM_MB": "1024"},
+            )
+            report = json.loads(result.stdout)
+            saved = (self.root / "reports/vm-adapter-validation.json").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(saved), report)
+            self.assertEqual(result.returncode, 0 if passed else 1, report["validation_errors"])
+            self.assertIs(report["passed"], passed)
+            digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
+            self.assertEqual(report["inputs"]["target/vm-module/nv_rs_edu_test.ko"], digest)
+            return report
+
+        self.assertEqual(self.build().returncode, 0)
+        first = self.output.read_bytes()
+        original = hashlib.sha256(self.module.read_bytes()).hexdigest()
+        boot(True)
+        self.module.write_bytes(b"new module")
+        self.verify_fixture()
+        self.stub("gzip", "exit 1")
+        self.assertNotEqual(self.build().returncode, 0)
+        (self.bin_dir / "gzip").unlink()
+        self.assertEqual(self.output.read_bytes(), first)
+        stale = boot(False)
+        self.assertIn("test.ko", stale["validation_errors"][0])
+        self.assertEqual(stale["packaged_module_sha256"], original)
+        self.assertEqual(self.build().returncode, 0)
+        self.assertEqual(boot(True)["packaged_module_sha256"], hashlib.sha256(b"new module").hexdigest())
+
+        # Standalone output is valid until a builder creates the lock and
+        # publishes another image while QEMU is booting the original one.
+        self.output.with_name(".build.lock").unlink()
+        boot(True)
+        second = self.output.read_bytes()
+        self.output.with_name("new.cpio.gz").write_bytes(second)
+        self.output.write_bytes(first)
+        self.stub("qemu-system-x86_64", (
+            'set -e\ncd "$(dirname "$0")/../target/vm"\n'
+            'touch .build.lock\nmv new.cpio.gz initramfs.cpio.gz\n'
+            'echo \'NV_RS_VM_PASS {}\''
+        ))
+        self.assertIn("build", boot(False)["validation_errors"][0])
+        self.assertEqual(self.output.read_bytes(), second)
+        self.stub("qemu-system-x86_64", 'echo \'NV_RS_VM_PASS {}\'')
+        boot(True)
+
+        # An empty extraction or unreadable image must replace the last success.
+        self.output.write_bytes(second[:-1])
+        short = boot(False)
+        self.assertIsNone(short["packaged_module_sha256"])
+        self.assertIn("cannot verify test.ko", short["validation_errors"][0])
+        self.output.write_bytes(second)
+        self.stub("cpio", "cat >/dev/null")
+        self.assertIsNone(boot(False)["packaged_module_sha256"])
+        self.output.write_bytes(b"partial")
+        damaged = boot(False)
+        self.assertIsNone(damaged["packaged_module_sha256"])
+        self.assertIn("cannot verify test.ko", damaged["validation_errors"][0])
+
     def test_missing_or_empty_kernel_preserves_previous_kernel_and_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
         (self.root / "empty").touch()

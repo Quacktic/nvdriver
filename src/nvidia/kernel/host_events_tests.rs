@@ -604,3 +604,218 @@ fn take_pending_rejects_slot_reused_between_load_and_swap() {
     );
     assert_eq!(e.pending.load(Ordering::Acquire), 0);
 }
+
+    #[test]
+    fn gp104_p4_top_mask_unmask_and_close() {
+        use nv_rs_core::gpu::timeout::GpuId;
+        use nv_rs_core::mmu::{
+            engine_cache::EngineCache,
+            engine_discovery::{Profile, Topology},
+        };
+        unsafe extern "C" {
+            fn fixture_irq_regs(
+                model: Option<unsafe extern "C" fn(*mut c_void, u64, *mut u32, bool) -> i32>,
+            );
+            fn fixture_set_irq_bind_busy_no_mask(enable: i32);
+            fn fixture_set_irq_mode(mode: u32);
+            fn fixture_irq_top() -> u32;
+            fn nv_rs_irq_close_notify(owner: *mut c_void, retire: extern "C" fn(*mut c_void)) -> i32;
+            fn nv_rs_test_fast_nonstall_reset();
+        }
+        static MODE: AtomicU32 = AtomicU32::new(0);
+        static PMC_READS: AtomicU32 = AtomicU32::new(0);
+        static GR_ACK: AtomicU32 = AtomicU32::new(0);
+        static CLEAR_WRITES: AtomicU32 = AtomicU32::new(0);
+        static REARM_BEFORE_SET: AtomicU32 = AtomicU32::new(0);
+        static SET_WRITES: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C" fn regs(_: *mut c_void, off: u64, v: *mut u32, write: bool) -> i32 {
+            let mode = MODE.load(Ordering::Acquire);
+            if mode == 2 {
+                return -19;
+            }
+            if write {
+                if mode == 6 && off == u64::from(MSI_REARM) {
+                    return -19;
+                }
+                // SAFETY: the fixture supplies the register value for each write.
+                let value = unsafe { *v };
+                if off == 0x40_0120 {
+                    GR_ACK.store(value, Ordering::Release);
+                } else if off == u64::from(MSI_REARM) {
+                    REARM_BEFORE_SET.store(if value == 0 { 1 } else { 3 }, Ordering::Release);
+                } else if off == u64::from(PMC_INTR_EN_SET_NONSTALL) {
+                    if REARM_BEFORE_SET.load(Ordering::Acquire) == 1 {
+                        REARM_BEFORE_SET.store(2, Ordering::Release);
+                    }
+                    SET_WRITES.fetch_add(1, Ordering::Relaxed);
+                } else if off == 0x184 {
+                    CLEAR_WRITES.fetch_add(1, Ordering::Relaxed);
+                }
+                return 0;
+            }
+            // SAFETY: fixture passes a valid output word pointer.
+            unsafe {
+                *v = match (mode, off) {
+                    (5, 0x104) => {
+                        if PMC_READS.fetch_add(1, Ordering::Relaxed) == 0 {
+                            1 << 12
+                        } else {
+                            u32::MAX
+                        }
+                    }
+                    (4, 0x104 | 0x144) => u32::MAX,
+                    (1, 0x144) => 1,
+                    (0, 0x104) => 1 << 12,
+                    (0, 0x40_0120) => 2,
+                    _ => 0,
+                };
+            }
+            0
+        }
+        let (mut device_words, mut runlist_masks) = ([0u32; 64], [0u32; 16]);
+        (device_words[0], device_words[1], device_words[2]) = (
+            0x8000_003e | (1 << 21) | (12 << 15),
+            0x8000_0003,
+            5 | (0x10 << 3),
+        );
+        runlist_masks[0] = 1 << 1;
+        let topo = Topology {
+            pbdma_count: 1,
+            fault_id_base: 0,
+            runlist_masks,
+            device_words,
+            skip_unknown_devices: false,
+        };
+        let mut cache = EngineCache::<8>::new(GpuId(42)).unwrap();
+        let owner_id = cache.adopt(GpuId(42)).unwrap();
+        cache.construct_for(owner_id, &topo, Profile::Gp104).unwrap();
+        let sources = gp104_nonstall::Sources::from_fifo(&cache.published(owner_id).unwrap()).unwrap();
+        let (owner, pci) = (0x5100usize as *mut c_void, 0x5200usize as *mut c_void);
+        struct Guard(*mut c_void);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                MODE.store(0, Ordering::Release);
+                owner_closed(self.0);
+                // SAFETY: host test fixture reset.
+                unsafe {
+                    fixture_set_irq_mode(MSI);
+                    fixture_set_irq_bind_busy_no_mask(0);
+                    fixture_irq_regs(None);
+                    nv_rs_test_fast_nonstall_reset();
+                }
+            }
+        }
+        let _guard = Guard(owner);
+        MODE.store(0, Ordering::Release);
+        // SAFETY: the host fixture owns the shared event-post model for this test.
+        unsafe { nv_rs_test_fast_nonstall_reset() };
+        // SAFETY: host test fixture registers a valid static register model and owner/pci tokens.
+        unsafe {
+            fixture_irq_regs(Some(regs));
+            assert_eq!(alone_gp104(owner, pci, 42, &sources), 0);
+            assert_eq!(alone_gp104(owner, pci, 42, &sources), EINVAL);
+            assert_eq!(alone(&GV100, owner, pci, 42), EINVAL);
+        }
+        let e = ENTRIES
+            .0
+            .iter()
+            // SAFETY: single-threaded test owns the bound slot until `_guard` drops.
+            .map(|c| unsafe { &*c.get() })
+            .find(|e| e.pci.load(Ordering::Acquire) == pci)
+            .expect("bound P4 slot");
+        assert!(e.p4.is_some());
+        GR_ACK.store(0, Ordering::Release);
+        REARM_BEFORE_SET.store(0, Ordering::Release);
+        // SAFETY: the fixture holds the registered callback until close.
+        unsafe {
+            assert_eq!(fixture_irq_top(), WAKE_THREAD);
+            assert_eq!(GR_ACK.load(Ordering::Acquire), 2);
+            assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 1);
+            fixture_set_irq_mode(INTX);
+            GR_ACK.store(0, Ordering::Release);
+            REARM_BEFORE_SET.store(0, Ordering::Release);
+            assert_eq!(fixture_irq_top(), WAKE_THREAD);
+            assert_eq!(GR_ACK.load(Ordering::Acquire), 2);
+            assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 0);
+            fixture_set_irq_mode(MSI);
+        }
+        assert_ne!(e.pending.load(Ordering::Acquire) & 1, 0);
+        assert_eq!(
+            translate_p4_events((1 << 0) | (1 << 11) | (1 << 12) | (1 << 13) | (1 << 14) | (1 << 15)),
+            (1 << 0)
+                | (1 << SLOT_FIFO)
+                | (1 << SLOT_NVENC0)
+                | (1 << (SLOT_NVENC0 + 1))
+                | (1 << SLOT_SEC2)
+                | (1 << SLOT_NVDEC0)
+        );
+        e.pending.store(0, Ordering::Release);
+        PMC_READS.store(0, Ordering::Release);
+        MODE.store(5, Ordering::Release);
+        // SAFETY: the fixture holds the registered callback until close.
+        assert_eq!(unsafe { fixture_irq_top() }, NONE);
+        assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 1);
+        assert_eq!(e.pending.load(Ordering::Acquire), 0);
+        MODE.store(3, Ordering::Release);
+        assert_eq!(e.top_p4(), (false, false));
+        MODE.store(4, Ordering::Release);
+        assert_eq!(e.top_p4(), (false, false));
+        assert_eq!(e.mask_p4_hw(), ESTALE);
+        MODE.store(0, Ordering::Release);
+        REARM_BEFORE_SET.store(0, Ordering::Release);
+        SET_WRITES.store(0, Ordering::Release);
+        assert_eq!(e.unmask_p4_hw(), 0);
+        assert_eq!(REARM_BEFORE_SET.load(Ordering::Acquire), 2);
+        assert_eq!(SET_WRITES.load(Ordering::Acquire), 1);
+        assert!(e.on.load(Ordering::Acquire));
+        MODE.store(6, Ordering::Release);
+        SET_WRITES.store(0, Ordering::Release);
+        assert_eq!(e.unmask_p4_hw(), -19);
+        assert_eq!(SET_WRITES.load(Ordering::Acquire), 0);
+        assert!(!e.on.load(Ordering::Acquire));
+        MODE.store(0, Ordering::Release);
+        assert_eq!(e.unmask_p4_hw(), 0);
+        assert!(e.on.load(Ordering::Acquire));
+        MODE.store(1, Ordering::Release);
+        assert_eq!(e.mask_p4_hw(), ESTALE);
+        assert!(!e.on.load(Ordering::Acquire));
+        MODE.store(2, Ordering::Release);
+        assert_eq!((e.top_p4(), e.mask_p4_hw(), e.unmask_p4_hw()), ((false, false), ESTALE, ENODEV));
+        assert!(!e.on.load(Ordering::Acquire));
+        MODE.store(0, Ordering::Release);
+        assert_eq!(e.mask_p4_hw(), 0);
+        assert_eq!(e.unmask_p4_hw(), 0);
+        assert!(e.on.load(Ordering::Acquire));
+        extern "C" fn retire(owner: *mut c_void) {
+            owner_closed(owner);
+        }
+        // SAFETY: the fixture holds the live owner and registered callbacks.
+        assert_eq!(unsafe { nv_rs_irq_close_notify(owner, retire) }, 0);
+        assert!(e.p4.is_none() && e.pci.load(Ordering::Acquire).is_null());
+        // Incumbent-owner -EBUSY (ops->mask not invoked) must not touch hardware or retain slot.
+        CLEAR_WRITES.store(0, Ordering::Release);
+        // SAFETY: fixture register model is active with live tokens.
+        unsafe {
+            fixture_set_irq_bind_busy_no_mask(1);
+            assert_eq!(alone_gp104(owner, pci, 42, &sources), -16);
+        }
+        assert_eq!(CLEAR_WRITES.load(Ordering::Acquire), 0);
+        assert!(
+            e.p4.is_none()
+                && !e.p4_mask_dirty.load(Ordering::Acquire)
+                && !e.p4_mask_attempted.load(Ordering::Acquire)
+                && e.pci.load(Ordering::Acquire).is_null()
+                && e.owner.is_null()
+        );
+        MODE.store(1, Ordering::Release);
+        // SAFETY: the fixture owns the callback and tokens through the successful close.
+        unsafe {
+            assert_eq!(alone_gp104(owner, pci, 42, &sources), ESTALE);
+            assert_eq!(CLEAR_WRITES.load(Ordering::Acquire), 2);
+            assert_eq!(nv_rs_irq_close_notify(owner, retire), -5);
+            assert!(e.p4.is_some() && e.p4_mask_dirty.load(Ordering::Acquire));
+            MODE.store(0, Ordering::Release);
+            assert_eq!(nv_rs_irq_close_notify(owner, retire), 0);
+        }
+        assert!(e.p4.is_none() && !e.p4_mask_dirty.load(Ordering::Acquire));
+    }

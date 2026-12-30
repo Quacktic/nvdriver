@@ -124,10 +124,18 @@ def validate_guest_results(results, serial, iommu):
             errors.append(f"missing clean unload for IRQ mode {mode}")
     if "NV_RS_VM_FAIL" in serial or "Kernel panic" in serial:
         errors.append("guest reported a failure")
-    # "rmapi memory:" is the node's report of system memory records left at its exit.
-    for bad in ("refcount_t: underflow", "BUG: scheduling while atomic", "use-after-free",
-                "rmapi memory:", "Bad page state", "BUG: Bad page"):
+    # "rmapi memory:" is the node's report of system memory records left at its exit. The rest are the
+    # kernel's own reports, those of KASAN, KCSAN, UBSAN, lockdep, kmemleak and debugobjects included.
+    for bad in ("refcount_t: underflow", "use-after-free", "rmapi memory:", "Bad page state",
+                "KASAN:", "KCSAN:", "UBSAN:", "possible circular locking", "possible recursive locking",
+                "inconsistent lock state", "suspicious RCU usage", "lock held when returning to user space",
+                "trying to register non-static key", "bad unlock balance", "held lock freed",
+                "suspected memory leaks"):
         if bad in serial:
+            errors.append("guest reported a lifetime/context violation: " + bad)
+    # "BUG:" as a word of its own, and any debugobjects line but its selftest's success.
+    for bad, pattern in (("BUG:", r"(?<![A-Za-z])BUG:"), ("ODEBUG:", r"ODEBUG: (?!selftest passed)")):
+        if re.search(pattern, serial):
             errors.append("guest reported a lifetime/context violation: " + bad)
     return errors
 

@@ -728,8 +728,13 @@ impl SysPool {
         }
         self.host_page_size = host_page_size;
         self.pci = pci;
+        // SAFETY: `pci` is a live driver-owned `nv_rs_pci` lease with negotiated DMA mask,
+        // serialized against concurrent removal/configuration (null `pci` is rejected by
+        // `from_owned_pci`), and the caller keeps this module live until `SysPool::close`.
         let dma = match unsafe { LinuxDma::from_owned_pci(pci, 47) } {
             Ok(d) => Ok(d),
+            // SAFETY: 47-bit DMA mask returned `EBUSY`; retrying with 32-bit mask under the same
+            // live-lease, serialization, and module-lifetime invariants as above.
             Err(e) if e.0 == ga10x_gsp::EBUSY => unsafe { LinuxDma::from_owned_pci(pci, 32) },
             Err(e) => Err(e),
         };
@@ -1982,6 +1987,7 @@ pub(crate) fn tsg_alloc(
     } else {
         0
     };
+    // SAFETY: `nv_rs_os_capable_admin` queries current task capability with no pointer args.
     let admin = unsafe { nv_rs_os_capable_admin() };
     {
         let t = &mut g.objs.tsg[slot];
@@ -2145,19 +2151,19 @@ pub(crate) fn channel_alloc(
         return Ok(0x1f); // NV_ERR_INVALID_ARGUMENT: notifier backing too small for slot 1 (32 B)
     }
     let tsg_idx = g.objs.tsg(client, parent);
+    // SAFETY: `nv_rs_os_capable_admin` queries current task capability with no pointer args.
     let admin = unsafe { nv_rs_os_capable_admin() };
     if let Some(t) = tsg_idx {
         if g.objs.tsg[t].privileged != admin {
             return Ok(ST_INSUFFICIENT_PERMISSIONS);
         }
     }
-    let slot = g
-        .objs
-        .chan
-        .iter()
-        .position(|c| c.handle == 0)
-        .ok_or(ENOSPC)?;
-    let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
+    // `kfifoChidMgrAllocChid_IMPL`: a full ID heap is NV_ERR_NO_MEMORY from `eheapAlloc`, not a broken state.
+    let free = (g.objs.chan.iter().position(|c| c.handle == 0), g.objs.free_chid(CHID_MIN));
+    let (Some(slot), Some(chid)) = free else {
+        return Ok(ST_NO_MEMORY);
+    };
+    let chid = chid as u32;
     let l = channel_layout(g);
     let mut pb = crate::ga10x_mem::params(l.bytes)?;
     let p = &mut pb.get()[..l.bytes];
@@ -2238,7 +2244,9 @@ pub(crate) fn channel_alloc(
     // the name is kept with the pid, as stock prints the name its RM client stored when it was made
     // (`rmclientConstruct`, `client.c:118`), not one looked up by a pid the process may have given up since
     let mut process = ChannelProcess::NONE;
+    // SAFETY: `nv_rs_os_tgid` reads current task TGID with no pointer arguments.
     process.pid = unsafe { nv_rs_os_tgid() };
+    // SAFETY: `process.name` is a valid writable stack byte array of `process.name.len()` bytes.
     unsafe { nv_rs_current_comm(process.name.as_mut_ptr(), process.name.len()) };
     fw::wr32(p, l.process_id, process.pid).map_err(e)?;
     let record_channel = |g: &mut Ga10xGpu, pending: bool| {
@@ -2313,6 +2321,7 @@ pub(crate) fn channel_alloc(
         c.in_subctx = subctx.is_some();
         c.subctx = subctx.unwrap_or(0);
         c.activity = Activity::new(ga10x_gsp::now_ns());
+        // SAFETY: `nv_rs_channel_sample_schedule` takes no pointers and arms the kernel sampler workqueue.
         unsafe { nv_rs_channel_sample_schedule() };
         c.uvm_retain_count = 0;
         c.free_deferred = false;
@@ -2763,6 +2772,7 @@ fn internal_gr_channel_run(
         put_memdesc(p, l.mthdbuf_mem, mthd, mthd_size, 1, 0)?;
         fw::wr32(p, l.h_phys_channel_group, GOLD_GROUP).map_err(e)?;
         fw::wr32(p, l.internal_flags, 0x16).map_err(e)?; // PRIVILEGE KERNEL, notifiers NONE
+        // SAFETY: `nv_rs_os_tgid` reads current task TGID with no pointer arguments.
         fw::wr32(p, l.process_id, unsafe { nv_rs_os_tgid() }).map_err(e)?;
         let st = g.rm_alloc(h.client, GOLD_DEVICE, h.chan, chan_class, p)?;
         ga10x_gsp::note(
@@ -3671,14 +3681,22 @@ fn write_notifier_slot(
         && let Some(base) = ch.err_off.checked_add(slot_off)
         && base.checked_add(need).is_some()
     {
+        // SAFETY: `g.mem.regs.0` is the active GPU's live PCI adapter token.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(g.mem.regs.0) };
         let (prefix_len, tail_len) = fw::notifier_prefix_tail(base);
-        let st =
-            unsafe { nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), prefix_len) };
+        let st = {
+            // SAFETY: `rec.as_ptr()` is valid for `prefix_len <= rec.len()` readable bytes; the C
+            // helper validates allocation token `ch.err` and `base..base+prefix_len` bounds and
+            // uses `gpu_id` (from `nv_rs_pci_gpu_id`) only to filter DMA synchronization.
+            unsafe { nv_rs_rmapi_os_kernel_write(gpu_id, ch.err, base, rec.as_ptr(), prefix_len) }
+        };
         if st != 0 {
             return st;
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+        // SAFETY: `rec[prefix_len..]` is valid for `tail_len` readable bytes; the C helper
+        // validates allocation token `ch.err` and `(base + prefix_len)..+tail_len` bounds and
+        // uses `gpu_id` (from `nv_rs_pci_gpu_id`) only to filter DMA synchronization.
         return unsafe {
             nv_rs_rmapi_os_kernel_write(
                 gpu_id,
@@ -4517,8 +4535,10 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
             let (mut best, mut cpu, mut gpu) = (u64::MAX, 0u64, 0u64);
             for _ in 0..3 {
                 let hi = r.rd(0x9410);
+                // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
                 let a = unsafe { nv_rs_os_cpu_clock(3) };
                 let lo = r.rd(0x9400);
+                // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
                 let b = unsafe { nv_rs_os_cpu_clock(3) };
                 if r.rd(0x9410) != hi || b < a {
                     continue;
@@ -4530,12 +4550,14 @@ pub(crate) fn time_correlation(g: &mut Ga10xGpu, p: &mut [u8]) -> Option<u32> {
                 }
             }
             if best == u64::MAX {
+                // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
                 cpu = unsafe { nv_rs_os_cpu_clock(3) };
                 gpu = ptimer(g);
             }
             let _ = fw::wr64(p, o, cpu);
             let _ = fw::wr64(p, o + 8, gpu);
         } else {
+            // SAFETY: `nv_rs_os_cpu_clock` reads the kernel clock selected by a plain `u32` ID.
             let _ = fw::wr64(p, o, unsafe { nv_rs_os_cpu_clock(clock) });
             let _ = fw::wr64(p, o + 8, ptimer(g));
         }
@@ -5362,6 +5384,41 @@ pub(crate) mod tests {
         );
         assert_eq!(res, Ok(0));
         assert!(entry_cleared);
+    }
+
+    /// With every channel ID taken, a new channel is refused as stock refuses one from a full ID heap; with every
+    /// channel record taken, the same. No record or ID changes and nothing is sent.
+    #[test]
+    fn a_channel_past_the_last_channel_id_is_refused_as_stock_refuses_it() {
+        let (gpu_id, client, handle) = (0x0007_0003u32, 0xc1e0_0003u32, 0xc56f_0003u32);
+        for ids_full in [true, false] {
+            // the transport fails the test if a command is queued
+            let st = crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    if ids_full {
+                        (CHID_MIN..CHIDS).for_each(|id| g.objs.chid_set(id, true));
+                    } else {
+                        (0..MAX_CHAN).for_each(|slot| g.objs.test_seed_chan(slot, client, 0, 0xc56f_1000 + slot as u32, 0));
+                    }
+                    let free_record = g.objs.chan.iter().any(|c| c.handle == 0);
+                    assert_eq!((free_record, g.objs.free_chid(CHID_MIN).is_some()), (ids_full, !ids_full));
+                    let records = |g: &Ga10xGpu| {
+                        let all = g.objs.chan.iter().map(|c| (c.client, c.handle, c.chid)).collect::<std::vec::Vec<_>>();
+                        (all, g.objs.chids, g.objs.chan_end, g.objs.next_chan_seq)
+                    };
+                    let before = records(g);
+                    let mut user = [0u8; 0x170];
+                    let st = channel_alloc(
+                        g, client, 0xa06c_0003, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
+                        false, 0, 0, 0, 0,
+                    );
+                    assert!(records(g) == before, "ids_full {ids_full}");
+                    st
+                })
+            });
+            assert_eq!(st, Ok(nv_rs_core::rmapi::status::NO_MEMORY.0), "ids_full {ids_full}");
+        }
     }
 
     #[test]

@@ -134,6 +134,9 @@ impl Gp104PmuI2cRecovery {
     const DMA_RETAINED: u16 = 1 << 15;
     /// `NV_PMC_ENABLE_PGRAPH` was ungated for ACR unload and still needs gating.
     const PGRAPH_RESTORE_GATED: u8 = 1 << 0;
+    /// Owned WPR1 was staged with GP104 GR clients (FECS+GPCCS), so ACR unload
+    /// must ungate `NV_PMC_ENABLE_PGRAPH` before launching `0x11413c0`.
+    const WPR_HAS_GR_CLIENTS: u8 = 1 << 1;
 
     #[inline(always)]
     const fn flag(self, bit: u16) -> bool {
@@ -203,6 +206,21 @@ impl Gp104PmuI2cRecovery {
     pub(crate) fn set_wpr_obligation(&mut self, owned: bool) {
         self.set_wpr_owned(owned);
         self.set_wpr_unresolved(owned);
+        if !owned {
+            self.set_wpr_has_gr_clients(false);
+        }
+    }
+
+    pub(crate) const fn wpr_has_gr_clients(self) -> bool {
+        self.gr_flags & Self::WPR_HAS_GR_CLIENTS != 0
+    }
+
+    pub(crate) fn set_wpr_has_gr_clients(&mut self, value: bool) {
+        if value {
+            self.gr_flags |= Self::WPR_HAS_GR_CLIENTS;
+        } else {
+            self.gr_flags &= !Self::WPR_HAS_GR_CLIENTS;
+        }
     }
 
     pub(crate) const fn pgraph_restore_gated(self) -> bool {
@@ -329,7 +347,7 @@ impl Gp104PmuI2cRecovery {
                 | Self::PMU_UNRESOLVED
                 | Self::RESET_EVIDENCE_REQUIRED
                 | Self::DMA_RETAINED);
-        self.gr_flags |= extra.gr_flags & Self::PGRAPH_RESTORE_GATED;
+        self.gr_flags |= extra.gr_flags & (Self::PGRAPH_RESTORE_GATED | Self::WPR_HAS_GR_CLIENTS);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);
@@ -1379,6 +1397,7 @@ impl LockedGpuRegisters {
             let mut rec = rec;
             if rec.is_clean() {
                 rec.set_reset_evidence_required(false);
+                rec.set_wpr_has_gr_clients(false);
             } else if (*gpu).gp104_devinit_posted.get() != Some(true) {
                 // Recording work without having observed POST complete cannot be
                 // retired later by the same clear Devinit level.
@@ -4109,6 +4128,31 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_has_resume_failed(storage: *const KernelGp
         }
         (&*ptr::addr_of!((*storage).pm)).has_resume_failed()
     }
+}
+
+/// Read the wrapping count of committed system and runtime resumes.
+/// # Safety
+/// `storage` is null or a live `KernelGpu` pinned by the PCI device group callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_pm_resume_count(storage: *const KernelGpu) -> u32 {
+    if !valid(storage) {
+        return 0;
+    }
+    // SAFETY: The caller pins storage, and transitions() only reads an atomic in pm.
+    unsafe { (&*ptr::addr_of!((*storage).pm)).transitions() }
+}
+
+/// Read the immutable architecture and implementation packed as in PMC_BOOT_42.
+/// # Safety
+/// `storage` is null or a live `KernelGpu` pinned by the PCI device group callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_chip_id(storage: *const KernelGpu) -> u32 {
+    if !valid(storage) {
+        return 0;
+    }
+    // SAFETY: The caller pins storage, and the boot registers are immutable since probe.
+    let boot = unsafe { (*storage).boot };
+    nv_rs_core::gpu::chip_arch::BootId::decode(boot.boot0, boot.boot42).chip_id
 }
 
 /// Returns true for GPUs bound solely for read-only diagnostics (Kepler GK10x,

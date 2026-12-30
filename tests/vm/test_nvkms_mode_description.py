@@ -53,18 +53,37 @@ def compile_probe(tmp):
     struct = source.index("struct nv_rs_nvkms_mode_timing {")
     handler = extract_function(source, "static long nv_rs_modeset_validate_mode_index(")
     start = handler.index("if (mrc == 0)")
-    end = handler.index("kfree(req_buf);", start)
-    code = C_TYPES + source[struct:source.index("\n};", struct) + 3] + """
+    end = handler.index("return nv_rs_modeset_validate_finish(", start)
+    code = C_TYPES + source[struct:source.index("\n};", struct) + 3] + r"""
+#include <assert.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #define scnprintf snprintf
-#define nv_rs_modeset_check_mode_validation(...) accepted
-#define nv_rs_modeset_encode_nv_mode_timings(...) ((void)0)
-void build_reply(u8 *reply, const struct nv_rs_nvkms_mode_timing *timing, bool accepted) {
+#define NVKMS_VAL_IDX_REP_VALID_SYNCS 88u
+#define nv_rs_modeset_validate_alloc_info(...) 0
+#define nvkms_fill_valid_syncs(...) ((void)0)
+#define nvkms_fill_validate_reply_tail(...) ((void)0)
+#define nv_rs_modeset_check_mode_validation(mv, syncs, mtp, pclk, rrz, h3d, rsn) \
+    ((void)(mv), (void)(syncs), (void)(mtp), (void)(pclk), (void)(rrz), (void)(h3d), (void)(rsn), accepted)
+#define nv_rs_modeset_encode_nv_mode_timings(dst, mtp, a) \
+    ((void)(mtp), (void)(a), memset((dst), 0, 48))
+static int build_reply_impl(u8 *reply, const struct nv_rs_nvkms_mode_timing *timing, bool accepted) {
     struct nv_rs_nvkms_mode_timing mt = *timing;
+    u8 req_buf[256] = { 0 };
+    u8 wire_timings[48] = { 0 };
+    struct { u8 *reply, *req_buf; } ctx = { .reply = reply, .req_buf = req_buf };
     int mrc = 0;
     bool color_ok = true;
-""" + handler[start:end] + "}\n"
+    u32 abi = 0;
+""" + handler[start:end] + """
+    return 0;
+}
+void build_reply(u8 *reply, const struct nv_rs_nvkms_mode_timing *timing, bool accepted) {
+    assert(build_reply_impl(reply, timing, accepted) == 0);
+}
+"""
     (tmp / "le.rs").symlink_to(MODES.parent.parent / "le.rs")
     (tmp / "modes.rs").symlink_to(MODES)
     (tmp / "probe.rs").write_text(PROBE)

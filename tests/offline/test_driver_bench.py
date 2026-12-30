@@ -963,6 +963,50 @@ class DriverBenchTest(unittest.TestCase):
         self.assertEqual(bench.metric_comparison(left, right, 5)[name][1], "worse")
         self.assertEqual(bench.metric_comparison(left, right, 99)[name][1], "within noise")
 
+    def test_effect_floor_is_inclusive_in_both_directions(self):
+        name = "warm_context_cycle_us"
+        left = capture("nvidia", {name: samples([98, 99, 100, 101, 102])})
+        for limit, median, expected in ((15, 114, "within noise"), (15, 115, "within noise"),
+                                        (15, 116, "worse"), (41, 58, "better"),
+                                        (41, 59, "within noise"), (41, 60, "within noise")):
+            with self.subTest(limit=limit, median=median):
+                right = capture("nvidia_rs", {name: samples(range(median - 2, median + 3))})
+                self.assertEqual(bench.metric_comparison(left, right, limit)[name][1], expected)
+
+    def test_p95_gap_includes_decimal_ties_at_the_ratio_limit(self):
+        name = "warm_context_cycle_us"
+        left = capture("nvidia", {name: samples([0.1] * 5)})
+        for median, p95, expected in ((0.2, 0.3, "within noise"), (0.2, 0.299, "worse"),
+                                      (0.201, 0.31, "worse")):
+            with self.subTest(median=median, p95=p95):
+                right = capture("nvidia_rs", {name: samples([median] * 4 + [p95])})
+                self.assertEqual(bench.metric_comparison(left, right, 0)[name][1], expected)
+
+    def test_compare_orders_mixed_samples_by_decimal_value(self):
+        name = "warm_context_cycle_us"
+        k = 10**18
+        # The float is stored as k+128 but its decimal representation is k+100.
+        middle = 1.0000000000000001e18
+        for rank, baseline, values in (
+            ("median", 110, [k + 110, middle, k + 120]),
+            ("p95", 75, [k + 80, k + 85, k + 90, k + 110, middle]),
+        ):
+            with self.subTest(rank=rank):
+                n = len(values)
+                left = capture("nvidia", {name: samples([k + baseline] * n)}, reps=n)
+                right = capture("nvidia_rs", {name: samples(values)}, reps=n)
+                bench.validate(left)
+                bench.validate(right)
+                self.assertEqual(bench.metric_comparison(left, right, 0)[name][1], "within noise")
+
+    def test_compare_even_samples_keeps_the_exact_midpoint(self):
+        name = "warm_context_cycle_us"
+        left = capture("nvidia", {name: samples([102.4] * 4)}, reps=4)
+        for upper, expected in ((110.64, "within noise"), (110.641, "worse")):
+            with self.subTest(upper=upper):
+                right = capture("nvidia_rs", {name: samples([102.4, 104.4, upper, upper])}, reps=4)
+                self.assertEqual(bench.metric_comparison(left, right, 5)[name][1], expected)
+
     def test_group_order_and_ranked_summary(self):
         names = [bench.metric_names(cases[0])[0] for cases in bench.GROUPS.values()]
         extra = list(bench.metric_names("vram_3072_mib"))
@@ -1121,6 +1165,24 @@ class DriverBenchTest(unittest.TestCase):
             self.assertIn("| 0 | 1 | 0 | [B](ada/paired.json) |", summary)
             self.assertIn("| [single](ada/single.json) |", summary)
             self.assertFalse((destination.parent / "COMBINED.md").exists())
+
+    def test_report_checks_all_output_paths_before_replacing_existing_report(self):
+        run = capture("nvidia_rs", {"init_us": samples([40] * 5)})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "capture.json"
+            source.write_text(json.dumps(run))
+            report = root / "report.md"
+            report.write_text("previous report\n")
+            blocked = root / "result.json"
+            blocked.mkdir()
+            with redirect_stdout(io.StringIO()) as stdout, redirect_stderr(io.StringIO()) as stderr:
+                status = bench.main(["report", str(source), "--out-dir", directory])
+            self.assertEqual(status, 1)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("report output is a directory", stderr.getvalue())
+            self.assertEqual(report.read_text(), "previous report\n")
+            self.assertTrue(blocked.is_dir())
 
     def test_sharing_report_replaces_links_without_truncating_their_targets(self):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):

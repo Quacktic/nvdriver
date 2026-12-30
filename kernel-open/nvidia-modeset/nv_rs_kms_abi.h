@@ -222,6 +222,10 @@ struct nv_rs_kms_memory {
 	u32 cpu_cache;        /* CPU mappings of pages[]: 0 cached, 1 uncached, 2 write-combined */
 	void *kmap_addr;
 	u32 refcount;
+	u8  has_surface_params;    /* 1 when imported with NvKmsKapiPrivSurfaceParams */
+	u32 surface_layout;        /* 0 = BlockLinear, 1 = Pitch (NvKmsSurfaceMemoryLayout) */
+	u32 log2_gobs_per_block_y; /* Imported blockLinear.log2GobsPerBlock.y */
+	u32 pitch_in_blocks;       /* Imported blockLinear.pitchInBlocks (64B GOB units) */
 };
 
 struct nv_rs_kms_head_commit {
@@ -365,7 +369,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      8U
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

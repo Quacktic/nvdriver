@@ -8,9 +8,25 @@ import unittest
 from unittest import mock
 
 if __package__:
-    from .cc_helper import cc_cmd
+    from .cc_helper import (
+        KMS_FAIL_NOOP_STUB,
+        KMS_DP_SLEEP_RESTORE_STUBS,
+        KMS_HDMI_COMMIT_NOOP_STUBS,
+        KMS_HW_DETACH_HEAD_CORE_STUB,
+        KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
+        cc_cmd,
+        extract_block,
+    )
 else:
-    from cc_helper import cc_cmd
+    from cc_helper import (
+        KMS_FAIL_NOOP_STUB,
+        KMS_DP_SLEEP_RESTORE_STUBS,
+        KMS_HDMI_COMMIT_NOOP_STUBS,
+        KMS_HW_DETACH_HEAD_CORE_STUB,
+        KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB,
+        cc_cmd,
+        extract_block,
+    )
 
 ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -46,6 +62,10 @@ static void pr_info(const char *fmt, ...) {
 static void pr_warn(const char *fmt, ...) { (void)fmt; }
 #define pr_warn_ratelimited pr_info
 #define msleep(ms) (sleep_calls++, last_sleep_ms = (ms))
+#define usleep_range(lo, hi) ((void)(lo), (void)(hi))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define atomic_read(p) (*(p))
 #define ktime_get_boottime_ns() 0ULL
 #define NV_RS_KMS_ABI_FLAG_GMC (1U << 0)
 struct mutex { bool held; };
@@ -89,8 +109,10 @@ struct nv_rs_modeset_dma_buf {
 
 struct nv_rs_kms_device {
     u32 h_client;
+    bool removing;
     bool dp_manual_enabled;
     bool dp_uhbr_capable;
+    u32 edp_dpy_mask;
     struct {
         u32 core_channel_class;
         u32 rm_abi_flags;
@@ -104,9 +126,22 @@ struct nv_rs_kms_device {
     u32 hdmi_pending_disable_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_link_down_mask;
+    int dp_unplug_seq[32];
     u64 dsc_teardown_gen;
+    struct {
+        bool hw_active;
+    } heads[NV_RS_KMS_MAX_HEADS];
 };
+
+static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                                const struct nv_rs_kms_dp_sink *prev,
+                                                struct nv_rs_kms_dp_sink *slot) {
+    (void)dev; (void)dpy_id; (void)prev; (void)slot;
+    return true;
+}
 
 struct rm_event {
     u32 h_object;
@@ -2110,6 +2145,7 @@ struct nv_rs_kms_head_state {
     u64  hw_cursor_handle_id;
     u32  hw_cursor_w;
     u32  hw_fb_format;
+    bool hw_10bpc;
     struct nv_rs_kms_mode_timings hw_mode;
     bool hw_win_off;
     bool hw_audio_active;
@@ -2128,7 +2164,9 @@ struct nv_rs_kms_device {
     u32 hdmi_pending_disable_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 };
@@ -2196,12 +2234,6 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {
     return true;
 }
 """
-
-
-def extract_block(source: str, start_marker: str, end_marker: str) -> str:
-    start = source.index(start_marker)
-    end = source.index(end_marker, start) + len(end_marker)
-    return source[start:end]
 
 
 def extract_function(source: str, signature: str) -> str:
@@ -2371,6 +2403,7 @@ class ModesetDpDscTests(unittest.TestCase):
             if line.startswith((
                 "#define NV0073_CMD_DP",
                 "#define NV0073_DP_",
+                "#define NV0073_DP2X_CMD_",
                 "#define NV_ERR_BUSY_RETRY",
                 "#define NV_ERR_TIMEOUT",
                 "#define NV_DPCD_REV",
@@ -2396,6 +2429,8 @@ class ModesetDpDscTests(unittest.TestCase):
             kms_fail_macro(source),
             extract_function(source, "static struct mutex *kms_dp_aux_mutex("),
             extract_function(source, "static bool kms_set_sor_flush_mode_gsp("),
+            extract_function(source, "static inline bool kms_dp_head_is_live("),
+            extract_function(source, "static bool kms_dp2x_run_stages_gsp("),
             extract_function(source, "static bool kms_train_dp2x_uhbr_gsp("),
             extract_function(source, "static bool kms_query_dp_caps_gsp("),
             extract_function(source, "static void kms_dp_log_connect_state("),
@@ -2404,9 +2439,18 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
+            extract_function(source, "static inline bool kms_dp_link_down_test("),
+            extract_function(source, "static inline void kms_dp_link_down_set("),
+            extract_function(source, "static inline void kms_dp_link_down_clear("),
+            extract_function(source, "static bool kms_dp_sink_store_checked("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
+            extract_function(source, "static inline bool kms_dp_aux_is_ack("),
+            extract_function(source, "static inline bool kms_dp_aux_status_retryable("),
+            extract_function(source, "static u32 kms_dp_aux_xfer_once_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
+            extract_function(source, "static u32 kms_dp_main_link_ctrl_gsp("),
+            extract_function(source, "static bool kms_dp_write_power_state_locked("),
             extract_function(source, "static bool kms_dp_configure_fec_gsp("),
             extract_function(source, "static bool kms_dp_set_sink_dsc_enable_gsp("),
             extract_function(source, "static bool kms_dp_clear_sink_fec_ready_gsp("),
@@ -2419,16 +2463,24 @@ class ModesetDpDscTests(unittest.TestCase):
             extract_function(source, "static u32 kms_dp_pending_dsc_mask_locked("),
             extract_function(source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"),
             extract_function(source, "static void kms_dp_clear_disconnected("),
+            extract_function(source, "static void kms_dp_mark_sleep_restore("),
+            extract_function(source, "static bool kms_dp_wake_if_down_locked("),
+            extract_function(source, "static bool kms_dp_restore_sleep_locked("),
+            extract_function(source, "static bool kms_dp_teardown_dsc_locked_ex("),
             extract_function(source, "static bool kms_dp_teardown_dsc_locked("),
             extract_function(source, "static bool kms_dp_select_sst_rate("),
             extract_function(source, "static u32 kms_dp_ctrl_gsp("),
             extract_function(source, "static bool kms_dp_notify_lt_send("),
             extract_function(source, "static u32 kms_dp_ornament_cmd("),
             extract_function(source, "static u32 kms_dp_ctrl_train("),
+            extract_function(source, "static void kms_dp_fake_train_locked("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static bool kms_dp_load_asleep_live_sink("),
+            extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_train_dp_link_locked("),
+            extract_function(source, "static bool kms_dp_prepare_modeset_power_locked("),
             extract_function(source, "static bool kms_train_dp_link_gsp("),
             extract_function(source, "static void kms_hw_push_dsc_core("),
         ]
@@ -2539,8 +2591,12 @@ fn main() {{
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
-        drain_fn = extract_function(source, "static void kms_dp_update_head_cleanup(") + "\n" + extract_function(
-            source, "static bool kms_dp_drain_head_pending_mask("
+        drain_fn = (
+            extract_function(source, "static void kms_dp_update_head_cleanup(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_dpy_owned_by_other_head(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         )
         quiesce_enable_fn = extract_function(
             source, "static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,\n\t\t\t\t\t   u32 head, u32 new_dpy_id, bool audio_returns)\n{"
@@ -2960,7 +3016,9 @@ struct nv_rs_kms_device {{
     u32 hdmi_pending_disable_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_retained_session *session_retention;
     int hotplug_irq_slot, hotplug_work;
@@ -3117,6 +3175,7 @@ int main(void) {{
     d1->heads[0].hw_dsc_enabled = true;
     d1->heads[0].hw_dpy_id = 0x2000U;
     kms_close_device(d1);
+    assert(latch_waits == 1U);
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 1U);
     assert(ev_log[1] == EV_IOUNMAP);
@@ -3136,6 +3195,7 @@ int main(void) {{
     d2->heads[0].hw_dsc_enabled = true;
     d2->heads[0].hw_dpy_id = 0x2000U;
     kms_close_device(d2);
+    assert(latch_waits == 2U);
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 0U);
     assert(ev_log[1] == EV_IOUNMAP);
@@ -3158,6 +3218,7 @@ int main(void) {{
     d3->heads[0].hw_dpy_id = 0x2000U;
     d3->dsc_teardown_sink_mask = 0x0800U;
     kms_close_device(d3);
+    assert(latch_waits == 3U);
     assert(ev_n == 5U);
     assert(ev_log[0] == EV_CORE_DETACH && ev_arg[0] == 0U);
     assert(ev_log[1] == EV_IOUNMAP);
@@ -3187,6 +3248,7 @@ int main(void) {{
     d4->heads[0].hw_dpy_id = 0x2000U;
     d4->dsc_teardown_sink_mask = 0x0800U;
     kms_close_device(d4);
+    assert(latch_waits == 4U);
     assert(dma_free_calls == 0U && released_client == 0U);
     assert(!list_empty(&nv_rs_retained_session_list));
     assert(nv_rs_retained_dsc_cleanups[0].active &&
@@ -3238,6 +3300,7 @@ int main(void) {{
         pending_fn = extract_function(
             source, "static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)\n{"
         )
+        is_dp_sig_fn = extract_function(source, "static bool kms_connector_is_dp_signal(")
         query_fn = extract_function(source, "static int kms_query_connectors(")
         harness = f"""
 #include <assert.h>
@@ -3264,6 +3327,9 @@ typedef uint64_t u64;
 #define NV_RS_KMS_CONN_DP                   1U
 #define NV_RS_KMS_CONN_HDMI                 2U
 #define NV_RS_KMS_CONN_EDP                  3U
+#define NV_RS_OR_TYPE_SOR                   2U
+#define NVDISP_SOR_PROTO_DP_A               0x8U
+#define NVDISP_SOR_PROTO_DP_B               0x9U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3279,6 +3345,7 @@ struct nv_rs_kms_connector_info {{
     u8 display_type, connected, internal;
     u32 physical_location, or_type, or_protocol, or_location;
 }};
+#define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, hw_channels_ready;
@@ -3290,8 +3357,10 @@ struct nv_rs_kms_device {{
     u32 hdmi_pending_disable_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
+    u32 edp_dpy_mask;
     u32 hdmi_dpy_mask;
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
@@ -3424,6 +3493,8 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     assert(cmd != NV0073_CMD_SYSTEM_GET_SUPPORTED && cmd != NV0073_CMD_SYSTEM_GET_CONNECT_STATE);
     return 0U;
 }}
+
+{is_dp_sig_fn}
 
 {query_fn}
 
@@ -3704,9 +3775,10 @@ struct nv_rs_kms_device {{
     bool rm_open, hw_channels_ready, is_placeholder, removing;
     struct nv_rs_kms_gpu_caps caps;
 {CLOSE_CHANNEL_FIELDS}
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
+    u32 edp_dpy_mask;
     u64 dsc_teardown_gen;
     mutex_t conn_probe_lock;
     struct nv_rs_kms_retained_session *session_retention;
@@ -3865,7 +3937,7 @@ static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ retu
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
 }}
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool a) {{ (void)d; (void)h; (void)a; return 0; }}
+{KMS_HW_DETACH_HEAD_CORE_STUB}
 static u32 mock_free_client_st = 0U;
 static u32 mock_pause_free_client = 0U;
 static bool entered_retire_free = false;
@@ -4235,12 +4307,21 @@ int main(void) {{
             assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
             assert(pwr_set_calls == 4U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
 
-            /* Explicit DPMS on a DP sink is unsupported. */
+            /* DP sinks now route DPMS through kms_set_monitor_power_gsp() (DPCD 0x00600 D0/D3);
+             * verify success and error/rollback paths keep pending DSC cleanup intact. */
             live30->dp_dpy_mask = 0x0800U;
             live30->heads[0].hw_pending_cleanup_dpy_mask = 0x0800U;
             pwr_set_calls = 0U;
+            mock_dpms = 3;
+            mock_pwr_set_rc = -EOPNOTSUPP;
             assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EOPNOTSUPP);
-            assert(pwr_set_calls == 0U);
+            assert(mock_dpms == 3);
+            assert(pwr_set_calls == 1U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
+            assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
+            mock_pwr_set_rc = 0;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
+            assert(mock_dpms == 0);
+            assert(pwr_set_calls == 2U && pwr_set_last_dpy == 0x0800U && pwr_set_last_on);
             assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
             live30->dp_dpy_mask = 0U;
 
@@ -4343,8 +4424,12 @@ int main(void)
         needs_quiesce_fn = extract_function(
             source, "static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs)\n{"
         )
-        drain_fn = extract_function(source, "static void kms_dp_update_head_cleanup(") + "\n" + extract_function(
-            source, "static bool kms_dp_drain_head_pending_mask("
+        drain_fn = (
+            extract_function(source, "static void kms_dp_update_head_cleanup(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_dpy_owned_by_other_head(")
+            + "\n"
+            + extract_function(source, "static bool kms_dp_drain_head_pending_mask(")
         )
         rollback_fn = extract_function(source, "static void kms_dp_record_rollback_cleanup(")
         quiesce_enable_fn = extract_function(
@@ -4409,6 +4494,7 @@ typedef int32_t s32;
 static u32 warnings;
 #define pr_warn_ratelimited(...) ((void)warnings++)
 static int nv_rs_kms_lock;
+static int nv_rs_dp_sink_lock;
 #define mutex_lock(m) ((void)(m))
 #define mutex_unlock(m) ((void)(m))
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
@@ -4430,7 +4516,15 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_kms_memory {{
+    u64 handle_id;
+    u64 size;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u64 vram_offset;
+    u32 rm_ctxdma_handle;
+}};
+#include "nv_rs_surface_valid.h"
 {extract_block(source, "struct nv_rs_dp_dsc_plan {", "};")}
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -4439,7 +4533,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_head_state {{
     u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
-    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     int vblank_irq_slot;
@@ -4455,13 +4549,18 @@ struct nv_rs_kms_device {{
     bool dp_manual_enabled;
     int commit_lock; u32 h_client;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct {{
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u8 generic_page_kind, page_kind_generation, sector_layout;
+        bool is_gsp_rm;
+    }} caps;
     void __iomem *disp_bar0;
     bool notify_ready;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask, dsc_disconnected_mask;
+    u32 dp_link_down_mask;
     u32 hdmi_pending_disable_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -4484,6 +4583,8 @@ struct nv_rs_kms_mem_entry {{ u32 pad; struct nv_rs_kms_memory mem; u8 scanout_v
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
 static bool mock_core_room_ok = true;
+static u32 mock_core_room_fail_ge = 0U;
+static u32 sleep_restored_mask = 0U;
 static bool mock_idle_ok = true;
 static bool mock_link_train_ok = true;
 static bool check_detach, expected_addr, audio_preserved;
@@ -4573,6 +4674,8 @@ static bool nvdisp_pb_make_room(void *c, struct nv_rs_modeset_dma_buf *pb, u32 *
         win_room = n;
     if (!mock_make_room_ok || !(pb == win_pb_watch ? mock_win_room_ok : mock_core_room_ok))
         return false;
+    if (pb != win_pb_watch && mock_core_room_fail_ge != 0U && n >= mock_core_room_fail_ge)
+        return false;
     /* A smaller request does not take back what an earlier one of the same commit found free. */
     if (pb != win_pb_watch && core_room < n)
         core_room = n;
@@ -4617,14 +4720,7 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (v
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }}
-static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return 0; }}
-static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
-static void kms_hdmi_rollback_disable_locked(struct nv_rs_kms_device *d, u32 dpy, const char *r, int rc) {{ (void)d; (void)dpy; (void)r; (void)rc; }}
-static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) {{ (void)d; (void)skip; return true; }}
-static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz, bool *held) {{
-    (void)d; (void)dpy; (void)on; (void)hz; if (held) *held = false; return 0;
-}}
-static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
+{KMS_HDMI_COMMIT_NOOP_STUBS}
 {extract_function(source, "static u32 nvdisp_cursor_ctrl_disabled(")}
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *d, u32 h, s32 x, s32 y) {{ (void)d; (void)h; (void)x; (void)y; }}
 static int mock_rearm_vblank_rc = 0;
@@ -4670,11 +4766,16 @@ static int __attribute__((unused)) kms_set_monitor_power_gsp(struct nv_rs_kms_de
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     teardown_calls++;
     if (!mock_teardown_ok &&
-        ((dev->dsc_teardown_sink_mask | dev->dsc_teardown_fec_mask) & dpy_id) != 0U)
+        ((dev->dsc_teardown_sink_mask | dev->dsc_teardown_fec_mask |
+          dev->dsc_teardown_sleep_mask) & dpy_id) != 0U)
         return false;
+    if ((dev->dsc_teardown_sleep_mask & dpy_id) != 0U &&
+        (dev->dp_link_down_mask & dpy_id) != 0U)
+        sleep_restored_mask |= dpy_id;
     dev->dsc_teardown_sink_mask &= ~dpy_id;
     dev->dsc_teardown_fec_mask &= ~dpy_id;
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
+    dev->dsc_teardown_sleep_mask &= ~dpy_id;
     return true;
 }}
 static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 sor, u32 head,
@@ -4690,6 +4791,7 @@ static bool kms_train_dp_link_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 
     memset(out_plan, 0, sizeof(*out_plan));
     if (!mock_link_train_ok)
         return false;
+    dev->dp_link_down_mask &= ~dpy_id;
     if (mock_link_train_dsc) {{
         out_plan->dsc_enabled = 1U;
         out_plan->dsc_ctrl_val = 0xd5c0U;
@@ -4710,8 +4812,11 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static bool ca_use_rgb8(")}
 {extract_function(source, "static int kms_validate_output_bpc_locked(")}
 {kms_fail_macro(source)}
+{extract_function(source, "static inline bool kms_dp_link_down_test(")}
+{extract_function(source, "static inline void kms_dp_link_down_set(")}
 {extract_function(source, "static bool kms_dp_is_disconnected(")}
 {extract_function(source, "static void kms_dp_clear_disconnected(")}
+{extract_function(source, "static void kms_dp_mark_sleep_restore(")}
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
@@ -4839,8 +4944,14 @@ int main(void) {{
     dev.heads[0].hw_dsc_enabled = true;
     dev.heads[0].hw_dpy_id = 0x2000U;
     mock_teardown_ok = false;
+    u32 lw_before = latch_waits;
+    td_before = teardown_calls;
     c.head = 0U; c.enable = 0U;
     assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    assert(latch_waits == lw_before + 1U && teardown_calls == td_before + 1U);
+    /* A retry of the failed sink cleanup must not detach the head again. */
+    assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+    assert(latch_waits == lw_before + 1U && teardown_calls == td_before + 2U);
     mock_link_train_ok = true;
     mock_link_train_dsc = false;
     c.head = 0U; c.enable = 1U; c.dpy_id = 0x0800U; c.mode.pixel_clock_khz = 148500U;
@@ -4877,7 +4988,7 @@ int main(void) {{
         static const u32 win_class[] = {{ 0xc37eU, 0xc67eU, 0xc97eU, 0xca7eU }};
         /* offset 0 is a valid video memory address */
         struct nv_rs_kms_mem_entry fb_entry = {{
-            .mem = {{ .is_vidmem = 1U, .vram_offset = 0U, .rm_ctxdma_handle = 0x1234U }},
+            .mem = {{ .size = 1920ULL * 1080ULL * 4ULL, .is_vidmem = 1U, .vram_offset = 0U, .rm_ctxdma_handle = 0x1234U }},
             .scanout_vram_valid = 1U,
         }};
         struct nv_rs_kms_memory *fb = &fb_entry.mem;
@@ -4902,6 +5013,7 @@ int main(void) {{
                 c.primary_mem = shown ? fb : NULL;
                 c.fb_width = shown ? 1920U : 0U;
                 c.fb_height = shown ? 1080U : 0U;
+                c.fb_pitch = shown ? 1920U * 4U : 0U;
                 c.fb_format = !shown ? 0U : step == 1U ? 8U : 10U;
                 win_log_n = 0U;
                 trained = link_train_calls;
@@ -4938,13 +5050,14 @@ int main(void) {{
                 c.primary_mem = fb;
                 c.fb_width = 1920U;
                 c.fb_height = 1080U;
+                c.fb_pitch = 1920U * 4U;
                 fb_entry.scanout_vram_valid = 0U;
                 win_log_n = 0U;
                 assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EIO);
                 assert(win_log_n == 0U && kick_log_n == kicks && dev.core_put == core_put);
                 fb_entry.scanout_vram_valid = 1U;
                 c.primary_mem = NULL;
-                c.fb_width = c.fb_height = 0U;
+                c.fb_width = c.fb_height = c.fb_pitch = 0U;
             }}
             /* So does a disable and a modeset without a framebuffer: neither gives the window a surface. */
             c.enable = 0U;
@@ -4961,9 +5074,9 @@ int main(void) {{
                 armed_until = 0xffffffffU;
                 poll_sleeps = 0U;
                 dev.num_heads = 4U;
-                c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0 && poll_sleeps == 0U); /* a flip does not wait */
-                c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+                c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
                 win_log_n = 0U;
                 mock_win_room_ok = false;
                 assert(kms_commit_head(&dev, &c) == -EBUSY && win_log_n == 0U && poll_sleeps == 0U);
@@ -5007,7 +5120,7 @@ int main(void) {{
                 struct nv_rs_kms_head_state *hs = &dev.heads[0];
 
                 core_pb_watch = &dev.core_pb;
-                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0 && !hs->hw_win_off && !hs->hw_win_off_unconfirmed);
                 c.enable = 0U;
                 clear_logs();
@@ -5060,12 +5173,12 @@ int main(void) {{
             /* A modeset that detaches a DSC head first: with a surface the reserved space is enough for the window-off
              * and the flip, without one the window is not turned off twice. */
             for (step = 0; step < 2U; step++) {{
-                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+                c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
                 assert(kms_commit_head(&dev, &c) == 0);
                 dev.heads[0].hw_dsc_enabled = true;
                 dev.heads[0].hw_mode.hdisplay++;
                 if (step != 0U) {{
-                    c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+                    c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
                 }}
                 clear_logs();
                 assert(kms_commit_head(&dev, &c) == 0 && !dev.heads[0].hw_win_off_unconfirmed);
@@ -5083,7 +5196,7 @@ int main(void) {{
             /* After a mode of this driver its window shows our surface: the next mode set turns it off before the link
              * training, also when that fails. */
             memset(&dev.heads[0], 0, sizeof(dev.heads[0]));
-            c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_format = 10U;
+            c.enable = 1U; c.primary_mem = fb; c.fb_width = 1920U; c.fb_height = 1080U; c.fb_pitch = 1920U * 4U; c.fb_format = 10U;
             assert(kms_commit_head(&dev, &c) == 0);
             c.audio_eld_len = 20U;
             mock_link_train_ok = false;
@@ -5120,7 +5233,7 @@ int main(void) {{
                 assert(core_log[NVDISP_CORE_WIN_SET_CTRL_BASE / 4U].n == 0U);
             }}
             dev.ca_boot_dpy = 0U;
-            c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_format = 0U;
+            c.enable = 1U; c.primary_mem = NULL; c.fb_width = 0U; c.fb_height = 0U; c.fb_pitch = 0U; c.fb_format = 0U;
             armed_reg = NULL;
         }}
         /* a head without a window channel has nothing to turn off */
@@ -5339,13 +5452,62 @@ int main(void) {{
         }}
         core_pb_watch = NULL;
     }}
+    /* Ring-space failure (-EBUSY) after DP link training cleared dp_link_down_mask on a
+     * DPMS-OFF sink must re-arm dp_link_down_mask, restore sleep via rollback cleanup, and
+     * retain a retry obligation when teardown fails. */
+    {{
+        struct nv_rs_kms_head_commit c;
+
+        memset(&dev, 0, sizeof(dev));
+        dev.rm_disp_ready = true;
+        dev.connector_probe_ok = true;
+        dev.has_physical_connectors = true;
+        dev.hw_channels_ready = true;
+        dev.caps.core_channel_class = 0xc77dU;
+        dev.caps.window_channel_class = 0xc67eU;
+        dev.caps.max_sors = 4U;
+        dev.disp_bar0 = bar0;
+        dev.core_pb.cpu_va = &pb;
+        dev.dp_link_down_mask = 0x0800U;
+        memset(&c, 0, sizeof(c));
+        c.head = 0U;
+        c.enable = 1U;
+        c.dpy_id = 0x0800U;
+        c.connector_type = NV_RS_KMS_CONN_DP;
+        c.fb_format = 8U;
+        c.mode.pixel_clock_khz = 148500U;
+        c.mode.hdisplay = 1920U; c.mode.hsync_start = 2008U; c.mode.hsync_end = 2052U; c.mode.htotal = 2200U;
+        c.mode.vdisplay = 1080U; c.mode.vsync_start = 1084U; c.mode.vsync_end = 1089U; c.mode.vtotal = 1125U;
+        mock_make_room_ok = true;
+        mock_core_room_ok = true;
+        mock_link_train_ok = true;
+        mock_link_train_dsc = false;
+        mock_teardown_ok = true;
+        mock_core_room_fail_ge = 400U;
+        sleep_restored_mask = 0U;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+        assert((dev.dp_link_down_mask & 0x0800U) != 0U);
+        assert(sleep_restored_mask == 0x0800U);
+        assert(dev.dsc_teardown_sleep_mask == 0U && dev.heads[0].hw_pending_cleanup_dpy_mask == 0U);
+
+        /* Same abort when sleep restore fails: retains both sleep mask and head retry mask. */
+        mock_teardown_ok = false;
+        sleep_restored_mask = 0U;
+        assert(kms_hw_commit_head(&dev, &c, NULL, NULL) == -EBUSY);
+        assert((dev.dp_link_down_mask & 0x0800U) != 0U);
+        assert(sleep_restored_mask == 0U);
+        assert((dev.dsc_teardown_sleep_mask & 0x0800U) != 0U);
+        assert((dev.heads[0].hw_pending_cleanup_dpy_mask & 0x0800U) != 0U);
+        mock_teardown_ok = true;
+        mock_core_room_fail_ge = 0U;
+    }}
     return 0;
 }}
 """
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "commit_rebind_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,
@@ -5360,6 +5522,7 @@ int main(void) {{
                 "#define NV_KMS_H_DISP_COMMON ",
                 "#define NV0073_CMD_DP",
                 "#define NV0073_DP_",
+                "#define NV0073_DP2X_CMD_",
                 "#define NV_ERR_BUSY_RETRY",
                 "#define NV_ERR_TIMEOUT",
                 "#define NV_DPCD_REV",
@@ -5387,11 +5550,18 @@ int main(void) {{
             extract_function(source, "static void kms_dp_sink_make_fake("),
             extract_function(source, "static u32 kms_dp_sink_bump_obs_locked("),
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
+            extract_function(source, "static inline bool kms_dp_link_down_test("),
+            extract_function(source, "static bool kms_dp_sink_store_checked("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
             extract_function(source, "static void kms_hdmi_sink_load("),
+            extract_function(source, "static inline bool kms_dp_aux_is_ack("),
+            extract_function(source, "static inline bool kms_dp_aux_status_retryable("),
+            extract_function(source, "static u32 kms_dp_aux_xfer_once_gsp("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
+            extract_function(source, "static bool kms_dp_load_asleep_live_sink("),
+            extract_function(source, "static bool kms_dp_keep_live_caps_while_asleep("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_gsp("),
             extract_function(source, "static bool kms_dp2x_uhbr_has_rate("),
@@ -5432,6 +5602,9 @@ static struct mutex nv_rs_dp_sink_lock;
 #define NV_RS_KMS_CONN_HDMI  2U
 #define NV_RS_KMS_CONN_EDP   3U
 #define msleep(ms) ((void)(ms))
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define atomic_read(p) (*(p))
 #include "dp_sink_caps.h"
 #include "hdmi_sink_caps.h"
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
@@ -5448,12 +5621,21 @@ struct nv_rs_kms_mode_timings {{
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
+    u32 dp_link_down_mask;
+    int dp_unplug_seq[32];
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
+
+static bool kms_dp_edid_identity_matches_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                                const struct nv_rs_kms_dp_sink *prev,
+                                                struct nv_rs_kms_dp_sink *slot) {{
+    (void)dev; (void)dpy_id; (void)prev; (void)slot;
+    return true;
+}}
 
 static u32 mock_cap_rate = 4U; /* HBR3 */
 static u32 mock_sor_cap_rate[4] = {{ 0U, 0U, 0U, 0U }}; /* non-zero overrides mock_cap_rate per SOR */
@@ -7193,6 +7375,7 @@ int main(void) {{
         auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head_locked(")
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
+        win_commit_bytes_def = extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -7256,7 +7439,15 @@ struct nv_rs_kms_mode_timings {{
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
 }};
-struct nv_rs_kms_memory {{ u64 handle_id; u8 block_linear, is_vidmem; u64 vram_offset; u32 rm_ctxdma_handle; }};
+struct nv_rs_kms_memory {{
+    u64 handle_id;
+    u64 size;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks;
+    u64 vram_offset;
+    u32 rm_ctxdma_handle;
+}};
+#include "nv_rs_surface_valid.h"
 struct nv_rs_dp_dsc_plan {{ u32 dsc_enabled; }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define NV_RS_KMS_ELD_MAX_BYTES 96U
@@ -7264,7 +7455,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 struct nv_rs_kms_head_state {{
-    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
+    bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, hw_10bpc, crc_notifier_ready, hw_audio_active;
     u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u32 cursor_surface_handle, lut_seq;
@@ -7282,12 +7473,16 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct {{
+        u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
+        u8 generic_page_kind, page_kind_generation, sector_layout;
+        bool is_gsp_rm;
+    }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
-    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_disconnected_mask;
+    u32 dsc_teardown_sink_mask, dsc_teardown_fec_mask, dsc_teardown_fec_ready_mask, dsc_teardown_sleep_mask, dsc_disconnected_mask;
     u32 hdmi_pending_disable_mask;
     u64 dsc_teardown_gen;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
@@ -7425,16 +7620,8 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 fb) {{ (v
 static u32 kms_query_or_protocol_gsp(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u64 hz) {{
     (void)d; (void)dpy; (void)ct; (void)hz; return NVDISP_SOR_PROTO_DP_A;
 }}
-static inline int kms_fail_stub(int st) {{ return st; }}
-#define kms_fail(st, fmt, ...) kms_fail_stub((int)(st))
-static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return 0; }}
-static void kms_hdmi_unlock_aux(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
-static void kms_hdmi_rollback_disable_locked(struct nv_rs_kms_device *d, u32 dpy, const char *r, int rc) {{ (void)d; (void)dpy; (void)r; (void)rc; }}
-static bool kms_hdmi_drain_pending_disable(struct nv_rs_kms_device *d, u32 skip) {{ (void)d; (void)skip; return true; }}
-static int kms_enable_hdmi_gsp(struct nv_rs_kms_device *d, u32 dpy, bool on, u64 hz, bool *held) {{
-    (void)d; (void)dpy; (void)on; (void)hz; if (held) *held = false; return 0;
-}}
-static bool kms_train_hdmi_frl_gsp(struct nv_rs_kms_device *d, u32 dpy, u64 hz) {{ (void)d; (void)dpy; (void)hz; return true; }}
+{KMS_FAIL_NOOP_STUB}
+{KMS_HDMI_COMMIT_NOOP_STUBS}
 static void kms_hw_push_dsc_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_dp_dsc_plan *p) {{ (void)d; (void)hbase; (void)p; }}
 static void kms_hw_push_cursor_core(struct nv_rs_kms_device *d, u32 hbase, const struct nv_rs_kms_head_commit *c) {{
     (void)hbase;
@@ -7465,18 +7652,19 @@ static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 a, u32 b, u3
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ (void)d; return 0U; }}
 static bool kms_dp_is_disconnected(const struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; return false; }}
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (void)d; (void)dpy; }}
+{KMS_DP_SLEEP_RESTORE_STUBS}
 {extract_function(source, "static void kms_dp_update_head_cleanup(")}
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{
     (void)d; (void)hs; (void)skip; return true;
 }}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h, bool a) {{ (void)d; (void)h; (void)a; return 0; }}
-static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy, bool a) {{ (void)d; (void)h; (void)dpy; (void)a; return 0; }}
+{KMS_HW_DETACH_HEAD_CORE_STUB}
+{KMS_HW_QUIESCE_HEADS_FOR_ENABLE_STUB}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;
-{extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")}
+{win_commit_bytes_def}
 {extract_function(source, "static bool kms_hw_window_usable(")}
 {extract_function(source, "static void kms_hw_push_window_off(")}
 {extract_function(source, "static void kms_hw_kick_window_update(")}
@@ -7730,7 +7918,7 @@ int main(void) {{
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "cursor_off_owner_probe"
             subprocess.run(
-                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                [*cc_cmd(), "-std=c11", "-Wall", "-Werror", f"-I{MODESET_SOURCE.parent}", "-x", "c", "-", "-o", probe],
                 input=harness,
                 text=True,
                 check=True,

@@ -83,11 +83,10 @@ pub const PMC_BOOT_0: u32 = 0x0;
 /// `NV_PMC_BOOT_1`, read by `_nv031028rm` (`_nv053907rm` on BAR0 `0x4`).
 pub const PMC_BOOT_1: u32 = 0x4;
 
-/// Whether nvdriver mounts the `RI`-located InfoROM on this chip (`architecture` as in
-/// `GpuFacts::arch`, for example `0x110`). Stock has the same locator on GM107 to GV100; of the
-/// Maxwell chips only GM107 has a run (Tesla M10).
-pub const fn mounts_ri_inforom(architecture: u32, implementation: u32) -> bool {
-    matches!((architecture, implementation), (0x130, _) | (0x110, 7))
+/// Whether nvdriver mounts the `RI`-located InfoROM on this architecture (as in `GpuFacts::arch`, for
+/// example `0x110`). Stock has the same locator on GM107 to GV100; GV100 keeps its own scan here.
+pub const fn mounts_ri_inforom(architecture: u32) -> bool {
+    matches!(architecture, 0x110 | 0x120 | 0x130)
 }
 
 /// Stock's lost-GPU signal (`_nv049706rm`, osHandleGpuLost): `NV_PMC_BOOT_0` read now

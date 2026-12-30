@@ -19,6 +19,20 @@ RUN_TIMEOUT = 60
 TERM_GRACE = 2.0
 
 
+def worker_channels(source):
+    """Compile the same channel mapping and publication logic in both Rust fixtures."""
+    start = source.index("#[derive(Clone, Copy)]\n#[repr(u32)]\nenum HwmonChannel")
+    end = source.index("\n}", source.index("impl HwmonChannel", start)) + 2
+    return "#[allow(dead_code)]\n" + source[start:end].replace(
+        '#[cfg(not(nv_rs_edu_guest))]', '#[allow(dead_code)]'
+    )
+
+
+def rust_function(source, name):
+    start = source.index(f"fn {name}(")
+    return source[start:source.index("\n}", start) + 2]
+
+
 class _SigtermInterrupt(BaseException):
     def __init__(self, signum: int, frame: object) -> None:
         super().__init__(signum)

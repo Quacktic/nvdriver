@@ -28,6 +28,14 @@ fn main(){
 '''
 def sha(x):return hashlib.sha256(x).hexdigest()
 
+def parse_timing_samples(output, label):
+ samples=output.splitlines()
+ if len(samples)!=11:  # The harness omits the first of twelve batches.
+  raise ValueError(f'{label}: expected 11 timing rows, got {len(samples)}')
+ values=[float(sample) for sample in samples]
+ if any(not math.isfinite(value) or value<0 for value in values):
+  raise ValueError(f'{label}: timing values must be finite and nonnegative')
+ return values
 
 def parse_samples(output):
     samples = [float(value) for value in output.split()]
@@ -49,10 +57,7 @@ def main():
     row={}
     for name in (['baseline','candidate'] if i%2==0 else ['candidate','baseline']):
      output=subprocess.check_output([str(bins[name]),str(n)],text=True,timeout=BENCH_TIMEOUT)
-     try:
-      row[name]=parse_samples(output)
-     except ValueError as error:
-      p.error(f'{name} at occupancy {n}: {error}')
+     row[name]=parse_timing_samples(output,f'{name} occupied={n} pair {i+1}')
     pairs.append(row)
    summary={}
    for name in bins:

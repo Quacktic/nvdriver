@@ -11,6 +11,7 @@ from collections import Counter
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 import json
 import math
 import os
@@ -221,17 +222,21 @@ def metric_units(name):
     return "us", "lower"
 
 
+def order_statistics(ordered):
+    """Return both middle samples (identical for odd counts) and the nearest-rank p95."""
+    n = len(ordered)
+    rank = (95 * n + 99) // 100
+    return ordered[(n - 1) // 2], ordered[n // 2], ordered[rank - 1]
+
+
 def stats(values):
     if not values:
         return None
     ordered = sorted(number(value, "sample") for value in values)
-    rank = (95 * len(ordered) + 99) // 100
+    low, high, p95 = order_statistics(ordered)
     # Halving before adding also keeps the midpoint representable.
-    mid = len(ordered) // 2
-    center = ordered[mid]
-    if len(ordered) % 2 == 0:
-        center = ordered[mid - 1] + (ordered[mid] - ordered[mid - 1]) / 2
-    return {"median": center, "p95": ordered[rank - 1], "min": ordered[0], "max": ordered[-1]}
+    center = low + (high - low) / 2
+    return {"median": center, "p95": p95, "min": ordered[0], "max": ordered[-1]}
 
 
 def error(code, operation, source="probe"):
@@ -1467,6 +1472,14 @@ def comparison_context(a, b):
             "llm_mismatches": sorted(llm_workload_differences(a, b) & {"cuda", "vulkan"})}
 
 
+def comparison_stats(entry):
+    # Compare decimal samples exactly at inclusive cutoffs. The saved float
+    # midpoint of an even sample can already be on the wrong side of a tie.
+    ordered = sorted(Fraction(str(row["value"])) for row in entry["trials"] if "value" in row)
+    low, high, p95 = order_statistics(ordered)
+    return (low + high) / 2, p95
+
+
 def metric_comparison(a, b, min_effect, context=None):
     context = comparison_context(a, b) if context is None else context
     differing_llm = tuple(f"llm_{backend}_" for backend in context["llm_mismatches"])
@@ -1491,13 +1504,15 @@ def metric_comparison(a, b, min_effect, context=None):
             rows[name] = (None, "different workloads")
             continue
         aa, bb = left["stats"], right["stats"]
-        delta = bb["median"] - aa["median"]
-        spread = max(aa["p95"] - aa["median"], bb["p95"] - bb["median"])
+        median_a, p95_a = comparison_stats(left)
+        median_b, p95_b = comparison_stats(right)
+        delta = median_b - median_a
+        spread = max(p95_a - median_a, p95_b - median_b)
         ratio = bb["median"] / aa["median"]
         if name in failed_metrics or left["status"] != "ok" or right["status"] != "ok":
             verdict = "partial"
-        elif ((0.5 <= ratio <= 2 and abs(delta) <= spread) or
-              aa["median"] * (1 - min_effect / 100) <= bb["median"] <= aa["median"] * (1 + min_effect / 100)):
+        elif (100 * abs(delta) <= median_a * Fraction(str(min_effect)) or
+              (median_a / 2 <= median_b <= 2 * median_a and abs(delta) <= spread)):
             verdict = "within noise"
         elif name.endswith("_model_mib"):
             verdict = "buffer size differs"
@@ -1723,6 +1738,9 @@ def write_sharing_report(args):
         outputs.append(output / "field-report-benchmark.md")
     if {path.resolve() for path in sources} & {path.resolve() for path in outputs}:
         raise ValueError("--out-dir would overwrite an input capture")
+    for path in outputs:
+        if not path.is_symlink() and path.is_dir():
+            raise ValueError(f"report output is a directory: {path}")
     output.mkdir(parents=True, exist_ok=True)
     save_text(outputs[0], f"# Driver benchmark report\n\n{header}{comparison}")
     save_report(outputs[1], bundle)

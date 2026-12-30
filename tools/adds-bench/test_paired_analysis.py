@@ -26,7 +26,7 @@ class PairedRunTests(unittest.TestCase):
             i=int(p.parent.name);arm=p.name
             b={"pci_bdf":"0000:01:00.0","pci_driver":"nvidia" if arm=="stock" else "nvidia_rs"}
             m={"status":"validated","returncode":0,"binding_before":b,"binding_after":b,"pair_id":i,"arm":arm,
-               "mode":"stream","waiters":1,"pattern":"idle","rounds":10,"matched_config":{"clocks":"fixed","stock_version":"580.178.04"},
+               "mode":"stream","waiters":1,"pattern":"idle","rounds":self.entries[i]["rounds"],"matched_config":{"clocks":"fixed","stock_version":"580.178.04"},
                "kernel":"k","binary_sha256":"b","source_sha256":"s","runner_sha256":"r","shader_sha256":None,
                "gpu_bdf_uuid_name_driver_util_clocks_temp":self.observed.get(
                    (i, arm), self.stock_gpu if arm == "stock" else None
@@ -99,4 +99,10 @@ class PairedRunTests(unittest.TestCase):
         first[1] = "GPU-ffffffff-abcd-0000-cdef-0123456789ab"
         self.observed[0, "nvdriver"] = first
         with self.assertRaises(ValueError):
+            self.compare_runs()
+
+    def test_rejects_mixed_round_counts_across_pairs(self):
+        self.assertEqual(self.compare_runs()["pairs"], 8)
+        self.entries[-1]["rounds"] = 20
+        with self.assertRaisesRegex(ValueError, "unmatched configuration"):
             self.compare_runs()

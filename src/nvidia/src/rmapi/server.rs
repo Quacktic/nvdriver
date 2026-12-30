@@ -340,6 +340,10 @@ struct Client {
     share: ShareList,
     /// See [`Server::context_ready`].
     own_memory_last: u32,
+    /// Monotonic submission counter for [`Server::begin_context_ready`] on this client.
+    context_ready_next_gen: u64,
+    /// Highest generation published via [`Server::context_ready_at`] on this client.
+    context_ready_gen: u64,
     /// Sticky set of GPUs (`gpu_id != 0`) this client has touched via devices, allocations,
     /// DMA mappings, or GSP sessions (survives remote FREE and GPU teardown).
     gpus: [u32; MAX_CLIENT_GPUS],
@@ -1202,30 +1206,57 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         pi::pids_finish(params, count);
     }
 
-    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
-    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
-    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
-    pub fn context_ready(&mut self, client: u32, last: u32) {
+    /// Reserves a monotonic submission generation for a deferred [`Self::context_ready_at`]
+    /// publication on `client`, ordered against later synchronous and deferred enables.
+    pub fn begin_context_ready(&mut self, client: u32) -> u64 {
+        let Some(entry) = self
+            .client_slot(client)
+            .and_then(|slot| self.clients[slot].as_mut())
+        else {
+            return 0;
+        };
+        entry.context_ready_next_gen = entry.context_ready_next_gen.saturating_add(1);
+        entry.context_ready_next_gen
+    }
+
+    /// [`Self::context_ready`] for an enable submitted at `generation` (from
+    /// [`Self::begin_context_ready`]). Skips publication if a newer enable for this client has
+    /// already published its context boundary.
+    pub fn context_ready_at(&mut self, client: u32, last: u32, generation: u64) {
         if let Some(entry) = self
             .client_slot(client)
             .and_then(|slot| self.clients[slot].as_mut())
         {
+            if generation != 0 && generation < entry.context_ready_gen {
+                return;
+            }
+            if generation > entry.context_ready_gen {
+                entry.context_ready_gen = generation;
+            }
             entry.own_memory_last = last;
         }
+    }
+
+    /// libcuda has created a context: it ends with `gpu::CMD_PERF_SET_CUDA_LIMIT`. The memory objects of `client` up to
+    /// the handle `last` are libcuda's own. It counts its handles up, and shader local memory that grows keeps its handle.
+    /// shortcut: program memory from before a second context counts as libcuda's own; keep ranges when that matters.
+    pub fn context_ready(&mut self, client: u32, last: u32) {
+        let generation = self.begin_context_ready(client);
+        self.context_ready_at(client, last, generation);
     }
 
     /// Whether the memory `handle` of `client` belongs to the program and not to libcuda. False before the client's
     /// first [`Self::context_ready`].
     pub fn is_program_memory(&self, client: u32, handle: u32) -> bool {
         self.client_slot(client)
-            .and_then(|slot| self.clients[slot])
+            .and_then(|slot| self.clients[slot].as_ref())
             .is_some_and(|entry| entry.own_memory_last != 0 && handle > entry.own_memory_last)
     }
 
     /// Whether libcuda has created a context with `client` ([`Self::context_ready`]).
     pub fn has_cuda_context(&self, client: u32) -> bool {
         self.client_slot(client)
-            .and_then(|slot| self.clients[slot])
+            .and_then(|slot| self.clients[slot].as_ref())
             .is_some_and(|entry| entry.own_memory_last != 0)
     }
 
@@ -2331,6 +2362,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             generator: 0,
             share: ShareList::new(),
             own_memory_last: 0,
+            context_ready_next_gen: 0,
+            context_ready_gen: 0,
             gpus: [0; MAX_CLIENT_GPUS],
             gpus_overflow: false,
         });

@@ -116,8 +116,8 @@ void free_irq(unsigned int irq, void *dev_id);
 void enable_irq(unsigned int irq);
 void disable_irq(unsigned int irq);
 void disable_irq_nosync(unsigned int irq);
+bool synchronize_hardirq(unsigned int irq);
 void synchronize_irq(unsigned int irq);
-void synchronize_hardirq(unsigned int irq);
 #endif
 """
 
@@ -368,6 +368,7 @@ struct mock_irq_slot {
     void *cookie;
     int enabled;
     int sync_calls;
+    int hard_sync_calls;
 };
 
 static struct mock_irq_slot mock_irqs[NV_RS_IRQ_MAX_VECTORS];
@@ -399,6 +400,7 @@ int request_threaded_irq(unsigned int irq, irq_handler_t handler,
             mock_irqs[i].cookie = dev_id;
             mock_irqs[i].enabled = (irqflags & IRQF_NO_AUTOEN) ? 0 : 1;
             mock_irqs[i].sync_calls = 0;
+            mock_irqs[i].hard_sync_calls = 0;
             return 0;
         }
     }
@@ -409,6 +411,8 @@ void free_irq(unsigned int irq, void *dev_id)
 {
     struct mock_irq_slot *s = find_irq_slot(irq);
     assert(s && s->cookie == dev_id);
+    if (s->hard_sync_calls)
+        assert(s->sync_calls > 0);
     memset(s, 0, sizeof(*s));
 }
 
@@ -420,18 +424,26 @@ void enable_irq(unsigned int irq)
     mock_enable_irq_calls++;
 }
 
-void disable_irq(unsigned int irq)
+void disable_irq_nosync(unsigned int irq)
 {
     struct mock_irq_slot *s = find_irq_slot(irq);
     assert(s);
     assert(s->enabled > 0);
     s->enabled--;
+}
+
+void disable_irq(unsigned int irq)
+{
+    disable_irq_nosync(irq);
     mock_disable_irq_calls++;
 }
 
-void disable_irq_nosync(unsigned int irq)
+bool synchronize_hardirq(unsigned int irq)
 {
-    disable_irq(irq);
+    struct mock_irq_slot *s = find_irq_slot(irq);
+    assert(s);
+    s->hard_sync_calls++;
+    return true;
 }
 
 void synchronize_irq(unsigned int irq)
@@ -440,11 +452,6 @@ void synchronize_irq(unsigned int irq)
     assert(s);
     s->sync_calls++;
     mock_sync_irq_calls++;
-}
-
-void synchronize_hardirq(unsigned int irq)
-{
-    synchronize_irq(irq);
 }
 
 /* Logging capture */
@@ -684,6 +691,36 @@ static void test_accounting_arm_with_and_stats_dump(void)
     assert(mock_this_module.refcount == 0 && pci.refcount == 1);
 }
 
+static void test_lost_irq_sync_before_close(void)
+{
+    struct nv_rs_pci pci = { .pdev = { .msix_cap = 0x90 }, .refcount = 1 };
+    struct hal_ctx h = { 0 };
+    const struct nv_rs_irq_ops ops = {
+        .mask = hal_mask, .unmask = hal_unmask, .top = hal_top, .thread = hal_thread,
+    };
+    struct nv_rs_irq *owner = NULL;
+
+    mock_alloc_mode_allow = PCI_IRQ_MSIX;
+    assert(nv_rs_irq_register_cold_pci(&pci, 1, 2, true, true, &owner) == 0);
+    assert(nv_rs_irq_bind(owner, &ops, &h) == 0);
+    assert(nv_rs_irq_arm(owner) == 0);
+    int full_syncs = mock_sync_irq_calls;
+    int disables = mock_disable_irq_calls;
+
+    /* Only the hardirq path is drained here. The later close joins the threads. */
+    assert(nv_rs_irq_quiesce_hardirq_lost(owner) == 0);
+    for (unsigned int irq = 100; irq <= 101; irq++) {
+        struct mock_irq_slot *s = find_irq_slot(irq);
+        assert(s && s->enabled == 0 && s->hard_sync_calls == 1);
+        assert(s->sync_calls == 0);
+    }
+    assert(mock_sync_irq_calls == full_syncs && mock_disable_irq_calls == disables);
+    assert(nv_rs_irq_close_lost(owner) == 0);
+    assert(mock_sync_irq_calls >= full_syncs + 2 && mock_disable_irq_calls == disables);
+    assert_no_active_irqs();
+    assert(pci.refcount == 1);
+}
+
 static void test_arm_rollback_and_forced_unload_teardown(void)
 {
     struct nv_rs_pci pci = {
@@ -806,6 +843,7 @@ int main(void)
 {
     test_cold_capabilities_and_boot_timeout();
     test_accounting_arm_with_and_stats_dump();
+    test_lost_irq_sync_before_close();
     test_arm_rollback_and_forced_unload_teardown();
     assert_no_active_irqs();
     assert(mock_live_allocs == 0);

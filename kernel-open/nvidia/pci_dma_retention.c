@@ -63,16 +63,22 @@ int nvdriver_pci_drain_dma(struct pci_dev *pdev)
     pci_clear_master(pdev);
     if (nv_rs_pci_read_disabled_command(pdev, &command))
         return -EIO;
-    if (!pci_wait_for_pending_transaction(pdev))
+    if (!pci_wait_for_pending_transaction(pdev)) {
+        dev_warn(&pdev->dev, "DMA transactions still pending after bus mastering was cleared\n");
         return -ETIMEDOUT;
+    }
     if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;
     return 0;
 }
 
+static int nv_rs_pci_confirm_claim_idle(struct nv_rs_pci_claim *claim);
+
 void nvdriver_pci_reap_claim_dma(struct nv_rs_pci_claim *claim)
 {
+    if (!claim->dma || nv_rs_pci_confirm_claim_idle(claim))
+        return;
     nv_rs_dma_context_reap_abandoned(claim->dma);
     claim->dma = NULL;
 }

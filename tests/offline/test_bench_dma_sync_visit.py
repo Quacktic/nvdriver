@@ -4,6 +4,12 @@ import unittest
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_dma_sync_visit.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 class ReviewRegressionTests(unittest.TestCase):
+ def test_p99_uses_observed_batch_means(self):
+  for samples,expected in (([7],7),([100,1],100),(list(range(100,0,-1)),99)):
+   with self.subTest(sample_count=len(samples)):
+    summary=mod.summarize_side([{'baseline':samples}],'baseline')
+    self.assertEqual(summary['p99_batch_mean_ns'],expected)
+
  def test_process_medians(self):
   ps=[{'baseline':[1]*6+[100]*5,'candidate':[1]*11},{'baseline':[2]*6+[100]*5,'candidate':[2]*11},{'baseline':[1000]*11,'candidate':[1000]*11}]
   self.assertEqual(mod.summarize_side(ps,'baseline')['median_ns'],2)

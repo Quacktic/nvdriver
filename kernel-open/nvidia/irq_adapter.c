@@ -31,6 +31,7 @@ struct nv_rs_irq {
     void *context;
     unsigned int count, mode;
     bool armed, lines_enabled, mask_required, all_bank_fail_closed, intx_inhibited, pinned_module, closing;
+    bool bind_cleanup;
     struct nv_rs_irq_vector vectors[];
 };
 #ifndef NV_RS_IRQ_HOST_FIXTURE
@@ -288,6 +289,7 @@ int nv_rs_irq_register_cold_pci(struct nv_rs_pci *pci, unsigned int msi_config,
 }
 
 static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner);
+static int irq_fail_closed_disarm(struct nv_rs_irq *owner, int fail_error, int removed_error);
 
 int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, void *context)
 {
@@ -304,7 +306,13 @@ int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, voi
         error = -ENODEV;
     else {
         error = ops->mask(context);
-        if (!error) {
+        if (error == -ESTALE && ops->mask(context)) {
+            /* Keep the callback for verified cleanup under the transition lock. */
+            owner->ops = *ops;
+            owner->context = context;
+            owner->bind_cleanup = true;
+            error = irq_fail_closed_disarm(owner, error, -ENODEV);
+        } else if (!error) {
             owner->ops = *ops;
             owner->context = context;
             if (!owner->all_bank_fail_closed) {
@@ -420,7 +428,7 @@ int nv_rs_irq_arm_with(struct nv_rs_irq *owner, int (*bound)(void *),
     mutex_lock(&owner->transition);
     if (owner->closing) { error = -ENODEV; goto done; }
     if (owner->armed) { error = -EBUSY; goto done; }
-    if (!owner->context) { error = -EOPNOTSUPP; goto done; }
+    if (!owner->context || owner->bind_cleanup) { error = -EOPNOTSUPP; goto done; }
     if (nv_rs_pci_is_removed(owner->pci)) { error = -ENODEV; goto done; }
     if (owner->all_bank_fail_closed) { error = -EIO; goto done; }
     if (owner->mode != NV_RS_IRQ_INTX) {

@@ -83,16 +83,17 @@ class CaptureTests(unittest.TestCase):
                 capture.first_session_readback(full, trace)
 
         bad_sessions = (
-            (LOAD, UNLOAD, STATUS),
-            (LOAD, UNLOAD),
-            (LOAD, STATUS, STATUS, UNLOAD),
-            (LOAD, STATUS.replace("rm=0x0", "rm=0x65"), UNLOAD),
-            (LOAD, STATUS.replace("flcn=0x00", "flcn=0x04"), UNLOAD),
+            ((LOAD, UNLOAD, STATUS), "in that order"),
+            ((LOAD, UNLOAD), "in that order"),
+            ((LOAD, STATUS, STATUS, UNLOAD), "in that order"),
+            ((LOAD, STATUS.replace("rm=0x0", "rm=0x65"), UNLOAD), "invalid or unsuccessful"),
+            ((LOAD, STATUS.replace("flcn=0x00", "flcn=0x04"), UNLOAD), "invalid or unsuccessful"),
         )
-        for requests in bad_sessions:
-            with self.subTest(requests=requests), self.assertRaises(ValueError):
+        for requests, error in bad_sessions:
+            with self.subTest(requests=requests):
                 trace = session(*requests)
-                capture.first_session_readback(trace, trace)
+                with self.assertRaisesRegex(ValueError, error):
+                    capture.first_session_readback(trace, trace)
 
     def test_archive_digest_and_post_init_probe_record(self):
         first = session(LOAD, STATUS, UNLOAD)

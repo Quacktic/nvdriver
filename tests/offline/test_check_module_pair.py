@@ -64,15 +64,24 @@ class ProviderMetadataTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("as") and shutil.which("readelf"), "requires GNU as and readelf")
 class ModulePairTests(unittest.TestCase):
-    def check(self, consumer_src, provider_src, *more_providers):
+    def check(self, consumer_src, provider_src, *more_providers, compression=None):
         with tempfile.TemporaryDirectory() as tmp:
             objects = []
             sources = [("consumer", consumer_src), ("provider", provider_src)]
             sources += [(f"provider{i}", src) for i, src in enumerate(more_providers, 2)]
             for name, src in sources:
                 (Path(tmp) / f"{name}.s").write_text(src)
-                subprocess.run(["as", "-o", f"{tmp}/{name}.o", f"{tmp}/{name}.s"], check=True)
-                objects.append(f"{tmp}/{name}.o")
+                obj = Path(tmp) / f"{name}.o"
+                subprocess.run(["as", "-o", str(obj), f"{tmp}/{name}.s"], check=True)
+                if compression and name in compression:
+                    suffix = compression[name]
+                    tool = {"gz": "gzip", "xz": "xz", "zst": "zstd"}[suffix]
+                    if not shutil.which(tool):
+                        self.skipTest(f"requires {tool}")
+                    packed = obj.with_suffix(f".ko.{suffix}")
+                    packed.write_bytes(subprocess.check_output([tool, "-c", str(obj)], timeout=30))
+                    obj = packed
+                objects.append(str(obj))
             return subprocess.run([sys.executable, "-I", str(TOOL), *objects],
                                   capture_output=True, text=True, timeout=30)
 
@@ -80,6 +89,40 @@ class ModulePairTests(unittest.TestCase):
         result = self.check(consumer("nv_rs_modeset_op", "printk", crcs=[("nv_rs_modeset_op", 0x1234abcd)]),
                             provider(("nv_rs_modeset_op", 0x1234abcd)))
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_compressed_consumer_and_providers_check_the_same_crcs(self):
+        drm = consumer("nv_rs_modeset_op", "nv_rs_kms_get_ops_v2",
+                       crcs=[("nv_rs_modeset_op", 0x1234abcd), ("nv_rs_kms_get_ops_v2", 0x0badf00d)])
+        core = provider(("nv_rs_modeset_op", 0x1234abcd))
+        modeset = provider(("nv_rs_kms_get_ops_v2", 0x0badf00d))
+        stale = provider(("nv_rs_kms_get_ops_v2", 0x12345678))
+        for compression in (
+            {"consumer": "gz"},
+            {"provider2": "gz"},
+            {"provider": "xz", "provider2": "xz"},
+            {"consumer": "zst", "provider": "zst", "provider2": "zst"},
+        ):
+            with self.subTest(compression=compression):
+                matched = self.check(drm, core, modeset, compression=compression)
+                self.assertEqual(matched.returncode, 0, matched.stderr)
+                mismatch = self.check(drm, core, stale, compression=compression)
+                self.assertEqual(mismatch.returncode, 1, mismatch.stderr)
+                self.assertIn("nv_rs_kms_get_ops_v2: imported with CRC 0x0badf00d, exported with 0x12345678",
+                              mismatch.stderr)
+
+    @unittest.skipUnless(shutil.which("gzip"), "requires gzip")
+    def test_corrupt_compressed_module_is_a_read_error_on_either_side(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            good = Path(tmp) / "plain.ko"
+            bad = Path(tmp) / "broken.ko.gz"
+            subprocess.run(["as", "-o", str(good)], input=consumer("nv_rs_op"), text=True, check=True)
+            bad.write_bytes(b"bad gzip data")
+            for paths in ((bad, good), (good, bad)):
+                with self.subTest(paths=paths):
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), *map(str, paths)],
+                                            capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("cannot read the modules", result.stderr)
 
     def test_a_missing_export_is_refused(self):
         result = self.check(consumer("nv_rs_modeset_op", "nv_rs_modeset_interface"),

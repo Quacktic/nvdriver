@@ -549,8 +549,10 @@ impl OsMemory for KernelOs {
         }
     }
 
-    /// One zeroed kernel page per 4 KiB page. Big and huge granules and contiguous runs of
-    /// more than one page are NOT_SUPPORTED; past the node's page budget NO_MEMORY (0x51).
+    /// Zeroed kernel pages. On a 4 KiB kernel a GPU page up to 2 MiB comes as naturally aligned runs
+    /// of its size; elsewhere only the kernel's own page size. Any other GPU page, or a `count` that
+    /// is not a whole number of runs, is NOT_SUPPORTED; a zero count is INVALID_ARGUMENT; past the
+    /// node's page budget NO_MEMORY (0x51).
     /// On x86, cache type 1 (uncached) gets an uncached (`UC-`) kernel mapping
     /// (`nv_rs_sysmem_make_uncached`) and cache type 2 (write-combined) gets a write-combining
     /// (`WC`) kernel mapping (`nv_rs_sysmem_make_wc`) when PAT is active (falling back to `UC-`

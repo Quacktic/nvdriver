@@ -388,10 +388,12 @@ impl RpcHeader {
 /// Computes the 32-bit folded 64-bit XOR checksum used by `GSP_MSG_QUEUE_ELEMENT`.
 pub fn message_checksum(bytes: &[u8]) -> u32 {
     let mut acc = 0u64;
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    for chunk in chunks {
-        acc ^= u64::from_le_bytes(*chunk);
+    let mut off = 0usize;
+    while off + 8 <= bytes.len() {
+        acc ^= idx::u64(bytes, off);
+        off += 8;
     }
+    let rem = &bytes[off..];
     if !rem.is_empty() {
         let mut tail = 0u64;
         for (i, &b) in rem.iter().enumerate() {
@@ -465,7 +467,7 @@ pub fn unpack_message(frame: &[u8]) -> Result<(u32, RpcHeader, &[u8]), Error> {
     if message_checksum(&frame[0..total]) != 0 {
         return Err(Error::BadChecksum);
     }
-    let seq_num = u32::from_le_bytes([frame[0x24], frame[0x25], frame[0x26], frame[0x27]]);
+    let seq_num = idx::u32(frame, 0x24);
     Ok((
         seq_num,
         rpc,
@@ -519,9 +521,7 @@ impl GmcApiHeader {
         idx::put_u32(out, 0x04, self.size);
         idx::put_u64(out, 0x08, self.sequence);
         idx::put_u32(out, 0x10, self.param);
-        for b in &mut out[0x14..GMCAPI_HEADER_BYTES] {
-            *b = core::hint::black_box(0);
-        }
+        idx::zero(&mut out[0x14..GMCAPI_HEADER_BYTES]);
         Ok(())
     }
 
@@ -530,13 +530,10 @@ impl GmcApiHeader {
             return Err(Error::BufferTooSmall);
         }
         Ok(Self {
-            command: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            size: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            sequence: u64::from_le_bytes([
-                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
-                bytes[15],
-            ]),
-            param: u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]),
+            command: idx::u32(bytes, 0x00),
+            size: idx::u32(bytes, 0x04),
+            sequence: idx::u64(bytes, 0x08),
+            param: idx::u32(bytes, 0x10),
         })
     }
 }
@@ -609,16 +606,16 @@ pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeade
     if frame.len() < hdr_bytes + RPC_HEADER_BYTES {
         return Err(Error::BufferTooSmall);
     }
-    let magic = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let magic = idx::u32(frame, 0x00);
     if magic == MCTP_MAGIC_SEEN {
         return Err(Error::StaleMessage);
     }
     if magic != MCTP_MAGIC {
         return Err(Error::BadSignature);
     }
-    let mctp_payload_size = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
-    let mctp_hdr = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
-    let nvdm_hdr = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]);
+    let mctp_payload_size = idx::u32(frame, 0x04) as usize;
+    let mctp_hdr = idx::u32(frame, 0x08);
+    let nvdm_hdr = idx::u32(frame, 0x0c);
     if mctp_header_version(mctp_hdr) != MCTP_HEADER_VERSION_1 as u8 {
         return Err(Error::BadVersion);
     }
@@ -629,12 +626,7 @@ pub fn unpack_message_620(frame: &[u8], encrypted: bool) -> Result<(u8, RpcHeade
         return Err(Error::BadLength);
     }
     let nvdm_size_off = if encrypted { 0x20 } else { 0x10 };
-    let nvdm_size = u32::from_le_bytes([
-        frame[nvdm_size_off],
-        frame[nvdm_size_off + 1],
-        frame[nvdm_size_off + 2],
-        frame[nvdm_size_off + 3],
-    ]) as usize;
+    let nvdm_size = idx::u32(frame, nvdm_size_off) as usize;
     let rpc = RpcHeader::decode(&frame[hdr_bytes..])?;
     let rpc_len = rpc.length as usize;
     let rpc_max = if encrypted {
@@ -745,8 +737,7 @@ fn decode_header<'a, const N: usize>(
         return Err(Error::BufferTooSmall);
     }
     for (i, field) in fields.iter_mut().enumerate() {
-        let o = i * 4;
-        *field = u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
+        *field = idx::u32(bytes, i * 4);
     }
     let total = header_bytes
         .checked_add(fields[N - 1] as usize)
@@ -897,16 +888,14 @@ impl DupObjectPayload {
         if bytes.len() < DUP_OBJECT_PAYLOAD_BYTES {
             return Err(Error::BufferTooSmall);
         }
-        let rd =
-            |o: usize| u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]]);
         Ok(Self {
-            client: rd(0x00),
-            parent: rd(0x04),
-            object: rd(0x08),
-            client_src: rd(0x0c),
-            object_src: rd(0x10),
-            flags: rd(0x14),
-            status: rd(0x18),
+            client: idx::u32(bytes, 0x00),
+            parent: idx::u32(bytes, 0x04),
+            object: idx::u32(bytes, 0x08),
+            client_src: idx::u32(bytes, 0x0c),
+            object_src: idx::u32(bytes, 0x10),
+            flags: idx::u32(bytes, 0x14),
+            status: idx::u32(bytes, 0x18),
         })
     }
 }
@@ -1034,9 +1023,7 @@ impl AllocMemoryHeader {
             0x30
         };
         // PTE descriptor: idr=0 (& 0xfc), numPtes at +2 (u16).
-        let num_ptes = (page_addrs.len() as u16).to_le_bytes();
-        out[pte_desc + 2] = num_ptes[0];
-        out[pte_desc + 3] = num_ptes[1];
+        idx::put_u16(out, pte_desc + 2, page_addrs.len() as u16);
         for (i, &pa) in page_addrs.iter().enumerate() {
             idx::put_u64(out, hdr_bytes + i * 8, pa >> 12);
         }
@@ -1061,7 +1048,7 @@ impl AllocMemoryHeader {
             page_count: idx::u32(bytes, 0x28),
         };
         let pte_desc = if v30 { 0x38 } else { 0x30 };
-        let num_ptes = u16::from_le_bytes([bytes[pte_desc + 2], bytes[pte_desc + 3]]) as usize;
+        let num_ptes = idx::u16(bytes, pte_desc + 2) as usize;
         let total = hdr_bytes
             .checked_add(num_ptes.checked_mul(8).ok_or(Error::BadLength)?)
             .ok_or(Error::BadLength)?;
@@ -1288,9 +1275,7 @@ impl GspSetSystemInfo {
         out[0x68] = self.oor_arch;
         idx::put_u64(out, 0x70, self.cl_pdb_properties);
         idx::put_u32(out, 0x344, self.hypervisor_type);
-        let vcb = self.virtual_config_bits.to_le_bytes();
-        out[0x348] = vcb[0];
-        out[0x349] = vcb[1];
+        idx::put_u16(out, 0x348, self.virtual_config_bits);
         out[0x34a] = u8::from(self.is_passthru);
         idx::put_u64(out, 0x350, self.sys_timer_offset_ns);
         out[0x380] = u8::from(self.is_primary);
@@ -1322,7 +1307,7 @@ impl GspSetSystemInfo {
             oor_arch: bytes[0x68],
             cl_pdb_properties: idx::u64(bytes, 0x70),
             hypervisor_type: idx::u32(bytes, 0x344),
-            virtual_config_bits: u16::from_le_bytes([bytes[0x348], bytes[0x349]]),
+            virtual_config_bits: idx::u16(bytes, 0x348),
             is_passthru: bytes[0x34a] != 0,
             sys_timer_offset_ns: idx::u64(bytes, 0x350),
             is_primary: bytes[0x380] != 0,

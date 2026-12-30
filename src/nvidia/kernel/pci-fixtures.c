@@ -30,7 +30,7 @@ int main(void){
  nv_rs_pci_timer_irq_unlock(second_lease,second_flags);
  CHECK(!second_lease->timer_irq.held);
  nv_rs_pci_put(second_lease);
- CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==1);
+ CHECK(second.references==1&&!second.enables&&!second.region&&!second.mappings&&allocations==2);
  u64 mapped=1,physical=2,extent=3;
  CHECK(!nv_rs_pci_bar0_info(lease,&mapped,&physical,&extent));
  CHECK(mapped==(u64)(unsigned long)mmio&&physical==p.start&&extent==p.length);

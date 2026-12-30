@@ -61,6 +61,8 @@ pub struct OsEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Subdevice,
+    /// A subdevice whose nonstall dispatcher posts only OS event records.
+    SubdeviceOsNonstall,
     /// Another object that implements `INotifier` (a channel, an engine object).
     Notifier,
 }
@@ -371,7 +373,6 @@ impl<A: RmAlloc> Table<A> {
                 else {
                     return status::OBJECT_NOT_FOUND;
                 };
-                crate::le::idx::put_u64(params, 16, record.serial);
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
@@ -395,16 +396,25 @@ impl<A: RmAlloc> Table<A> {
         // registerEventNotification.
         let nonstall = notify_index & FLAG_NONSTALL_INTR != 0;
         if nonstall {
-            if kind != Source::Subdevice {
-                return status::INVALID_ARGUMENT;
-            }
-            if !nonstall_engine_exists(notify_index & NOTIFY_INDEX_MASK) {
+            let index = notify_index & NOTIFY_INDEX_MASK;
+            // stock divergence SD-239: OS-event-only nonstall dispatch on GP104.
+            let supported = match kind {
+                Source::Notifier => return status::INVALID_ARGUMENT,
+                Source::SubdeviceOsNonstall => {
+                    callback_fn == 0 && crate::gpu::gp104_nonstall::event_slot(index).is_some()
+                }
+                Source::Subdevice => nonstall_engine_exists(index),
+            };
+            if !supported {
                 return status::NOT_SUPPORTED;
             }
         }
         let Some(slot) = self.events.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
+        if request.class == CLASS_OS_EVENT {
+            crate::le::idx::put_u64(params, 16, record_serial);
+        }
         *slot = Some(Event {
             client: request.client,
             handle: request.handle,
@@ -674,5 +684,97 @@ mod tests {
         assert_eq!(table.purge_os_events(|r| r.serial == rec.serial), 1);
         assert_eq!(table.generation, gen_before + 1);
         assert_eq!(table.record_by_serial(0xc1d0_0001, rec.serial), None);
+    }
+
+    #[test]
+    fn os_only_nonstall_source_rejects_kernel_callbacks_and_unrouted_engines() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut record = [0u8; ESCAPE_BYTES];
+        put(&mut record, 0, 1);
+        put(&mut record, 8, 10);
+        table.alloc_os_event(1, &mut record).unwrap();
+        for (i, (source, class, notify, data, expected)) in [
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1u64,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::NOT_SUPPORTED,
+            ),
+            (
+                Source::Notifier,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::INVALID_ARGUMENT,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 27,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_OS_EVENT,
+                FLAG_NONSTALL_INTR | 23,
+                10,
+                status::OK,
+            ),
+            (
+                Source::SubdeviceOsNonstall,
+                CLASS_KERNEL_CALLBACK_EX,
+                23,
+                1,
+                status::OK,
+            ),
+            (
+                Source::Subdevice,
+                CLASS_KERNEL_CALLBACK,
+                FLAG_NONSTALL_INTR | 23,
+                1,
+                status::OK,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut params = [0u8; PARAMS];
+            put(&mut params, 4, 2);
+            put(&mut params, 12, notify);
+            crate::le::idx::put_u64(&mut params, 16, data);
+            let handle = 100 + i as u32;
+            let got = table.construct(
+                &mut Request {
+                    client: 1,
+                    handle,
+                    class,
+                    kernel: true,
+                    kernel_cb_ex: Some((1, 2)),
+                    params: &mut params,
+                },
+                &|_| Some((source, 0)),
+            );
+            assert_eq!(got, expected, "case {i}");
+            assert_eq!(table.event(1, handle).is_some(), expected == status::OK);
+            if expected != status::OK {
+                assert_eq!(crate::le::idx::u64(&params, 16), data, "case {i}");
+            }
+        }
     }
 }

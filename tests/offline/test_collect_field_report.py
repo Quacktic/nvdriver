@@ -270,6 +270,17 @@ class FieldReportCollectorTests(unittest.TestCase):
             {"status": "permission_denied", "lines": []},
         )
 
+    def test_dmesg_timeout_discards_partial_bytes_from_json(self) -> None:
+        timeout = subprocess.TimeoutExpired(
+            ["dmesg"], 5.0, output=b"nvidia_rs: partial line \xff", stderr=b"partial error"
+        )
+        runner = mock.Mock(side_effect=timeout)
+
+        excerpt = collector.collect_dmesg_excerpt(run_cmd=runner)
+
+        self.assertEqual(json.loads(json.dumps(excerpt)), {"status": "timeout", "lines": []})
+        runner.assert_called_once()
+
     def test_never_opens_dev_nvidia(self) -> None:
         real_open = builtins.open
         real_path_open = Path.open
@@ -667,6 +678,47 @@ class FieldReportCollectorTests(unittest.TestCase):
         report["loaded_modules"] = {"visibility": "visible", "modules": {}}
         self.assertIn("`nvidia_rs` not loaded", collector.format_markdown(report))
 
+    def test_report_distinguishes_missing_dmesg_from_permission_denied(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc_root = _make_fake_etc(root)
+            sys_root = _make_fake_sys(root)
+            for error, status in (
+                (FileNotFoundError("missing"), "dmesg_missing"),
+                (PermissionError("denied"), "permission_denied"),
+            ):
+                with self.subTest(status=status):
+                    runner = mock.Mock(side_effect=[
+                        subprocess.CompletedProcess(["git"], 128, stdout="", stderr=""),
+                        error,
+                    ])
+                    report = collector.collect_report(
+                        repo_root=root / "absent",
+                        kernel_release="6.99.0-target",
+                        kernel_output=root / "absent",
+                        sys_root=sys_root,
+                        firmware_root=root / "absent",
+                        etc_root=etc_root,
+                        usr_src_root=root / "absent",
+                        policy_roots=[("etc", etc_root)],
+                        lib_dirs=(),
+                        which=lambda _name: None,
+                        hostname="synthetic",
+                        include_dmesg=True,
+                        run_cmd=runner,
+                    )
+
+                    self.assertEqual(report["dmesg"], {"status": status, "lines": []})
+                    self.assertEqual(report["preflight"]["target_kernel"], "6.99.0-target")
+                    self.assertEqual(report["dkms"]["status"], "not_installed")
+                    markdown = collector.format_markdown(report)
+                    self.assertIn(f"No matching lines (status: `{status}`)", markdown)
+                    self.assertIn("target `6.99.0-target`", markdown)
+                    self.assertEqual(
+                        [invocation.args[0][0] for invocation in runner.call_args_list],
+                        ["git", "dmesg"],
+                    )
+
     def test_collect_dkms_status_and_source_trees(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1060,6 +1112,46 @@ class FieldReportCollectorTests(unittest.TestCase):
                     self.assertEqual(parsed["status"], "ok")
                     self.assertEqual(parsed["entries"], [expected_entry])
                     self.assertIsNotNone(parsed["mixed_install_warning"])
+
+    def test_collect_report_preserves_other_results_after_dkms_timeout(self) -> None:
+        dkms_cmd = ["/synthetic/dkms", "status", "-m", "nvdriver"]
+        log_line = "nvidia_rs: synthetic probe complete"
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "git":
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="")
+            if cmd == dkms_cmd:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            self.assertEqual(cmd, ["dmesg", "--notime"])
+            return subprocess.CompletedProcess(cmd, 0, stdout=log_line + "\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            missing = root / "missing"
+            etc_root = _make_fake_etc(root)
+            report = collector.collect_report(
+                repo_root=missing,
+                kernel_release="6.12.0-test",
+                kernel_output=missing,
+                sys_root=_make_fake_sys(root),
+                firmware_root=missing,
+                etc_root=etc_root,
+                usr_src_root=missing,
+                policy_roots=[("etc", etc_root)],
+                lib_dirs=(),
+                which=lambda name: dkms_cmd[0] if name == "dkms" else None,
+                include_dmesg=True,
+                redact=False,
+                hostname="synthetic-host",
+                run_cmd=fake_run,
+            )
+
+        self.assertEqual(report["dkms"]["status"], "timeout")
+        self.assertEqual(report["os"]["id"], "fedora")
+        self.assertEqual(report["dmesg"], {"status": "ok", "lines": [log_line]})
+        markdown = collector.format_markdown(report)
+        self.assertIn("`dkms`: status `timeout`", markdown)
+        self.assertIn(log_line, markdown)
 
     def test_dkms_redaction_and_markdown_rendering(self) -> None:
         with tempfile.TemporaryDirectory() as td:

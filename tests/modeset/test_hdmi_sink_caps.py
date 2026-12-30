@@ -13,7 +13,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "tests/vm") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests/vm"))
-from cc_helper import cc_cmd, run_probe  # noqa: E402
+from cc_helper import KMS_DP_SLEEP_RESTORE_STUBS, cc_cmd, run_probe  # noqa: E402
 
 MODESET_DIR = ROOT / "kernel-open/nvidia-modeset"
 MODESET_SOURCE = MODESET_DIR / "nvidia_rs_modeset.c"
@@ -435,7 +435,10 @@ int main(void)
     /* Validate modes against the HDMI 2.0 sink:
      * - 4K60 8bpc (594 MHz) passes.
      * - 4K60 10bpc (AR30 -> 742.5 MHz > 600 MHz, no FRL) downgrades cleanly to 8bpc!
-     * - 4K120 8bpc (1188 MHz) fails. */
+     * - 4K120 8bpc (1188 MHz) fails.
+     * - Stock 580.178.04 hdmiTmds10BpcMaxPClkMHz = 324 MHz on Ampere+ (C6..CC), 0 on C5/C3:
+     *   324 MHz AR30 stays 10bpc on Ampere+, 325 MHz AR30 downgrades to 8bpc on C6..CC,
+     *   Turing (C57D) / Volta (C37D) keep 10bpc at 325/400 MHz, and FRL (>600 MHz) stays 10bpc. */
     out_10bpc = true;
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
                                           &m_4k60, 0x34325241U /* AR24 */, &out_10bpc) == 0);
@@ -446,6 +449,80 @@ int main(void)
     assert(!out_10bpc); /* downgraded from 10bpc to 8bpc */
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
                                           &m_4k120, 0x34325241U, &out_10bpc) == -EINVAL);
+    {
+        static const u32 ampere_plus_cores[] = {
+            0xc67dU, 0xc77dU, 0xc97dU, 0xca7dU, 0xcb7dU, 0xcc7dU
+        };
+        static const u32 pre_ampere_cores[] = { 0xc37dU, 0xc57dU };
+        struct nv_rs_kms_mode_timings m_324 = { .pixel_clock_khz = 324000U, .hdisplay = 2560U, .vdisplay = 1440U };
+        struct nv_rs_kms_mode_timings m_325 = { .pixel_clock_khz = 325000U, .hdisplay = 2560U, .vdisplay = 1440U };
+        struct nv_rs_kms_mode_timings m_400 = { .pixel_clock_khz = 400000U, .hdisplay = 3440U, .vdisplay = 1440U };
+        u32 saved_class = dev.caps.core_channel_class;
+        size_t i;
+
+        for (i = 0; i < sizeof(ampere_plus_cores) / sizeof(ampere_plus_cores[0]); i++) {
+            u32 cls = ampere_plus_cores[i];
+            assert(kms_hdmi_tmds_10bpc_max_pclk_hz(cls) == 324000000ULL);
+            assert(kms_hdmi_tmds_10bpc_allowed(cls, 324000000ULL, 405000000ULL));
+            assert(!kms_hdmi_tmds_10bpc_allowed(cls, 324001000ULL, 405001250ULL));
+            assert(!kms_hdmi_tmds_10bpc_allowed(cls, 325000000ULL, 406250000ULL));
+            assert(!kms_hdmi_tmds_10bpc_allowed(cls, 480000000ULL, 600000000ULL));
+            assert(kms_hdmi_tmds_10bpc_allowed(cls, 481000000ULL, 601250000ULL)); /* FRL */
+
+            dev.caps.core_channel_class = cls;
+            out_10bpc = false;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_324, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(out_10bpc);
+            out_10bpc = true;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(!out_10bpc); /* >324 MHz TMDS 10bpc downgrades to 8bpc */
+            out_10bpc = true;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_325, 0x34325241U /* AR24 */, &out_10bpc) == 0);
+            assert(!out_10bpc); /* 8bpc untouched */
+        }
+        for (i = 0; i < sizeof(pre_ampere_cores) / sizeof(pre_ampere_cores[0]); i++) {
+            u32 cls = pre_ampere_cores[i];
+            assert(kms_hdmi_tmds_10bpc_max_pclk_hz(cls) == 0ULL);
+            assert(kms_hdmi_tmds_10bpc_allowed(cls, 400000000ULL, 500000000ULL));
+
+            dev.caps.core_channel_class = cls;
+            out_10bpc = false;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(out_10bpc);
+            out_10bpc = false;
+            assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                                  &m_400, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+            assert(out_10bpc);
+        }
+        /* Unprobed sink on Ampere+ still enforces the 324 MHz GPU core limit for 10bpc TMDS. */
+        dev.caps.core_channel_class = 0xc67dU;
+        out_10bpc = true;
+        assert(kms_validate_output_bpc_locked(&dev, 0x4000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                              &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+        assert(!out_10bpc);
+        /* HDMI 2.1 FRL sink: 4K60 10bpc (594 MHz -> 742.5 MHz FRL > 600 MHz) stays 10bpc,
+         * while 325 MHz 10bpc (406.25 MHz <= 600 MHz TMDS) still downgrades to 8bpc. */
+        write_cta_hf_vsdb(mock_edid + 128, 1U, 120U, 0x80U, 0x50U, true, 0x80U);
+        u32 gen_frl = kms_dp_sink_begin_obs(&dev, 0x2000U);
+        kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen_frl);
+        out_10bpc = false;
+        assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                              &m_4k60, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+        assert(out_10bpc);
+        out_10bpc = true;
+        assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                              &m_325, 0x30335241U /* AR30 */, &out_10bpc) == 0);
+        assert(!out_10bpc);
+        /* Restore HDMI 2.0 600 MHz EDID for subsequent tests. */
+        write_cta_hf_vsdb(mock_edid + 128, 1U, 120U, 0x80U, 0x00U, false, 0U);
+        u32 gen_restore = kms_dp_sink_begin_obs(&dev, 0x2000U);
+        kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen_restore);
+        dev.caps.core_channel_class = saved_class;
+    }
 
     /* kms_enable_hdmi_gsp(..., true, tmds_hz, &aux_held) revalidates against the current
      * sink snapshot, sends SET_HDMI_SINK_CAPS before SET_HDMI_ENABLE, and keeps AUX held until
@@ -716,7 +793,12 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define lockdep_assert_held(m) assert((m)->held)
 static struct mutex nv_rs_dp_sink_lock;
 struct nv_rs_modeset_dma_buf { void *cpu_va; };
-struct nv_rs_kms_memory { u64 handle_id, vram_offset; u8 block_linear, is_vidmem; u32 rm_ctxdma_handle; };
+struct nv_rs_kms_memory {
+    u64 handle_id, size, vram_offset;
+    u8 block_linear, is_vidmem, has_surface_params;
+    u32 surface_layout, log2_gobs_per_block_y, pitch_in_blocks, rm_ctxdma_handle;
+};
+#include "nv_rs_surface_valid.h"
 struct nv_rs_kms_mode_timings {
     u32 pixel_clock_khz, hdisplay, hsync_start, hsync_end, htotal;
     u32 vdisplay, vsync_start, vsync_end, vtotal, flags;
@@ -724,7 +806,7 @@ struct nv_rs_kms_mode_timings {
 struct nv_rs_dp_dsc_plan { u32 dsc_enabled, link_bw, lane_count; };
 struct nv_rs_kms_head_state {
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_win_off, hw_win_off_unconfirmed;
-    bool hw_dsc_enabled, hw_audio_active;
+    bool hw_dsc_enabled, hw_10bpc, hw_audio_active;
     u32 hw_dpy_id, hw_sor, hw_sor_proto, hw_fb_format, hw_cursor_w;
     u64 hw_cursor_handle_id;
     struct nv_rs_kms_mode_timings hw_mode;
@@ -755,6 +837,7 @@ struct nv_rs_kms_device {
         bool is_gsp_rm;
         u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors;
         u32 core_user_offset, win_user_offset[NV_RS_KMS_MAX_HEADS];
+        u8 generic_page_kind, page_kind_generation, sector_layout;
         void *os_device_ptr;
     } caps;
     void *disp_bar0;
@@ -852,6 +935,7 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u3
     return 0;
 }
 static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; }
+__KMS_DP_SLEEP_RESTORE_STUBS__
 static u32 kms_dp_pending_dsc_mask(struct nv_rs_kms_device *d) { (void)d; return 0U; }
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *d, u32 dpy) { (void)d; (void)dpy; return true; }
 static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 a, u32 c) { (void)hs; (void)a; (void)c; }
@@ -992,6 +1076,7 @@ int main(void)
     assert(ev_n >= 3U);
     assert(ev_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && ev_log[1].aux_held);
     assert(ev_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && ev_log[2].arg == 1U && ev_log[2].aux_held);
+    assert(fail_logs == 0U);
 
     /* B. Hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE: returns -EBUSY (retryable
      * by DRM), unlocks AUX, rolls back via SET_HDMI_ENABLE(0); if rollback fails,
@@ -999,6 +1084,7 @@ int main(void)
     dev.heads[0].hw_active = false;
     dev.heads[0].hw_dpy_id = 0U;
     ev_n = 0U; kickoff_calls = 0U;
+    fail_logs = 0U;
     mock_disable_rc = 0x56U;
     mock_bump_dev_on_enable = &dev;
     mock_bump_dpy_on_enable = 0x2000U;
@@ -1006,6 +1092,8 @@ int main(void)
     assert(!kms_dp_aux_mutex(&dev, 0x2000U)->held);
     assert(kickoff_calls == 0U && !dev.heads[0].hw_active);
     assert(dev.hdmi_pending_disable_mask == 0x2000U);
+    /* Logged: the stale enable, the RM refusal and the failed rollback. */
+    assert(fail_logs >= 3U);
     /* Head disable retries the pending rollback disable and returns -EBUSY while RM refuses. */
     {
         struct nv_rs_kms_head_commit off;
@@ -1137,7 +1225,13 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static int kms_hw_commit_head(",
             )
         ]
-        program = "\n\n".join([COMMIT_HARNESS_HEADER, *funcs, COMMIT_TEST_MAIN])
+        program = "\n\n".join(
+            [
+                COMMIT_HARNESS_HEADER.replace("__KMS_DP_SLEEP_RESTORE_STUBS__", KMS_DP_SLEEP_RESTORE_STUBS),
+                *funcs,
+                COMMIT_TEST_MAIN,
+            ]
+        )
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "hdmi_commit_probe"
             subprocess.run(

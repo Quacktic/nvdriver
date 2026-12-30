@@ -1705,7 +1705,7 @@ fn lookup_cold_irq_handle(pci: *mut c_void) -> (*mut c_void, u64) {
 
 /// Lockless BAR0 register accessor safe in hard-IRQ context (`nv_rs_pci_read32_irq` /
 /// `nv_rs_pci_write32_irq` never acquire the sleeping `p->access` mutex).
-struct IrqTopIo(*mut c_void);
+pub(crate) struct IrqTopIo(pub(crate) *mut c_void);
 
 impl RegisterIo for IrqTopIo {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {

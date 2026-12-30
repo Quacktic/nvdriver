@@ -7,6 +7,12 @@
 struct device;
 struct pci_dev;
 
+/* Quadro GV100 and Tesla V100 PCIe 16 GiB use the worker telemetry cache. */
+static inline bool nv_rs_hwmon_uses_worker_gv100(u16 vendor, u16 device)
+{
+    return vendor == 0x10de && (device == 0x1dba || device == 0x1db4);
+}
+
 /* Bitmask bits for nv_rs_hwmon_sample::valid_mask (must match gpu::hwmon_telemetry). */
 #define NV_RS_HWMON_VALID_TEMP      (1u << 0)
 #define NV_RS_HWMON_VALID_TEMP_MAX  (1u << 1)
@@ -101,6 +107,25 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
 
 /* The same for the core voltage, when the telemetry tick finds no valid reading. */
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
+
+/* Prepare/retire the PCIe GV100 worker's cache-only channels. Samples are visible
+ * after worker_ready. For each channel the worker reserves a one-shot acquisition
+ * ID (0 if retired) and records CLOCK_MONOTONIC time before reading. A new
+ * acquisition supersedes a pending one on the same channel. */
+void nv_rs_hwmon_worker_session_open(struct device *dev);
+void nv_rs_hwmon_worker_stop(struct device *dev);
+void nv_rs_hwmon_worker_ready(struct device *dev);
+/* Order matches HwmonChannel in pmu_bringup.rs. Values are degrees C for HBM
+ * and millidegrees C for die. */
+enum nv_rs_hwmon_worker_channel {
+    NV_RS_HWMON_WORKER_HBM,
+    NV_RS_HWMON_WORKER_DIE,
+    NV_RS_HWMON_WORKER_COUNT,
+};
+
+u64 nv_rs_hwmon_worker_begin(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel);
+void nv_rs_hwmon_worker_update(u32 gpu_id, enum nv_rs_hwmon_worker_channel channel,
+                               u64 acquisition, u64 acquired_ns, bool valid, s64 value);
 
 /* Update per-GPU live fan PWM (0..=255) and tachometer RPM; omitted bits clear stale readings. */
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm);

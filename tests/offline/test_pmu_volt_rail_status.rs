@@ -180,6 +180,8 @@ struct Reg {
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
     hbm_celsius: Cell<Option<u8>>,
+    hbm_reads: Cell<usize>,
+    hbm_delay_ns: Cell<u64>,
 }
 
 impl RegisterIo for Reg {
@@ -253,6 +255,8 @@ impl Default for Reg {
             p0_register_writes: Vec::new(),
             gpc_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
+            hbm_reads: Cell::new(0),
+            hbm_delay_ns: Cell::new(0),
         }
     }
 }
@@ -369,6 +373,8 @@ thread_local! {
     static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
     /// The last value that hwmon got: mask, pwm1, fan1_input.
     static HWMON_FAN: Cell<Option<(u32, u32, u32)>> = const { Cell::new(None) };
+    static HWMON_HBM_ACQUISITION: Cell<u64> = const { Cell::new(0) };
+    static HWMON_HBM: Cell<Option<(u32, u64, u64, Option<u8>)>> = const { Cell::new(None) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
     static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
     static ENERGY_MJ: Cell<u64> = const { Cell::new(0) };
@@ -485,6 +491,20 @@ thread_local! {
     /// What the group upload returns. With `None` it sends nothing.
     static POWER_ACCEPTED: Cell<Option<Option<(u32, u16, u32)>>> = const { Cell::new(None) };
     static POWER_BALANCE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn nv_rs_hwmon_worker_begin(_: u32, channel: HwmonChannel) -> u64 {
+    match channel {
+        HwmonChannel::Hbm => HWMON_HBM_ACQUISITION.get(),
+        HwmonChannel::Die => 0,
+    }
+}
+
+fn nv_rs_hwmon_worker_update(
+    gpu_id: u32, channel: HwmonChannel, id: u64, ns: u64, valid: bool, value: i64,
+) {
+    assert!(matches!(channel, HwmonChannel::Hbm));
+    HWMON_HBM.set(Some((gpu_id, id, ns, valid.then_some(value.try_into().unwrap()))));
 }
 
 fn nv_rs_v100_power_balance() -> bool {
@@ -667,14 +687,20 @@ mod rmapi_node {
     pub fn clear_gpu_vbios_power_limits(_: u32, _: [u32; 3], _: u32) {
         VBIOS_LIMIT_OPS.with(|v| v.borrow_mut().push(None));
     }
+    pub fn invalidate_voltage_for_hwmon(gpu_id: u32) {
+        crate::PROVENANCE_VOLTAGE_INVALIDATED.set(Some((
+            gpu_id, crate::PROVENANCE_PUBLISHED_VOLTAGE.get().is_some(),
+        )));
+    }
     pub fn update_live_telemetry(
         _: u32,
         _: u32,
         _: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
         _: Option<u32>,
-        _: Option<u32>,
+        confirmed_uv: Option<u32>,
         _: bool,
     ) {
+        crate::PROVENANCE_PUBLISHED_VOLTAGE.set(Some(confirmed_uv));
     }
 }
 
@@ -689,7 +715,9 @@ fn nv_rs_idle_pcie_gen() -> bool {
 }
 
 // These registers have no memory sensors; `gpu/hbm_temperature.rs` tests the reading.
-fn runtime_hbm_temperature(regs: &mut Reg) -> Option<u8> {
+fn runtime_hbm_temperature(regs: &mut Reg, _: u32) -> Option<u8> {
+    regs.hbm_reads.set(regs.hbm_reads.get() + 1);
+    clock::NS.set(clock::NS.get() + regs.hbm_delay_ns.get());
     regs.hbm_celsius.get()
 }
 
@@ -6010,6 +6038,7 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
 #[test]
 fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
     use nv_rs_core::gpu::thermal_power::{NvTemp, ThermalPowerLimit, ThermalPowerPolicy};
+    HWMON_HBM_ACQUISITION.set(1);
     runtime_case(750_000, |io| {
         let mut run = started(io, 750_000);
         let policy = ThermalPowerPolicy {
@@ -6023,14 +6052,40 @@ fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
         for _ in 0..5 { tick_once(io, &mut run); }
         let hot_ndiv = io.registers.gpc_ndiv();
         assert!(hot_ndiv < 172, "hot memory must lower GPC clock: {hot_ndiv}");
+        assert_eq!(HWMON_HBM.get().unwrap().3, Some(87));
         io.registers.hbm_celsius.set(None);
         for _ in 0..5 { tick_once(io, &mut run); }
         assert!(io.registers.gpc_ndiv() <= hot_ndiv, "missing temp must not raise clock");
+        assert_eq!(HWMON_HBM.get().unwrap().3, None);
         io.registers.hbm_celsius.set(Some(79));
         io.copy_out_power = vec![(0, 100_000)];
         seconds(io, &mut run, 10);
         assert_eq!(io.registers.gpc_ndiv(), 172);
+        assert_eq!(HWMON_HBM.get().unwrap().3, Some(79));
     });
+    HWMON_HBM_ACQUISITION.set(0);
+}
+
+#[test]
+fn hbm_hwmon_uses_one_existing_acquisition_and_keeps_zero() {
+    runtime_case(750_000, |io| {
+        let gpu_id = 0x300;
+        io.registers.hbm_delay_ns.set(500);
+        for (acquisition, sample) in [(0, Some(63)), (17, Some(0)), (18, None)] {
+            HWMON_HBM_ACQUISITION.set(acquisition);
+            HWMON_HBM.set(None);
+            io.registers.hbm_celsius.set(sample);
+            clock::NS.set(0);
+            let started = clock::NS.get();
+            let reads = io.registers.hbm_reads.get();
+            assert_eq!(runtime_hbm_temp_and_limit(io, gpu_id, 250_000, None, false), 250_000);
+            assert_eq!(io.registers.hbm_reads.get() - reads, 1);
+            assert_eq!(clock::NS.get() - started, 500);
+            let expected = (acquisition != 0).then_some((gpu_id, acquisition, started, sample));
+            assert_eq!(HWMON_HBM.get(), expected);
+        }
+    });
+    HWMON_HBM_ACQUISITION.set(0);
 }
 
 #[test]

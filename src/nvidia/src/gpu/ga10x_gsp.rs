@@ -10211,11 +10211,58 @@ mod tests {
         assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
     }
 
+    fn assert_rmapi_unlock_contract(rmapi: &str) -> &'static str {
+        const DIRECT: &str = "mutex_unlock(&nv_rs_rmapi_lock);";
+        let body = c_code(glue_fn(rmapi, "void nv_rs_rmapi_node_unlock(void)\n{"));
+        // Binding paths release the mutex directly until the node publishes snapshots.
+        if body.trim() == DIRECT {
+            return DIRECT;
+        }
+        let statements = body.lines().map(str::trim).filter(|line| !line.is_empty());
+        assert!(
+            statements.eq([
+                "#ifndef NV_RS_PCI_TEST_EDU",
+                "nv_rs_rmapi_commit_client_vram();",
+                "#endif",
+                DIRECT,
+            ]),
+            "RM node unlock must publish before releasing the mutex: {body}"
+        );
+        "nv_rs_rmapi_node_unlock();"
+    }
+
+    #[test]
+    fn rmapi_unlock_contract_requires_the_wrapper_for_publication() {
+        let unlock = assert_rmapi_unlock_contract(
+            "void nv_rs_rmapi_node_unlock(void)\n{
+             #ifndef NV_RS_PCI_TEST_EDU
+             nv_rs_rmapi_commit_client_vram();
+             #endif
+             mutex_unlock(&nv_rs_rmapi_lock);
+}\n",
+        );
+        assert_eq!(unlock, "nv_rs_rmapi_node_unlock();");
+    }
+
+    #[test]
+    #[should_panic(expected = "RM node unlock must publish before releasing the mutex")]
+    fn rmapi_unlock_contract_rejects_publication_after_unlock() {
+        assert_rmapi_unlock_contract(
+            "void nv_rs_rmapi_node_unlock(void)\n{
+             mutex_unlock(&nv_rs_rmapi_lock);
+             #ifndef NV_RS_PCI_TEST_EDU
+             nv_rs_rmapi_commit_client_vram();
+             #endif
+}\n",
+        );
+    }
+
     /// The raw BAR1 export wakes the GPU through the owner it admitted under the node lock, which
     /// the unbind waits for, so it cannot wake a GPU bound later on the same PCI function.
     #[test]
     fn raw_bar1_export_wakes_only_the_binding_it_admitted() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let unlock = assert_rmapi_unlock_contract(rmapi);
         let export = c_code(glue_fn(
             rmapi,
             "static noinline int nv_rs_rmapi_export_dmabuf(",
@@ -10230,9 +10277,12 @@ mod tests {
         assert_glue_order(
             raw,
             [
+                "nv_rs_rmapi_lock_acquire();",
                 "nv_rs_gpu_slot_is_live_gen((u32)gpu, context->generation)",
+                "pci_dev_get(pdev);",
+                "owner = nv_rs_rmapi_gpu_nodes[gpu].owner;",
                 "atomic_inc(&nv_rs_rmapi_gpu_nodes[gpu].runtime_start_users);",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                unlock,
                 "nv_rs_rmapi_owner_pm_hold(owner, &wake)",
                 "nv_rs_dmabuf_export_bar1(",
                 "nv_rs_rmapi_start_done(",
@@ -10311,12 +10361,17 @@ mod tests {
     #[test]
     fn kernel_open_and_close_stay_on_one_binding() {
         let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let unlock = assert_rmapi_unlock_contract(rmapi);
         let open = c_code(glue_fn(rmapi, "int nv_rs_rmapi_kernel_open_gpu("));
         assert_glue_order(
             &open,
             [
+                "nv_rs_rmapi_lock_acquire();",
+                "generation = nv_rs_rmapi_gpu_nodes[minor].generation;",
+                "owner = nv_rs_rmapi_gpu_nodes[minor].owner;",
                 "pci = nv_rs_gpu_owner_pci_get(owner);",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "atomic_inc(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users);",
+                unlock,
                 "nv_rs_pci_power_get(pci)",
                 "nv_rs_rmapi_node_is_same(node, owner, generation)",
                 "nv_rs_rmapi_gpu_open(",
@@ -10327,8 +10382,10 @@ mod tests {
         assert_glue_order(
             &close,
             [
-                "pci = nv_rs_gpu_owner_pci_get(",
-                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_rmapi_lock_acquire();",
+                "pci = nv_rs_gpu_owner_pci_get(nv_rs_rmapi_gpu_nodes[minor].owner);",
+                "nv_rs_rmapi_gpu_release(nv_rs_rmapi_state, (u32)minor);",
+                unlock,
                 "nv_rs_pci_power_put_autosuspend(pci);",
             ],
             0,

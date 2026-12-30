@@ -33,6 +33,7 @@ use crate::rmapi::backing_set::BackingSet;
 use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
+use core::sync::atomic::{fence, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 pub const CLASS_VIDEO: u32 = 0x40;
@@ -925,6 +926,173 @@ fn dma_base_key(base: u64) -> u32 {
     (base as u32) ^ ((base >> 32) as u32)
 }
 
+/// Visits complete free gaps of the client heap that intersect `window`.
+/// The occupied union is sorted and disjoint. Only relevant extents are walked.
+fn visit_client_gaps(
+    occupied: &[Extent],
+    region: Extent,
+    window: Extent,
+    mut visit: impl FnMut(u64, u64) -> bool,
+) -> bool {
+    let low = window.base.max(region.base);
+    let high = window.last.min(region.last);
+    if low > high {
+        return true;
+    }
+    let first = occupied.partition_point(|ext| ext.last < low);
+    let mut start = occupied[..first]
+        .last()
+        .map_or(region.base, |ext| region.base.max(ext.last + 1));
+    let limit = region.last + 1;
+    for ext in &occupied[first..] {
+        let end = ext.base.min(limit);
+        if end > low && start < end && !visit(start, end) {
+            return false;
+        }
+        if end > high || ext.last >= high {
+            return true;
+        }
+        start = ext.last + 1;
+    }
+    start >= limit || visit(start, limit)
+}
+
+/// Multiplicities of free gap lengths, sorted by length. Extent changes update
+/// only the gaps they touch. Equal lengths share one entry.
+struct ClientGaps<A: RmAlloc> {
+    region: Option<Extent>,
+    sizes: DynVec<(u64, usize), A>,
+    free: u64,
+    valid: bool,
+}
+
+impl<A: RmAlloc> ClientGaps<A> {
+    const fn new() -> Self {
+        Self {
+            region: None,
+            sizes: DynVec::new(),
+            free: 0,
+            valid: false,
+        }
+    }
+
+    fn adjust(&mut self, size: u64, add: bool) -> bool {
+        let pos = self.sizes.partition_point(|entry| entry.0 < size);
+        let existing = self.sizes.get_mut(pos).filter(|entry| entry.0 == size);
+        if add {
+            let Some(free) = self.free.checked_add(size) else {
+                return false;
+            };
+            if let Some(entry) = existing {
+                entry.1 += 1;
+            } else {
+                if !self.sizes.try_push((size, 1)) {
+                    return false;
+                }
+                let sizes = self.sizes.as_mut_slice();
+                crate::le::idx::copy_within(sizes, pos, sizes.len() - pos - 1, pos + 1);
+                sizes[pos] = (size, 1);
+            }
+            self.free = free;
+        } else {
+            let Some(entry) = existing else {
+                return false;
+            };
+            let Some(free) = self.free.checked_sub(size) else {
+                return false;
+            };
+            entry.1 -= 1;
+            if entry.1 == 0 {
+                let sizes = self.sizes.as_mut_slice();
+                crate::le::idx::copy_within(sizes, pos + 1, sizes.len() - pos - 1, pos);
+                self.sizes.pop();
+            }
+            self.free = free;
+        }
+        true
+    }
+
+    fn update(&mut self, occupied: &[Extent], ext: Extent, add: bool) {
+        if let Some(region) = self.region.filter(|_| self.valid) {
+            // An allocation can split a gap, and a free can join both adjacent gaps.
+            let window = Extent {
+                base: ext.base.saturating_sub(1),
+                last: ext.last.saturating_add(1),
+            };
+            self.valid = visit_client_gaps(occupied, region, window, |start, end| {
+                self.adjust(end - start, add)
+            });
+        }
+    }
+
+    fn rebuild(&mut self, occupied: &[Extent], region: Extent) -> bool {
+        self.region = Some(region);
+        self.sizes.clear();
+        self.free = 0;
+        self.valid = visit_client_gaps(occupied, region, region, |start, end| {
+            self.adjust(end - start, true)
+        });
+        self.valid
+    }
+
+    fn counts(&self) -> (u64, u64) {
+        (self.free, self.sizes.last().map_or(0, |entry| entry.0))
+    }
+
+    /// Subtracts the occupied parts of sorted, disjoint BAR1 pin ranges from
+    /// the base gaps. Whole unaffected gaps keep their original multiplicities.
+    fn with_pins(
+        &self,
+        occupied: &[Extent],
+        pins: &[Extent],
+        changed: &mut DynVec<u64, A>,
+    ) -> Option<(u64, u64)> {
+        let region = self.region?;
+        let mut free = self.free;
+        let mut largest = 0;
+        let mut previous_start = u64::MAX;
+        let mut previous_end = 0;
+        let mut cursor = 0;
+        changed.clear();
+        for &pin in pins {
+            if !visit_client_gaps(occupied, region, pin, |start, end| {
+                if start != previous_start {
+                    largest = largest.max(previous_end - cursor);
+                    previous_start = start;
+                    previous_end = end;
+                    cursor = start;
+                    if !changed.try_push(end - start) {
+                        return false;
+                    }
+                }
+                let start = start.max(pin.base);
+                let end = end.min(pin.last.saturating_add(1));
+                largest = largest.max(start - cursor);
+                let Some(remaining) = free.checked_sub(end - start) else {
+                    return false;
+                };
+                free = remaining;
+                cursor = end;
+                true
+            }) {
+                return None;
+            }
+        }
+        largest = largest.max(previous_end - cursor);
+        heapsort_by_key(changed.as_mut_slice(), |&size| size);
+        let mut remaining = changed.as_slice();
+        for &(size, count) in self.sizes.iter().rev() {
+            let start = remaining.partition_point(|&removed| removed < size);
+            if remaining.len() - start < count {
+                largest = largest.max(size);
+                break;
+            }
+            remaining = &remaining[..start];
+        }
+        Some((free, largest))
+    }
+}
+
 /// A GPU's sorted, disjoint occupied video extents and the alias information needed for incremental frees.
 /// The union describes physical occupancy. Each caller supplies its current heap bounds.
 struct VideoCache<A: RmAlloc> {
@@ -935,6 +1103,7 @@ struct VideoCache<A: RmAlloc> {
     aliases: DynVec<Extent, A>,
     aliases_len: usize,
     aliases_overflow: bool,
+    client_gaps: ClientGaps<A>,
 }
 
 impl<A: RmAlloc> VideoCache<A> {
@@ -947,6 +1116,7 @@ impl<A: RmAlloc> VideoCache<A> {
             aliases: DynVec::new(),
             aliases_len: 0,
             aliases_overflow: false,
+            client_gaps: ClientGaps::new(),
         }
     }
 
@@ -966,6 +1136,13 @@ impl<A: RmAlloc> VideoCache<A> {
         self.aliases_len += 1;
     }
 
+    fn update_client_gaps(&mut self, ext: Extent, add: bool) {
+        if self.valid {
+            self.client_gaps
+                .update(&self.extents.as_slice()[..self.len], ext, add);
+        }
+    }
+
     fn add_extent(&mut self, ext: Extent) {
         let cur_len = self.len;
         let pos = self
@@ -978,6 +1155,7 @@ impl<A: RmAlloc> VideoCache<A> {
                 return;
             }
         }
+        self.update_client_gaps(ext, false);
         let mut overlapped = false;
         video_cache_insert_extent(
             &mut self.extents,
@@ -986,6 +1164,7 @@ impl<A: RmAlloc> VideoCache<A> {
             &mut overlapped,
             ext,
         );
+        self.update_client_gaps(ext, true);
         if overlapped {
             self.aliases_overflow = true;
         }
@@ -1012,6 +1191,7 @@ impl<A: RmAlloc> VideoCache<A> {
                 return;
             }
         }
+        self.update_client_gaps(ext, false);
         video_cache_remove_extent(
             &mut self.extents,
             &mut self.len,
@@ -1019,9 +1199,11 @@ impl<A: RmAlloc> VideoCache<A> {
             false,
             ext,
         );
+        self.update_client_gaps(ext, true);
     }
 
     fn rebuild(&mut self, scratch: &mut [Extent], shared_scatter: bool) -> Result<(), NvStatus> {
+        self.client_gaps.valid = false;
         sort_extents_by_base(scratch);
         self.aliases_len = 0;
         self.aliases_overflow = shared_scatter;
@@ -1883,6 +2065,123 @@ pub fn heap_fit(
 pub struct VideoRegion {
     pub base: u64,
     pub last: u64,
+}
+
+/// Byte counts from the physical allocator's client extent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientVramBytes {
+    pub effective_total: u64,
+    pub heap_total: u64,
+    pub heap_free: u64,
+    pub largest_free: u64,
+}
+
+/// A stable publication from one binding, with an even, nonzero revision.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientVramSnapshot {
+    pub revision: u64,
+    pub bytes: ClientVramBytes,
+}
+
+// Shared across slots so a BDF returning on a different RM minor cannot
+// publish a revision used by its previous binding.
+static CLIENT_VRAM_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Atomic storage for a fixed device slot. The RM node serializes its writers;
+/// readers attempt one copy and return a gap if they overlap a publication.
+pub struct ClientVramPublication {
+    revision: AtomicU64,
+    generation: AtomicU64,
+    effective_total: AtomicU64,
+    heap_total: AtomicU64,
+    heap_free: AtomicU64,
+    largest_free: AtomicU64,
+}
+
+impl ClientVramPublication {
+    /// Constructs a publication with no saved snapshot.
+    pub const fn empty() -> Self {
+        Self {
+            revision: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            effective_total: AtomicU64::new(0),
+            heap_total: AtomicU64::new(0),
+            heap_free: AtomicU64::new(0),
+            largest_free: AtomicU64::new(0),
+        }
+    }
+
+    fn load_bytes(&self) -> ClientVramBytes {
+        ClientVramBytes {
+            effective_total: self.effective_total.load(Ordering::Relaxed),
+            heap_total: self.heap_total.load(Ordering::Relaxed),
+            heap_free: self.heap_free.load(Ordering::Relaxed),
+            largest_free: self.largest_free.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Requires the same external writer serialization for every call. A zero
+    /// generation or absent byte counts withdraws the snapshot.
+    pub fn commit(&self, generation: u64, bytes: Option<ClientVramBytes>) {
+        self.commit_with_clock(&CLIENT_VRAM_REVISION, generation, bytes);
+    }
+
+    fn commit_with_clock(
+        &self,
+        clock: &AtomicU64,
+        generation: u64,
+        bytes: Option<ClientVramBytes>,
+    ) {
+        let generation = if bytes.is_some() { generation } else { 0 };
+        if self.generation.load(Ordering::Relaxed) == generation
+            && (generation == 0 || bytes == Some(self.load_bytes()))
+        {
+            return;
+        }
+        let seq = self.revision.load(Ordering::Relaxed);
+        if seq == u64::MAX {
+            return;
+        }
+        // Exhaust a changed slot before any sequence can alias old reads.
+        let Ok(previous) = clock.try_update(Ordering::Relaxed, Ordering::Relaxed, |seq| {
+            seq.checked_add(2)
+        }) else {
+            self.revision.store(u64::MAX, Ordering::Relaxed);
+            return;
+        };
+        self.revision.store(seq + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        if let Some(bytes) = bytes {
+            self.effective_total
+                .store(bytes.effective_total, Ordering::Relaxed);
+            self.heap_total.store(bytes.heap_total, Ordering::Relaxed);
+            self.heap_free.store(bytes.heap_free, Ordering::Relaxed);
+            self.largest_free
+                .store(bytes.largest_free, Ordering::Relaxed);
+        }
+        self.generation.store(generation, Ordering::Relaxed);
+        self.revision.store(previous + 2, Ordering::Release);
+    }
+
+    pub fn read(&self, generation: u64) -> Option<ClientVramSnapshot> {
+        let revision = self.revision.load(Ordering::Acquire);
+        if revision == 0
+            || revision & 1 != 0
+            || generation == 0
+            || self.generation.load(Ordering::Relaxed) != generation
+        {
+            return None;
+        }
+        let bytes = self.load_bytes();
+        // If any field came from a later write, its release fence and this
+        // acquire fence order the final revision read after that writer's odd
+        // marker. An unchanged revision therefore validates the whole tuple.
+        fence(Ordering::Acquire);
+        (self.revision.load(Ordering::Relaxed) == revision)
+            .then_some(ClientVramSnapshot { revision, bytes })
+    }
 }
 
 /// What a video memory request was granted.
@@ -4370,6 +4669,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     scatter_id_scratch: DynVec<u32, A>,
     /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
     retired_pages: DynVec<(u32, u64), A>,
+    /// Scratch lengths of free gaps intersected by pins during a client snapshot.
+    client_changed_gaps: DynVec<u64, A>,
     /// Lazily built occupancy unions for GPUs queried during their current lifetime.
     video_caches: DynVec<VideoCache<A>, A>,
     /// Counts every change of any GPU's occupied video memory ([`Self::video_epoch`]).
@@ -4565,6 +4866,7 @@ impl<A: RmAlloc> Table<A> {
             sort_buf: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             retired_pages: DynVec::new(),
+            client_changed_gaps: DynVec::new(),
             video_caches: DynVec::new(),
             video_epoch: 0,
             virt_caches: [
@@ -4947,6 +5249,7 @@ impl<A: RmAlloc> Table<A> {
             }
             if self.video_caches.is_empty() {
                 self.video_caches.clear_and_free();
+                self.client_changed_gaps.clear_and_free();
             }
         }
     }
@@ -9419,6 +9722,54 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
+    /// Prepares byte counts at the writer's commit point. A cold cache, new
+    /// layout, or invalidated union is rebuilt from the owner ledgers here.
+    /// BAR1 translations are observed as pins without retrying any unmaps.
+    #[inline(never)]
+    pub fn client_vram_bytes(
+        &mut self,
+        engine: &dyn Engine,
+        gpu: u32,
+        effective_total: u64,
+        region: Extent,
+    ) -> Option<ClientVramBytes> {
+        let end = region.last.checked_add(1)?;
+        let heap_total = end.checked_sub(region.base)?;
+        if heap_total == 0 || heap_total > effective_total || self.video_held(gpu) {
+            return None;
+        }
+        let slot = self.ensure_video_cache(gpu).ok()?;
+        let cache = &mut self.video_caches[slot];
+        if (!cache.client_gaps.valid || cache.client_gaps.region != Some(region))
+            && !cache
+                .client_gaps
+                .rebuild(&cache.extents.as_slice()[..cache.len], region)
+        {
+            return None;
+        }
+        let (heap_free, largest_free) = if engine.has_bar1_pinned_vram(gpu) || self.has_pinned(gpu)
+        {
+            self.scratch.clear();
+            self.append_video_pins(engine, gpu).ok()?;
+            sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+            let len = merge_sorted_extents(self.scratch.as_mut_slice());
+            let cache = &self.video_caches[slot];
+            cache.client_gaps.with_pins(
+                cache.as_slice(),
+                &self.scratch.as_slice()[..len],
+                &mut self.client_changed_gaps,
+            )?
+        } else {
+            self.video_caches[slot].client_gaps.counts()
+        };
+        (largest_free <= heap_free && heap_free <= heap_total).then_some(ClientVramBytes {
+            effective_total,
+            heap_total,
+            heap_free,
+            largest_free,
+        })
+    }
+
     /// Like [`Self::video_heap_stats_with_base`], retrying pending dynamic BAR1 unmaps and
     /// accounting for any VRAM range still pinned by a live or quarantined dynamic BAR1
     /// hardware translation.
@@ -10167,7 +10518,7 @@ pub fn mem_mapper_owner_may_take(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
@@ -11429,7 +11780,12 @@ mod tests {
         );
     }
 
-    fn make_video_block(size: u64, physicality: u32, flags: u32, align: u64) -> [u8; PARAMS] {
+    pub(in crate::rmapi) fn make_video_block(
+        size: u64,
+        physicality: u32,
+        flags: u32,
+        align: u64,
+    ) -> [u8; PARAMS] {
         let mut block = [0u8; PARAMS];
         put(&mut block, 0, 0xc1d0_0001);
         put(&mut block, 8, flags);
@@ -13679,15 +14035,27 @@ mod tests {
     }
 
     fn video_object(gpu: u32, handle: u32, offset: u64, bytes: u64, scatter_id: u32) -> Object {
+        video_object_with_page(gpu, 1, handle, offset, bytes, scatter_id, PAGE_2M)
+    }
+
+    pub(in crate::rmapi) fn video_object_with_page(
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        offset: u64,
+        bytes: u64,
+        scatter_id: u32,
+        page: u64,
+    ) -> Object {
         Object {
-            client: 1,
+            client,
             handle,
             gpu,
             size: bytes,
             backing: Backing::Video {
                 offset,
                 bytes,
-                page: PAGE_2M,
+                page,
                 pte_kind: 0,
                 scatter_id,
             },
@@ -13836,6 +14204,61 @@ mod tests {
         fail::set(None);
         assert_eq!(table.find(new.client, new.handle), Some(new));
         assert_eq!(table.video_allocated_bytes(8), Ok(0x2000));
+    }
+
+    #[test]
+    fn client_vram_gap_allocation_failure_withdraws_the_snapshot() {
+        use crate::rmapi::{channel::NoEngine, slab::fail};
+
+        let mut table: Table = Table::new();
+        let region = Extent {
+            base: 0,
+            last: 0xffff,
+        };
+        let slot = ClientVramPublication::empty();
+        slot.commit(1, table.client_vram_bytes(&NoEngine, 7, 0x10000, region));
+        assert_eq!(slot.read(1).unwrap().bytes.heap_free, 0x10000);
+
+        // One gap splits into two distinct sizes. Exhaust the gap summary's
+        // growth while allowing the object and occupied cache to commit.
+        fail::set(Some(core::any::type_name::<(u64, usize)>()));
+        assert_eq!(table.insert(video_object(7, 1, 0x2000, 0x1000, 0)), Ok(()));
+        slot.commit(1, table.client_vram_bytes(&NoEngine, 7, 0x10000, region));
+        assert!(slot.read(1).is_none());
+        assert!(fail::hits() > 0);
+        fail::set(None);
+
+        slot.commit(1, table.client_vram_bytes(&NoEngine, 7, 0x10000, region));
+        let recovered = slot.read(1).unwrap().bytes;
+        assert_eq!(
+            (recovered.heap_free, recovered.largest_free),
+            (0xf000, 0xd000)
+        );
+    }
+
+    #[test]
+    fn client_vram_never_reuses_an_exhausted_revision() {
+        let slot = ClientVramPublication::empty();
+        let bytes = ClientVramBytes {
+            effective_total: 128,
+            heap_total: 64,
+            heap_free: 32,
+            largest_free: 16,
+        };
+        let clock = AtomicU64::new(u64::MAX - 7);
+        slot.commit_with_clock(&clock, 1, Some(bytes));
+        let old = slot.read(1).unwrap().revision;
+        slot.commit_with_clock(&clock, 0, None);
+        assert!(slot.read(1).is_none());
+
+        let moved = ClientVramPublication::empty();
+        moved.commit_with_clock(&clock, 2, Some(bytes));
+        let new = moved.read(2).unwrap().revision;
+        assert_eq!(new, u64::MAX - 1);
+        assert!(new > old);
+        moved.commit_with_clock(&clock, 3, Some(bytes));
+        assert!(moved.read(2).is_none());
+        assert!(moved.read(3).is_none());
     }
 
     #[test]

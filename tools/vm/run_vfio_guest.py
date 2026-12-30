@@ -15,7 +15,7 @@ Trust model: the checkout and its owner are trusted, as for any `sudo python3` r
 The guest and other local users are not: the checkout is exported read-only, every run writes only
 into its own fresh 0700 directory, and the generated init loads only the module copies this tool staged and hashed
 (a guest script may still name the live kernel-open/nvidia_rs.ko, which is digested before and after the run; the
-stock arm's drm.ko is read from the host /usr export and the helper modules are not hashed).
+stock arm's helper modules—including drm.ko when built as a module—are staged from the host and not hashed).
 Anything only a hostile owner of the checkout can do is out of scope.
 """
 from __future__ import annotations
@@ -75,13 +75,15 @@ KMODS_ORDER = [
     ("9p", "kernel/fs/9p/9p.ko", True),
 ]
 
-# Stock `nvidia.ko` (580.x) links against the kernel's ECDH helpers for its SPDM/confidential
-# computing code (`crypto_ecdh_shared_secret`, `ecc_*`). Distribution kernels such as Ubuntu's
-# build them as modules, so the stock arm stages them (when not built in) ahead of nvidia.ko.
+# Stock `nvidia.ko` (580.x+) links against the kernel's ECDH helpers for its SPDM/confidential
+# computing code (`crypto_ecdh_shared_secret`, `ecc_*`), and against `drm` (`drm_gem_object_free`).
+# Distribution kernels build them as (often compressed: `.ko.xz`/`.ko.zst`/`.ko.gz`) modules, so the
+# stock arm stages and decompresses them (when not built in) ahead of nvidia.ko.
 STOCK_KMODS = [
     ("ecc", "kernel/crypto/ecc.ko"),
     ("ecdh_generic", "kernel/crypto/ecdh_generic.ko"),
 ]
+STOCK_DRM_KMOD = ("drm", "kernel/drivers/gpu/drm/drm.ko")
 
 def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
     """Locate a host kernel module whether uncompressed (.ko) or compressed (.ko.zst/.xz/.gz)."""
@@ -1074,12 +1076,16 @@ def stage_busybox(fs: Path, src: Path | None = None) -> None:
             shutil.copy2(Path(os.path.realpath(real)), target)
 
 
-def stock_drm_preload_line(kver: str) -> str:
+def stock_drm_preload_line(kver: str, staged: bool = False) -> str:
     """The `insmod drm.ko` that must precede stock `nvidia.ko`.
 
     Best-effort on purpose: CONFIG_DRM is built in on PVE and several distro kernels, so
     `drm.ko` does not exist there, and a hard `insmod ... && \\` chain aborts the whole stock
-    arm before `nvidia.ko` is ever tried."""
+    arm before `nvidia.ko` is ever tried. When `drm.ko` (including compressed `.ko.xz`/`.ko.zst`/
+    `.ko.gz`) was staged into `/kmods/drm.ko`, load that decompressed copy instead of the raw
+    `/usr/lib/modules/.../drm.ko` path."""
+    if staged:
+        return "insmod /kmods/drm.ko 2>/dev/null || true"
     return f"insmod /usr/lib/modules/{kver}/kernel/drivers/gpu/drm/drm.ko 2>/dev/null || true"
 
 
@@ -2715,6 +2721,7 @@ def build_initramfs(
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
+    staged_drm = False
     if driver == "stock":
         for mod_name, rel in STOCK_KMODS:
             kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
@@ -2722,6 +2729,11 @@ def build_initramfs(
                 ko_name = f"{mod_name}.ko"
                 stage_host_kmod(kind, src, fs / "kmods" / ko_name)
                 staged_kmods.append(ko_name)
+        drm_name, drm_rel = STOCK_DRM_KMOD
+        kind, src = resolve_host_kmod_kind(kbase, drm_rel, builtin_lines)
+        if kind not in ("builtin", "missing") and src is not None:
+            stage_host_kmod(kind, src, fs / "kmods" / f"{drm_name}.ko")
+            staged_drm = True
     if stage_virtio:
         # --extra-blk: the guest needs virtio_blk (and its deps) before it can mount the disk.
         # Absent on kernels that build these in, which is why each is best-effort.
@@ -2748,7 +2760,7 @@ def build_initramfs(
         )
         load_block = f"""
 {stock_dir_init}
-{stock_drm_preload_line(kver)}
+{stock_drm_preload_line(kver, staged=staged_drm)}
 insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
 {uvm_load} && \\
 mark "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ mark "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}

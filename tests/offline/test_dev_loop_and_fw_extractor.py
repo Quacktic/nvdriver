@@ -1926,8 +1926,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
-                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS,
-                        *mod.GM107_GR_DESCRIPTORS):
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP104_NVENC_DESCRIPTORS,
+                        *mod.GP100_WPR_DESCRIPTORS, *mod.GM107_GR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):
@@ -1974,7 +1974,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
         self.assertEqual(len(mod.GP100_WPR_DESCRIPTORS), 16)
         self.assertEqual(len({address for address, _ in gp100}), len(gp100))
         self.assertEqual([address for address, bundle in gp104 if not bundle],
-                         list(mod.GP104_WPR_DESCRIPTORS))
+                         list(mod.GP104_WPR_DESCRIPTORS + mod.GP104_NVENC_DESCRIPTORS))
+        self.assertEqual(mod.GP104_NVENC_DESCRIPTORS, (0x114aca0, 0x114add8))
         self.assertTrue(all(bundle for _, bundle in gp10x))
 
     def test_legacy_family_check_mode_does_not_write_and_detects_staleness(self):

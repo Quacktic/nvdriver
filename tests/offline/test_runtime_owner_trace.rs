@@ -5,6 +5,7 @@ use crate as bar1_bringup;
 type NvStatus = u32;
 type Pci = *mut core::ffi::c_void;
 
+// SAFETY: The signatures match the synchronous C fixture and its worker excerpt.
 unsafe extern "C" {
     fn run_cases();
     fn nv_rs_runtime_park_wait(pci: Pci) -> i32;

@@ -113,6 +113,7 @@ def compare(entries, root, case):
                 require(gpu is not None and gpu[3]==m["matched_config"].get("stock_version"),
                         "stock driver version not observed")
             common={k:m[k] for k in ("kernel","binary_sha256","source_sha256","runner_sha256","shader_sha256","matched_config")}
+            common["rounds"]=m["rounds"]
             common["device"]={k:v for k,v in b.items() if k!="pci_driver"}
             if matched is None:
                 matched=common

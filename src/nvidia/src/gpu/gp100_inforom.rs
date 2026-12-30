@@ -686,6 +686,20 @@ pub fn read_object_into(
     read_object_in_area(&mut prom, base, size, tag, buf, None)
 }
 
+/// Reads one object from a caller-located and validated JFFS area without scanning the PROM
+/// window for another area.
+pub fn read_object_at_into(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    area: u32,
+    size: u32,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> Option<usize> {
+    let mut prom = Prom::new(rd32);
+    let (base, size) = prom.validate_area(area, size)?;
+    read_object_in_area(&mut prom, base, size, tag, buf, None)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PblBlocksAudit {
     Intact,
@@ -1130,6 +1144,20 @@ mod tests {
         assert!(ir.image_version_into(&mut image_version));
         assert_eq!(&image_version, b"T000.0000.00.01\0");
         assert_eq!(&ir.obd().unwrap()[79..86], b"900-TST");
+        let mut ecc = [0u8; 4096];
+        let ecc_len = read_object_at_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                im.bytes
+                    .get(at..at + 4)
+                    .map(|bytes| crate::le::u32(bytes, 0))
+            },
+            0x3_9600,
+            0x8000,
+            b"ECC",
+            &mut ecc,
+        );
+        assert!(ecc_len.is_some());
 
         let mut bad_magic = standard(0x3_9600);
         bad_magic.bytes[0x3_9600] = 0;

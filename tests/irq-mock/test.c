@@ -125,6 +125,16 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
 
  reset();
  assert(!nv_rs_irq_register_cold_pci(&pci, 1, 2, true, true, &irq));
+ c.mask_error = -ESTALE;
+ assert(nv_rs_irq_bind(irq, &ops, &c) == -ESTALE);
+ assert(irq->mask_required && nv_rs_irq_arm(irq) == -EOPNOTSUPP);
+ assert(nv_rs_irq_close(irq) == -EIO && requested_handlers == 2);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_close(irq) && pci.refs == 1);
+ tests++;
+
+ reset();
+ assert(!nv_rs_irq_register_cold_pci(&pci, 1, 2, true, true, &irq));
  c.mask_error = -EIO;
  assert(nv_rs_irq_bind(irq, &ops, &c) == -EIO);
  assert(nv_rs_irq_arm(irq) == -EOPNOTSUPP && enables == 0);
@@ -649,5 +659,5 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 47 ? 0 : 1;
+ return tests == 48 ? 0 : 1;
 }

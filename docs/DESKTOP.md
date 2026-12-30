@@ -3,6 +3,11 @@
 How to run the display stack on `nvidia_rs.ko`, and how to go back to the stock driver. Moved from the README.
 Install the driver first: [INSTALL.md](INSTALL.md).
 
+Seamless GPU reset and driver replacement while a desktop session keeps
+running are tracked in [#2273](https://github.com/nvdriver/nvdriver/issues/2273).
+The opt-in CUDA suspend and hibernation results in #2647 and #2663 do not
+validate either operation.
+
 ## Stage 1 and Stage 2
 
 - **Stage 1:** `nvidia_rs.ko` + modeset bridge + the stock `nvidia-modeset.ko`/`nvidia-drm.ko`.
@@ -43,6 +48,14 @@ Each build is checked against the stock symbol versions (`tools/check_modeset_sy
 `tools/check_uvm_symbol_conformance.py`). Without a target ABI the exact stock symbol/CRC check is skipped when the
 installed `nvidia.ko` is not the reference release (`580.178.04`); set `TARGET_STOCK_ABI=580|620|<release>` to make
 it mandatory ([docs/KERNEL_COMPAT.md](KERNEL_COMPAT.md)).
+
+## Missing render node with `modeset=0`
+
+Check PCI presence and driver binding separately from DRM registration. A
+missing render node or an `ENODEV` error does not by itself establish that the
+GPU disappeared. [#1744](https://github.com/nvdriver/nvdriver/issues/1744)
+describes that ambiguity in an earlier revision of #1023, not a hardware
+reproduction on `master`. The open PR records a fix for that case.
 
 ## SteamVR direct-mode troubleshooting
 

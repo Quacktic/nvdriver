@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 NVIDIA_INC = ROOT / "kernel-open" / "nvidia"
@@ -49,16 +49,19 @@ struct device {
     bool iommu_mapped;
 };
 struct pci_dev { struct device dev; bool disconnected; int puts, disables, regions, iounmaps; };
-static int fixture_pci_claim_refs, dma_free_calls, kfree_calls;
+static int fixture_pci_claim_refs, dma_free_calls, kfree_calls, dev_warn_calls;
+static bool mock_is_pcie = true;
+static int mock_wait_pending = 1;
+static u16 mock_devsta = 0;
 static inline const struct dma_map_ops *get_dma_ops(struct device *d) { return d->dma_ops; }
 static inline const struct iommu_domain *iommu_get_domain_for_dev(struct device *d) { return d->dma_domain; }
 static inline bool device_iommu_mapped(struct device *d) { return d->iommu_mapped; }
 static inline bool pci_dev_is_disconnected(const struct pci_dev *p) { return p->disconnected; }
-static inline bool pci_is_pcie(struct pci_dev *p) { (void)p; return true; }
+static inline bool pci_is_pcie(struct pci_dev *p) { (void)p; return mock_is_pcie; }
 static inline void pci_clear_master(struct pci_dev *p) { (void)p; }
 static inline int pci_read_config_word(struct pci_dev *p, int w, u16 *v) { (void)p; (void)w; *v = 0; return 0; }
-static inline int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return 1; }
-static inline int pcie_capability_read_word(struct pci_dev *p, int w, u16 *v) { (void)p; (void)w; *v = 0; return 0; }
+static inline int pci_wait_for_pending_transaction(struct pci_dev *p) { (void)p; return mock_wait_pending; }
+static inline int pcie_capability_read_word(struct pci_dev *p, int w, u16 *v) { (void)p; (void)w; *v = mock_devsta; return 0; }
 static inline void pci_iounmap(struct pci_dev *p, void __iomem *a) { (void)a; p->iounmaps++; }
 static inline void iounmap(void __iomem *a) { (void)a; }
 static inline void pci_disable_device(struct pci_dev *p) { p->disables++; }
@@ -68,7 +71,7 @@ static inline void dma_free_coherent(struct device *d, size_t s, void *c, dma_ad
 { (void)d; (void)s; (void)c; (void)a; dma_free_calls++; }
 static inline void kfree(const void *p) { kfree_calls++; free((void *)p); }
 #define dev_info(d, ...) do { (void)(d); } while (0)
-#define dev_warn(d, ...) do { (void)(d); } while (0)
+#define dev_warn(d, ...) do { (void)(d); ++dev_warn_calls; } while (0)
 #include "pci_dma_retention.c"
 
 static struct nv_rs_pci_claim *make_claim(struct pci_dev *pdev, bool with_dma)
@@ -142,6 +145,20 @@ int main(void)
     nvdriver_pci_release_claim(make_claim(&pdev, true));
     assert(fixture_pci_claim_refs == 0 && !retained_claims && dma_free_calls == 4 &&
            nvdriver_pci_dma_reserved_count() == 0 && pdev.puts == 5);
+
+    /* 8. nvdriver_pci_drain_dma reports -ETIMEDOUT via dev_warn and checks non-PCIe / TRPND. */
+    assert(nvdriver_pci_drain_dma(&pdev) == 0);
+    mock_is_pcie = false;
+    assert(nvdriver_pci_drain_dma(&pdev) == -ENODEV);
+    mock_is_pcie = true;
+    int warns_before = dev_warn_calls;
+    mock_wait_pending = 0;
+    assert(nvdriver_pci_drain_dma(&pdev) == -ETIMEDOUT);
+    assert(dev_warn_calls == warns_before + 1);
+    mock_wait_pending = 1;
+    mock_devsta = PCI_EXP_DEVSTA_TRPND;
+    assert(nvdriver_pci_drain_dma(&pdev) == -EIO);
+    mock_devsta = 0;
     return 0;
 }
 """

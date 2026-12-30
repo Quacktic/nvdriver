@@ -2324,6 +2324,54 @@ class StockLoadBlockTests(unittest.TestCase):
         # A hard `insmod ... &&` chain aborts the arm where CONFIG_DRM is built in (PVE).
         self.assertNotIn("&&", line)
 
+    def test_staged_drm_preload_uses_kmods_and_is_best_effort(self) -> None:
+        line = vfio.stock_drm_preload_line("7.2.15+kali-amd64", staged=True)
+        self.assertEqual(line, "insmod /kmods/drm.ko 2>/dev/null || true")
+        self.assertNotIn("&&", line)
+
+    def test_build_initramfs_stages_compressed_drm_for_stock_only(self) -> None:
+        import lzma
+
+        payload = b"\x7fELFfake-drm-module-payload"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            drm_xz = root / "drm.ko.xz"
+            drm_xz.write_bytes(lzma.compress(payload))
+            stock = {"source": "default", "dir": "d", "modules": {"nvidia.ko": "x"}, "uvm_loaded": True, "version": "620.70.06"}
+
+            def fake_resolve(kbase: Path, rel: str, builtin_lines=None):
+                if rel == "kernel/drivers/gpu/drm/drm.ko":
+                    return ("xz", drm_xz)
+                return ("builtin", None)
+
+            out_stock = root / "stock_run"
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "stage_stock_modules", lambda *a, **k: stock), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", side_effect=fake_resolve):
+                vfio.build_initramfs("true", "", "stock", out_stock, out_stock / "i.gz", out_stock / "vmlinuz")
+
+            staged_drm = out_stock / "root/kmods/drm.ko"
+            self.assertTrue(staged_drm.is_file())
+            self.assertEqual(staged_drm.read_bytes(), payload)
+            init_text = (out_stock / "root/init").read_text()
+            self.assertIn("insmod /kmods/drm.ko 2>/dev/null || true", init_text)
+            self.assertNotIn("\ninsmod /kmods/drm.ko\n", init_text)
+
+            # Rust arm must not stage stock drm.ko.
+            out_rust = root / "rust_run"
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile"), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "stage_guest_kernel"), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", side_effect=fake_resolve):
+                vfio.build_initramfs("true", "", "rust", out_rust, out_rust / "i.gz", out_rust / "vmlinuz", rust_ko=ko)
+            self.assertFalse((out_rust / "root/kmods/drm.ko").exists())
+
 
 class StageBusyboxTests(unittest.TestCase):
     """A dynamically linked busybox must bring its interpreter and libraries.

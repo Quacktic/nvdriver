@@ -14,13 +14,14 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ga10x_events::{fast_post_nonstall, post, rd, wr, wr_rc, MSI_REARM, SLOT_FIFO};
 use crate::ga10x_gsp::{self, EINVAL, ENODEV};
-use crate::irq::{IrqCallbacks, HANDLED, NONE, WAKE_THREAD};
+use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, NONE, WAKE_THREAD};
 use crate::rmapi_engine::EngineArchMode;
 use nv_rs_core::fifo::load::INTERRUPT as PFIFO_INTR_0;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
 use nv_rs_core::gpu::gv100_irq_service::{PFIFO_INTR_0_CHANNEL_INTR, PMC_BIT_PFIFO};
 use nv_rs_core::gpu::intr_routing::{pci_present_mask, rate_tick, Routing};
 use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+use nv_rs_core::gpu::{gp104_nonstall, gv100::nonstall};
 
 unsafe extern "C" {
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, ctx: *mut c_void) -> i32;
@@ -30,6 +31,9 @@ unsafe extern "C" {
         bound: unsafe extern "C" fn(*mut c_void) -> i32,
         unmask: unsafe extern "C" fn(*mut c_void) -> i32,
     ) -> i32;
+    fn nv_rs_irq_mode(irq: *const c_void) -> u32;
+    fn nv_rs_pci_fifo_irq_lock(pci: *mut c_void) -> usize;
+    fn nv_rs_pci_fifo_irq_unlock(pci: *mut c_void, flags: usize);
     fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_ga10x_events_enabled() -> bool;
     fn nv_rs_gp100_events() -> u32;
@@ -108,6 +112,9 @@ pub(crate) fn chip(arch: EngineArchMode) -> Option<&'static Chip> {
 /// The events of one GPU.
 struct HostEvents {
     chip: &'static Chip,
+    p4: Option<gp104_nonstall::Sources>,
+    p4_mask_attempted: AtomicBool,
+    p4_mask_dirty: AtomicBool,
     pci: AtomicPtr<c_void>,
     owner: *mut c_void,
     /// nvdriver's own callbacks and their context (`live_pci_irq` on); `inner_ctx` null = ours alone.
@@ -146,6 +153,9 @@ unsafe impl Sync for Table {}
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY: core::cell::UnsafeCell<HostEvents> = core::cell::UnsafeCell::new(HostEvents {
     chip: &GV100,
+    p4: None,
+    p4_mask_attempted: AtomicBool::new(false),
+    p4_mask_dirty: AtomicBool::new(false),
     pci: AtomicPtr::new(core::ptr::null_mut()),
     owner: core::ptr::null_mut(),
     inner: None,
@@ -172,11 +182,159 @@ static ENTRIES: Table = Table([EMPTY; MAX_ENTRIES]);
 const PMC_INTR_NONSTALL: u32 = 0x104;
 const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
+const PMC_INTR_EN_NONSTALL: u32 = 0x144;
+const ESTALE: i32 = -116;
+const SLOT_NVDEC0: usize = 13;
+const SLOT_NVENC0: usize = 21;
+const SLOT_SEC2: usize = 27;
 /// More interrupts than this in a row, within a second, that leave PFIFO pending mask it until an owner reopen (stock
 /// divergence SD-221).
 const FIFO_LEFT_LIMIT: u32 = 10_000;
 
+struct FifoIrqGuard {
+    pci: *mut c_void,
+    flags: usize,
+}
+
+impl FifoIrqGuard {
+    fn acquire(pci: *mut c_void) -> Self {
+        // SAFETY: `pci` is the live adapter token of this bound IRQ owner.
+        let flags = unsafe { nv_rs_pci_fifo_irq_lock(pci) };
+        Self { pci, flags }
+    }
+}
+
+impl Drop for FifoIrqGuard {
+    fn drop(&mut self) {
+        // SAFETY: matches the lock in `acquire` on the same live token.
+        unsafe { nv_rs_pci_fifo_irq_unlock(self.pci, self.flags) };
+    }
+}
+
+/// Rejects PRI fault words on every register sample taken by `gp104_nonstall`.
+struct P4IrqTopIo(*mut c_void);
+
+impl nv_rs_core::gpu::registers::RegisterIo for P4IrqTopIo {
+    fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+        let value = crate::rmapi_engine::IrqTopIo(self.0).read32(offset)?;
+        if is_pri_fault_word(value) {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        Ok(value)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+        crate::rmapi_engine::IrqTopIo(self.0).write32(offset, value)
+    }
+}
+
+fn translate_p4_events(p4_events: u32) -> u32 {
+    let mut out = p4_events & 0x1f;
+    for (from, to) in [
+        (11, SLOT_FIFO),
+        (12, SLOT_NVENC0),
+        (13, SLOT_NVENC0 + 1),
+        (14, SLOT_SEC2),
+        (15, SLOT_NVDEC0),
+    ] {
+        if p4_events & (1 << from) != 0 {
+            out |= 1 << to;
+        }
+    }
+    out
+}
+
+fn mask_p4_checked(pci: *mut c_void) -> Result<bool, ()> {
+    use nv_rs_core::gpu::registers::RegisterIo;
+    let _guard = FifoIrqGuard::acquire(pci);
+    let mut io = P4IrqTopIo(pci);
+    nonstall::set_enabled(&mut io, true, false).map_err(|_| ())?;
+    io.read32(PMC_INTR_EN_NONSTALL)
+        .map(|enabled| enabled == 0)
+        .map_err(|_| ())
+}
+
 impl HostEvents {
+    fn is_msi(&self) -> bool {
+        // SAFETY: `owner` is set before bind and stays live until owner close.
+        unsafe { nv_rs_irq_mode(self.owner) == MSI }
+    }
+
+    fn rearm(&self) {
+        if self.p4.is_none() || self.is_msi() {
+            wr(self.pci.load(Ordering::Relaxed), MSI_REARM, 0);
+        }
+    }
+
+    fn top_p4(&self) -> (bool, bool) {
+        let pci = self.pci.load(Ordering::Relaxed);
+        let Some(sources) = &self.p4 else {
+            return (false, false);
+        };
+        let mut events = 0;
+        let mut io = P4IrqTopIo(pci);
+        match gp104_nonstall::pending(&mut io, sources) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return (false, false),
+        }
+        let status = gp104_nonstall::service(&mut io, sources, &mut events);
+        let ok = matches!(status, Ok(nv_rs_abi::NvStatus::OK));
+        let events = translate_p4_events(events);
+        if events != 0 {
+            let rem = fast_post_nonstall(self.gpu.load(Ordering::Acquire), events);
+            if rem != events {
+                self.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if rem != 0 {
+                self.pending.fetch_or(rem, Ordering::AcqRel);
+            }
+            return (true, ok);
+        }
+        (ok, ok || status.is_err())
+    }
+
+    fn mask_p4_hw(&self) -> i32 {
+        self.on.store(false, Ordering::Release);
+        let pci = self.pci.load(Ordering::Relaxed);
+        self.p4_mask_attempted.store(true, Ordering::Release);
+        self.p4_mask_dirty.store(true, Ordering::Release);
+        match mask_p4_checked(pci) {
+            // ESTALE makes the adapter fail closed instead of remaining armed with `on` false.
+            Err(()) | Ok(false) => ESTALE,
+            Ok(true) => {
+                self.p4_mask_dirty.store(false, Ordering::Release);
+                0
+            }
+        }
+    }
+
+    fn unmask_p4_hw(&self) -> i32 {
+        let pci = self.pci.load(Ordering::Relaxed);
+        let rc = {
+            let _guard = FifoIrqGuard::acquire(pci);
+            let mut io = P4IrqTopIo(pci);
+            self.on.store(true, Ordering::Release);
+            let mut rc = if self.is_msi() {
+                wr_rc(pci, MSI_REARM, 0)
+            } else {
+                0
+            };
+            if rc == 0 && nonstall::set_enabled(&mut io, true, true).is_err() {
+                rc = ENODEV;
+            }
+            if rc != 0 {
+                self.on.store(false, Ordering::Release);
+            }
+            rc
+        };
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if rc == 0 && self.pending.load(Ordering::Relaxed) != 0 {
+            // SAFETY: this only schedules the deferred event worker.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+        rc
+    }
+
     /// The PMC non-stall bits: GR and the copy engines (LCE) from `NV_PTOP_DEVICE_INFO`, which does not list PFIFO.
     fn ptop(&mut self) {
         let pci = self.pci.load(Ordering::Relaxed);
@@ -380,6 +538,9 @@ fn note_ptop_error(pci: *mut c_void, gpu: u32, error: u32) {
 unsafe extern "C" fn mask(ctx: *mut c_void) -> i32 {
     // SAFETY: `ctx` is the static `HostEvents` bound with these callbacks.
     let e = unsafe { &*ctx.cast::<HostEvents>() };
+    if e.p4.is_some() {
+        return e.mask_p4_hw();
+    }
     let rc = match e.inner {
         // SAFETY: the stall context stays live for the binding.
         Some(inner) => unsafe { (inner.mask)(e.inner_ctx) },
@@ -417,6 +578,9 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
     // SAFETY: the owner is bound with a static `HostEvents`. The chained stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<HostEvents>();
+        if e.p4.is_some() {
+            return e.unmask_p4_hw();
+        }
         let mut rc = match e.inner {
             Some(_) if !owner_arm && e.inner_is_live_irq => {
                 crate::rmapi_engine::live_irq_unmask_under_top_lock(e.inner_ctx)
@@ -439,6 +603,20 @@ unsafe extern "C" fn top(ctx: *mut c_void, vector: u32) -> u32 {
     // SAFETY: bound with a static `HostEvents`, whose stall context stays live for the binding.
     unsafe {
         let e = &*ctx.cast::<HostEvents>();
+        if e.p4.is_some() {
+            let (handled, rearm) = e.top_p4();
+            if rearm {
+                e.rearm();
+            }
+            if !handled {
+                return NONE;
+            }
+            return if e.pending.load(Ordering::Acquire) != 0 {
+                WAKE_THREAD
+            } else {
+                HANDLED
+            };
+        }
         let Some(inner) = e.inner else {
             if !e.top() {
                 return NONE;
@@ -522,12 +700,46 @@ fn entry(chip: &'static Chip, pci: *mut c_void, gpu: u32) -> Option<&'static mut
     let cell = find(pci).or_else(|| find(core::ptr::null_mut()))?;
     // SAFETY: the caller holds `EventsLock`, which serializes bind, close and reuse of the entries.
     let e = unsafe { &mut *cell.get() };
+    if e.p4.is_some() {
+        return None;
+    }
     e.chip = chip;
     e.pci.store(pci, Ordering::Release);
     e.gpu.store(gpu, Ordering::Release);
     e.generation.fetch_add(1, Ordering::AcqRel);
     e.ptop();
     Some(e)
+}
+
+/// Reserves a fresh slot for GP104 without probing the V100 PTOP register table.
+/// Caller holds `EventsLock`.
+fn p4_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut HostEvents> {
+    if ENTRIES.0.iter().any(|cell| {
+        // SAFETY: `EventsLock` serializes slot reuse; `pci` is atomic for IRQ readers.
+        unsafe { (*cell.get()).pci.load(Ordering::Acquire) == pci }
+    }) {
+        return None;
+    }
+    for cell in ENTRIES.0.iter() {
+        // SAFETY: caller holds `EventsLock`, which serializes slot reuse.
+        let e = unsafe { &mut *cell.get() };
+        if e.pci
+            .compare_exchange(
+                core::ptr::null_mut(),
+                pci,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            e.chip = &GV100;
+            e.gpu.store(gpu, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
+            e.mask.store(u32::MAX, Ordering::Release);
+            return Some(e);
+        }
+    }
+    None
 }
 
 /// The IRQ owner `owner` was closed: its handlers are freed, so nothing reaches the entries bound to it any more,
@@ -542,6 +754,7 @@ pub(crate) fn owner_closed(owner: *mut c_void) {
     // that began before the close completes under `EventsLock` and the close then clears it,
     // so the freed slot never keeps an old activation's word for a later GPU bind.
     let mut notes = [(0u32, 0u64, 0u64, 0u64); MAX_ENTRIES];
+    let mut dirty_p4 = [core::ptr::null_mut::<c_void>(); MAX_ENTRIES];
     let mut noted = 0usize;
     {
         let _lock = EventsLock::acquire();
@@ -551,6 +764,9 @@ pub(crate) fn owner_closed(owner: *mut c_void) {
             let pci = e.pci.load(Ordering::Acquire);
             if e.owner != owner || pci.is_null() {
                 continue;
+            }
+            if e.p4_mask_dirty.swap(false, Ordering::AcqRel) {
+                dirty_p4[noted] = pci;
             }
             e.on.store(false, Ordering::Release);
             e.generation.fetch_add(1, Ordering::AcqRel);
@@ -562,6 +778,8 @@ pub(crate) fn owner_closed(owner: *mut c_void) {
                 e.busy.load(Ordering::Relaxed),
             );
             noted += 1;
+            e.p4 = None;
+            e.p4_mask_attempted.store(false, Ordering::Release);
             e.owner = core::ptr::null_mut();
             e.inner = None;
             e.inner_ctx = core::ptr::null_mut();
@@ -579,7 +797,17 @@ pub(crate) fn owner_closed(owner: *mut c_void) {
             e.pci.store(core::ptr::null_mut(), Ordering::Release);
         }
     }
-    for &(gpu, irqs, posts, busy) in notes.iter().take(noted) {
+    for (i, &(gpu, irqs, posts, busy)) in notes.iter().take(noted).enumerate() {
+        if !dirty_p4[i].is_null() && mask_p4_checked(dirty_p4[i]) != Ok(true) {
+            ga10x_gsp::error(
+                core::ptr::null_mut(),
+                b"host events: P4 non-stall mask unconfirmed at owner close (GPU, interrupts, posts, busy retries)\0",
+                u64::from(gpu),
+                irqs,
+                posts,
+                busy,
+            );
+        }
         // no device name: the PCI token may be gone with the owner's reference
         ga10x_gsp::note(
             core::ptr::null_mut(),
@@ -666,6 +894,76 @@ pub(crate) unsafe fn chain(
 pub(crate) unsafe fn alone(chip: &'static Chip, owner: *mut c_void, pci: *mut c_void, gpu: u32) -> i32 {
     // SAFETY: the caller's contract.
     unsafe { bind(chip, owner, pci, gpu, None, core::ptr::null_mut(), false) }.unwrap_or(EINVAL)
+}
+
+/// Bind and arm the GP104 PF non-stall IRQ callbacks on the GPU's cold IRQ owner.
+#[cfg_attr(not(test), allow(dead_code))]
+#[inline(never)]
+pub(crate) unsafe fn alone_gp104(
+    owner: *mut c_void,
+    pci: *mut c_void,
+    gpu: u32,
+    sources: &gp104_nonstall::Sources,
+) -> i32 {
+    if pci.is_null() || owner.is_null() {
+        return EINVAL;
+    }
+    let bound = {
+        let _lock = EventsLock::acquire();
+        let Some(e) = p4_entry(pci, gpu) else {
+            return EINVAL;
+        };
+        e.p4 = Some(*sources);
+        e.p4_mask_attempted.store(false, Ordering::Release);
+        e.p4_mask_dirty.store(false, Ordering::Release);
+        e.owner = owner;
+        e.inner = None;
+        e.inner_ctx = core::ptr::null_mut();
+        e.inner_is_live_irq = false;
+        let bound_gen = e.generation.load(Ordering::Acquire);
+        let routing_error = e.routing_error;
+        (e, bound_gen, routing_error)
+    };
+    let (e, bound_gen, routing_error) = bound;
+    note_ptop_error(pci, gpu, routing_error);
+    // SAFETY: caller holds the live owner; the entry is static and callbacks retire at owner close.
+    let mut rc = unsafe { nv_rs_irq_bind(owner, &OPS, core::ptr::from_mut(e).cast()) };
+    if rc != 0 {
+        if e.p4_mask_attempted.load(Ordering::Acquire) && e.p4_mask_dirty.load(Ordering::Acquire) {
+            ga10x_gsp::error(
+                pci,
+                b"host events: P4 bind mask failed after retry; retaining owner for close cleanup\0",
+                rc as u64,
+                u64::from(gpu),
+                0,
+                0,
+            );
+            return rc;
+        }
+        let _lock = EventsLock::acquire();
+        if e.owner == owner && e.generation.load(Ordering::Acquire) == bound_gen {
+            e.on.store(false, Ordering::Release);
+            e.p4_mask_attempted.store(false, Ordering::Release);
+            e.p4_mask_dirty.store(false, Ordering::Release);
+            e.generation.fetch_add(1, Ordering::AcqRel);
+            e.p4 = None;
+            e.owner = core::ptr::null_mut();
+            e.mask.store(0, Ordering::Release);
+            e.pci.store(core::ptr::null_mut(), Ordering::Release);
+        }
+        return rc;
+    }
+    // SAFETY: caller holds the live owner through the bind and arm sequence.
+    rc = unsafe { nv_rs_irq_arm(owner) };
+    ga10x_gsp::note(
+        pci,
+        b"host events: GP104 alone (rc, GPU, non-stall mask)\0",
+        rc as u64,
+        u64::from(gpu),
+        u64::from(e.mask.load(Ordering::Relaxed)),
+        0,
+    );
+    rc
 }
 
 /// The deferred retry (`ga10x_events::retry`, under the RM API node's lock): what is still pending on a GPU whose

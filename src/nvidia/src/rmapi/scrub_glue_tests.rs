@@ -1838,12 +1838,29 @@ fn failed_zero_of_a_scattered_free_keeps_the_pinned_piece_pinned() {
 fn heap_stats_count_a_pinned_span_after_the_pin_retires() {
     let (mut table, mut engine) = armed();
     engine.pins.push((0, PAGE_64K));
-    free_frame(&mut table, &mut engine);
-    engine.pins.clear();
     let heap = memory::Extent {
         base: 0,
         last: 4 * PAGE_64K - 1,
     };
+    let expected = memory::ClientVramBytes {
+        effective_total: 4 * PAGE_64K,
+        heap_total: 4 * PAGE_64K,
+        heap_free: 3 * PAGE_64K,
+        largest_free: 3 * PAGE_64K,
+    };
+    engine.unpin_on_retry = true;
+    assert_eq!(
+        table.client_vram_bytes(&engine, 7, 4 * PAGE_64K, heap),
+        Some(expected)
+    );
+    assert_eq!(engine.pins.len(), 1);
+    engine.unpin_on_retry = false;
+    free_frame(&mut table, &mut engine);
+    engine.pins.clear();
+    assert_eq!(
+        table.client_vram_bytes(&engine, 7, 4 * PAGE_64K, heap),
+        Some(expected)
+    );
     assert_eq!(
         table.video_heap_stats_with_base_and_engine(&mut engine, 7, heap),
         Ok((PAGE_64K, 3 * PAGE_64K, PAGE_64K))

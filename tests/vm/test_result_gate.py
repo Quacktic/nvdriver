@@ -69,11 +69,23 @@ class ResultGate(unittest.TestCase):
                 modified[0][field] = value
                 with self.subTest(iommu=iommu, mutation=(field, value)):
                     self.assertTrue(validate_guest_results(modified, serial, iommu))
+            benign = serial + "\n[    0.123456] ODEBUG: selftest passed\r\n[    0.2] DEBUG: note\n"
+            self.assertEqual(validate_guest_results(results, benign, iommu), [])
             mutations = [serial.replace("NV_RS_VM_CLEAN_UNLOAD_4", "missing"),
                                     serial + "\nNV_RS_VM_FAIL injected\n",
                                     serial + "\nrefcount_t: underflow\n",
                                     serial + "\nBUG: scheduling while atomic\n",
                                     serial + "\nuse-after-free\n",
+                                    *(serial + "\n" + report + "\n" for report in (
+                                        "rmapi memory:", "Bad page state", "BUG:", "KASAN:", "KCSAN:", "UBSAN:",
+                                        "possible circular locking", "possible recursive locking",
+                                        "inconsistent lock state", "suspicious RCU usage",
+                                        "lock held when returning to user space",
+                                        "trying to register non-static key", "bad unlock balance",
+                                        "held lock freed", "suspected memory leaks",
+                                        "[    1.234567] BUG: sleeping function called from invalid context",
+                                        "[    0.123456] ODEBUG: selftest passed\r\n"
+                                        "[    1.234567] ODEBUG: free active (active state 0) object")),
                                     serial.replace("NV_RS_VM_RMAPI_PASS", "missing", 1),
                                     serial + "\nNV_RS_VM_RMAPI_FAIL line 1 errno 0\n"]
             mutations.extend([

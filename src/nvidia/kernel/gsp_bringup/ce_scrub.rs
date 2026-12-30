@@ -302,6 +302,8 @@ pub(crate) enum GspCeScrubOutcome {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn bar1_identity_window_locked(gpu_id: u32) -> (u64, u64) {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutations of `GSP_SESSIONS`,
+    // so no concurrent writer can alias this shared reference for its lifetime.
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -327,6 +329,8 @@ pub(crate) fn bar1_identity_window_locked(gpu_id: u32) -> (u64, u64) {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn has_scrub_provider_locked(gpu_id: u32, clear_cbc: bool) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutations of `GSP_SESSIONS`,
+    // so no concurrent writer can alias this shared reference for its lifetime.
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -362,6 +366,8 @@ pub(crate) fn has_scrub_provider_locked(gpu_id: u32, clear_cbc: bool) -> bool {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn has_async_scrub_ready_locked(gpu_id: u32) -> bool {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, which serializes all mutations of `GSP_SESSIONS`,
+    // so no concurrent writer can alias this shared reference for its lifetime.
     let pool = unsafe { &*ptr::addr_of!(GSP_SESSIONS) };
     let Some(session) = pool
         .sessions
@@ -638,6 +644,7 @@ pub(crate) fn setup_bar1_identity_gsp(
         return;
     }
     let mut aperture = 0u64;
+    // SAFETY: `session.pci` was checked non-null above and `&mut aperture` is a valid stack out-pointer.
     if unsafe { nv_rs_pci_bar1_bytes(session.pci, &mut aperture) } != 0 || aperture <= 0x0800_0000 {
         return;
     }
@@ -816,6 +823,7 @@ pub(crate) fn setup_bar1_identity_gsp(
         tlb_ok,
         pending_rollback_page,
     );
+    // SAFETY: `session.pci` is the active session's live PCI adapter token; remaining args are plain scalars.
     unsafe {
         nv_rs_gsp_log(
             session.pci,
@@ -1412,6 +1420,7 @@ pub(crate) fn abort_scrub_ce_setup(
     stage: u32,
     code: u32,
 ) {
+    // SAFETY: `session.pci` is the active session's live PCI adapter token; remaining args are plain scalars.
     unsafe { nv_rs_gsp_log(session.pci, 89, 0x8000_0000 | (stage << 16) | (code & 0xffff), 0) };
     let retired = if has_client {
         let fst = send_scrub_client_free(session, ws, SCRUB_CE_CLIENT);
@@ -1769,6 +1778,7 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
     }
     #[cfg(not(test))]
     {
+        // SAFETY: Caller holds `nv_rs_rmapi_lock`, serializing all mutable access to `GSP_SESSIONS`.
         let pool = unsafe { &mut *ptr::addr_of_mut!(GSP_SESSIONS) };
         let Some(session) = pool.by_gpu_mut(gpu_id) else {
             return nv_rs_core::rmapi::status::INVALID_STATE;
@@ -1814,6 +1824,8 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
             let Some(bar1_off) = id_base.checked_add(offset) else {
                 return NvStatus::INVALID_ARGUMENT;
             };
+            // SAFETY: `pci` is the active session's non-null PCI token; `bar1_off..bar1_off+fast_len`
+            // lies inside the mapped BAR1 identity window (`fast_len <= id_len - offset`).
             if unsafe { nv_rs_pci_bar1_zero_wc(pci, bar1_off, fast_len) } != 0 {
                 return NvStatus(0x65);
             }
@@ -1872,6 +1884,8 @@ pub(crate) fn scrub_video_memory_for_kind_locked(
                         let _ = host_flush_tlb_ga102(&mut host, bar1_pde3);
                         return NvStatus(0x65);
                     }
+                    // SAFETY: `pci` is the active session's non-null PCI token; `scratch_va + intra`
+                    // for `chunk` bytes lies within the freshly mapped and TLB-flushed BAR1 scratch window.
                     let rc = unsafe { nv_rs_pci_bar1_zero_wc(pci, scratch_va + intra, chunk) };
                     let mut clear_ok = true;
                     let mut k = 0u64;

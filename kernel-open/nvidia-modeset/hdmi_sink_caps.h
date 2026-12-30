@@ -32,9 +32,10 @@
 #define NV0073_HDMI_SINK_CAPS_DSC_12_SUPPORTED          (1U << 6)
 #define NV0073_HDMI_SINK_CAPS_DSC_MAX_FRL_SHIFT         7U
 
-#define KMS_HDMI_14_MAX_TMDS_HZ  340000000ULL
-#define KMS_HDMI_20_MAX_TMDS_HZ  600000000ULL
-#define KMS_HDMI_FRL_MAX_PCLK_HZ 1780000000ULL
+#define KMS_HDMI_14_MAX_TMDS_HZ         340000000ULL
+#define KMS_HDMI_20_MAX_TMDS_HZ         600000000ULL
+#define KMS_HDMI_TMDS_10BPC_MAX_PCLK_HZ 324000000ULL
+#define KMS_HDMI_FRL_MAX_PCLK_HZ        1780000000ULL
 
 /* Per-display cached HDMI sink capabilities parsed from EDID SCDS. */
 struct nv_rs_kms_hdmi_sink {
@@ -221,6 +222,29 @@ static inline bool kms_hdmi_mode_allowed(const struct nv_rs_kms_hdmi_sink *sink,
 		return false;
 	need_frl = kms_hdmi_frl_required_rate(tmds_hz);
 	return need_frl != 0U && sink->max_frl_rate >= need_frl;
+}
+
+/* Stock 580.178.04 nvkms-hal.c hdmiTmds10BpcMaxPClkMHz: 324 MHz for NVDisplay
+ * cores from Ampere on (C6/C7/C9/CA/CB/CC, core_channel_class >= 0xc67d),
+ * 0 (no separate ceiling) for C5 (Turing), C3 (Volta), and earlier. */
+static inline uint64_t kms_hdmi_tmds_10bpc_max_pclk_hz(uint32_t core_channel_class)
+{
+	return (core_channel_class >= 0xc67dU) ? KMS_HDMI_TMDS_10BPC_MAX_PCLK_HZ : 0ULL;
+}
+
+/* Stock 580.178.04 nvkms-hdmi.c:2107-2119 refuses 10 bpc RGB over HDMI TMDS
+ * when the unscaled pixel clock exceeds hdmiTmds10BpcMaxPClkMHz. Modes above
+ * KMS_HDMI_20_MAX_TMDS_HZ use HDMI 2.1 FRL rather than TMDS and are exempt. */
+static inline bool kms_hdmi_tmds_10bpc_allowed(uint32_t core_channel_class,
+					       uint64_t pclk_hz,
+					       uint64_t tmds_hz)
+{
+	uint64_t max_pclk_hz;
+
+	if (tmds_hz > KMS_HDMI_20_MAX_TMDS_HZ)
+		return true;
+	max_pclk_hz = kms_hdmi_tmds_10bpc_max_pclk_hz(core_channel_class);
+	return max_pclk_hz == 0ULL || pclk_hz <= max_pclk_hz;
 }
 
 #endif
