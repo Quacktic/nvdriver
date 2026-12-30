@@ -6857,7 +6857,7 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 
 #[test]
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
-    for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
+    for boot0 in [0x1300_00a1, 0x1340_00a1] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
@@ -6890,25 +6890,6 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         world.engine.unavailable_userd_block = Some(0);
         assert_eq!(allocate(&mut world), 0);
         assert_eq!(map_userd(&mut world, &map), status::NOT_SUPPORTED.0);
-        assert!(world.os.userd_calls.is_empty());
-        assert_eq!(world.free(CH0), 0);
-
-        // Validated caller-supplied contiguous video USERD (`params.userd != 0`) still
-        // proceeds through object extent validation and `os.map_video_with_cookie` when
-        // BAR1 takeover is not active.
-        let caller_params = ChannelParams::workload(0, NOTIFIER, SHARE);
-        assert_eq!(
-            world
-                .alloc(
-                    TSG,
-                    CH0,
-                    channel::CLASS_CHANNEL_PASCAL,
-                    &caller_params.bytes()
-                )
-                .0,
-            0
-        );
-        assert_eq!(map_userd(&mut world, &map), 0);
         assert!(world.os.userd_calls.is_empty());
         assert_eq!(world.free(CH0), 0);
 

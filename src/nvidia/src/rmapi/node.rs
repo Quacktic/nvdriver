@@ -2087,19 +2087,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     if channel.userd_aperture != Aperture::Video
                         || (!channel.internal_userd && channel.userd == 0)
-                        || (channel.internal_userd
-                            && self.gpus.facts(channel.gpu).is_some_and(|gpu| {
-                                crate::gpu::legacy_hal::fifo::arch_supports_pascal_userd_bar1(
-                                    gpu.arch(),
-                                )
-                            }))
+                        || self
+                            .gpus
+                            .facts(channel.gpu)
+                            .is_some_and(|gpu| matches!(gpu.arch(), [0x130, 0 | 4, _]))
                     {
-                        // Internal Pascal USERD on GP100/GP104/GP106 requires the driver-owned
-                        // BAR1 pool (`pascal_bar1_userd`). Caller-owned contiguous video USERD
-                        // (`!channel.internal_userd`) proceeds through object extent validation
-                        // to `os.map_video_with_cookie`, which maps through BAR1 when BAR1
-                        // takeover is inactive and returns `NOT_SUPPORTED` while
-                        // `runtime_engines=1` owns BAR1 (`rmapi_node.c`).
+                        // Only the driver-owned Pascal pool has an established BAR1 route.
                         return status::NOT_SUPPORTED;
                     }
                     if channel.internal_userd {

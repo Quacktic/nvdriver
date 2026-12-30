@@ -1985,8 +1985,16 @@ static void test_runtime_kthread_and_requests(void)
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
 
-    /* A direct open that finishes clears the handoff it may have set. */
-    assert(M.signed_gr_handoff_done_calls > 0);
+    /* A direct open runs its own first open and marks its signed start done. */
+    {
+        struct inode direct_inode = {0};
+        struct file direct_filp = { .private_data = M.registered_misc };
+        M.first_open_ret = 0;
+        M.signed_gr_handoff_done_calls = 0;
+        assert(M.registered_misc->fops->open(&direct_inode, &direct_filp) == 0);
+        assert(M.signed_gr_handoff_done_calls == 1);
+        assert(M.registered_misc->fops->release(&direct_inode, &direct_filp) == 0);
+    }
 
     nv_rs_gpu_owner_remove(owner);
     assert(nv_rs_gpu_owner_pending() == 0);

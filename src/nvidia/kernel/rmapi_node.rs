@@ -4325,26 +4325,25 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu);
-        // On a Tesla P100 the graphics copy engine (LCE 2) shares runlist 0: only a channel with
-        // a graphics or compute object gets a graphics context there.
-        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_signed_gr()) {
-            info.has_graphics_object
-        } else {
-            info.runlist == 0
-        };
-        let (ctx_vram, ctx_size) = match engine {
-            Some(engine) if graphics => {
-                engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+        // Every runlist-0 channel gets the graphics context, a P100's (LCE 2 shares runlist 0) too:
+        // a compute channel registered before its compute object has no GR object yet, so gating on
+        // `has_graphics_object` would leave it without a context and nothing refuses that order.
+        let (ctx_vram, ctx_size) = if info.runlist == 0 {
+            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
+                Some(eng) => {
+                    eng.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
+                }
+                None => (0, 0),
             }
-            _ => (0, 0),
+        } else {
+            (0, 0)
         };
         Ok((
             info.runlist,
             info.group_id,
             info.id,
             info.instance.address,
-            graphics,
+            info.runlist == 0,
             ctx_vram,
             ctx_size,
         ))

@@ -595,7 +595,11 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             || (owner_arm && e.inner.is_none()) || (!owner_arm && rc == 0)
         {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
-            rc = e.unmask_hw(owner_arm);
+            // A failed stall enable keeps its error: the non-stall result must not overwrite it.
+            let hw = e.unmask_hw(owner_arm);
+            if rc == 0 {
+                rc = hw;
+            }
         }
         rc
     }
