@@ -485,7 +485,7 @@ int main(void)
     assert(nv_rs_gpu_owner_runtime_start(&owner) == -EAGAIN);
     assert(signed_gr_clear_calls == 1);
     assert(signed_gr_cancel_calls == 1);
-    assert(owner.aer_recovering);
+    assert(pci.aer_recovering);
     assert(owner.runtime_starting == 0);
     assert(kthread_create_calls == 0);
     assert(pci_get_calls == 1 && pci_put_calls == 1);
