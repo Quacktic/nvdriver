@@ -2323,6 +2323,9 @@ retry_runtime_start:
 out_starting:
     atomic_dec(&owner->runtime_starting);
     smp_store_release(&owner->worker_state, err ? NV_RS_WORKER_STOPPED : NV_RS_WORKER_STARTED);
+    /* Runtime readiness is published (or the start failed and is retiring), so
+     * this open no longer has a signed start waiting to activate. */
+    nv_rs_pci_signed_gr_handoff_done(pci);
     mutex_unlock(&owner->runtime_lock);
     if (do_bar1_restore) {
         nv_rs_rmapi_restore_runtime_bar1_seq(restore_gpu_id, restore_seq);
@@ -2531,24 +2534,20 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
 
 /* A bounded stop may return before the runtime worker has retired (the starter
  * holds runtime_lock while the signed GR start runs). It has already posted the
- * signed-start cancellation; wait until no signed start and no starter remain so
- * shutdown never clears Bus Master while one can still reach a firmware step.
- * Only a signed-GR start needs that wait: another GPU's startup keeps the
- * bounded stop its deadline. */
+ * signed-start cancellation; wait until the signed-start handoff is done so
+ * shutdown never clears Bus Master while the start can still reach a firmware
+ * step or run its activation. The handoff spans from signed_gr_begin to runtime
+ * readiness (or the failed open's return), so a start whose firmware phase has
+ * already returned is still waited for. Only a signed-GR start sets it: another
+ * GPU's startup leaves it clear and keeps the bounded stop its deadline. */
 void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner)
 {
     unsigned int waited_ms = 0;
-    bool signed_gr = false;
 
     if (!owner || !owner->pci)
         return;
     nv_rs_pci_cancel_signed_gr(owner->pci);
-    for (;;) {
-        bool active = nv_rs_pci_signed_gr_active(owner->pci);
-
-        if (!active && !(signed_gr && atomic_read(&owner->runtime_starting) > 0))
-            break;
-        signed_gr |= active;
+    while (nv_rs_pci_signed_gr_busy(owner->pci)) {
         if (waited_ms && waited_ms % 10000 == 0)
             dev_warn(nv_rs_pci_device(owner->pci),
                      "nvidia_rs: signed GR start still active during shutdown after %ums\n",
@@ -2916,6 +2915,8 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
          * Remove joins the callback before retiring and freeing the owner. */
         nv_rs_open_trace("glue-enter");
         ret = nv_rs_gpu_first_open(&owner->key);
+        /* A direct open's signed start has finished activating (or failed). */
+        nv_rs_pci_signed_gr_handoff_done(owner->pci);
     }
     mutex_unlock(&owner->runtime_lock);
     return ret;

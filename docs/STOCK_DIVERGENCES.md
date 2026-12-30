@@ -369,7 +369,7 @@ Existing entries keep their original numbers.
   Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
   The shutdown callback posts a signed-start cancellation before its bounded runtime-worker stop waits for
   `runtime_lock`; the start checks it before every firmware step writes, and Bus Master Enable is cleared only
-  once no signed start is active.
+  once the signed start has also finished the activation that follows its firmware steps (or failed and returned).
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
   damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
   memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video

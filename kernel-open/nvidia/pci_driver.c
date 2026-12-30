@@ -1786,8 +1786,9 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
  * bounded runtime-worker stop cleanly unloads any active GSP session, then
  * clear Bus Master Enable once the stop completes or its deadline expires.
  * The bounded stop posts the signed-GR cancellation before waiting on
- * runtime_lock; if it gives up, quiesce any active signed start (which refuses
- * every later firmware step before it writes) before Bus Master is cleared. */
+ * runtime_lock; if it gives up, quiesce waits out the signed start including
+ * its activation (the cancellation refuses every later firmware step before it
+ * writes) before Bus Master is cleared. */
 extern bool nv_rs_modeset_unregister_gpu(u32 gpu_id);
 static void nv_rs_shutdown(struct pci_dev *pdev)
 {

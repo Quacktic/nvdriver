@@ -756,6 +756,8 @@ static struct {
     int signed_gr_cancel_calls;
     int signed_gr_clear_calls;
     int signed_gr_active_polls;
+    int signed_gr_handoff_polls;
+    int signed_gr_handoff_done_calls;
 } M;
 
 static void reset_mock(void)
@@ -809,6 +811,8 @@ static void reset_mock(void)
     M.signed_gr_cancel_calls = 0;
     M.signed_gr_clear_calls = 0;
     M.signed_gr_active_polls = 0;
+    M.signed_gr_handoff_polls = 0;
+    M.signed_gr_handoff_done_calls = 0;
 }
 
 /* Time / completion / kthread / kernel primitive implementations */
@@ -1164,12 +1168,24 @@ void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci) {
     M.signed_gr_cancel = false;
     M.signed_gr_clear_calls++;
 }
-bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *pci) {
+bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *pci) {
+    bool active = false;
+    bool handoff = false;
+
     (void)pci;
-    if (M.signed_gr_active_polls <= 0)
-        return false;
-    M.signed_gr_active_polls--;
-    return M.signed_gr_active_polls > 0;
+    if (M.signed_gr_active_polls > 0) {
+        M.signed_gr_active_polls--;
+        active = M.signed_gr_active_polls > 0;
+    }
+    if (M.signed_gr_handoff_polls > 0) {
+        M.signed_gr_handoff_polls--;
+        handoff = M.signed_gr_handoff_polls > 0;
+    }
+    return active || handoff;
+}
+void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci) {
+    (void)pci;
+    M.signed_gr_handoff_done_calls++;
 }
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
 static enum mock_hwmon_state mock_hwmon_state(void) {
@@ -1823,14 +1839,17 @@ static void test_runtime_kthread_and_requests(void)
     pci.pm_resume_caller = false;
     M.pm_is_suspended = false;
 
-    /* A failed first open retires the hidden session as the worker exits. */
+    /* A failed first open retires the hidden session as the worker exits and
+     * still clears any signed-start handoff the open may have set. */
     M.stop_before_runtime_ready = true;
     M.first_open_runs_runtime_loop = false;
     M.first_open_ret = -EIO;
+    M.signed_gr_handoff_done_calls = 0;
     assert(nv_rs_gpu_owner_runtime_start(owner) == -EIO);
     assert(!nv_rs_gpu_owner_runtime_active(owner));
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
+    assert(M.signed_gr_handoff_done_calls == 1);
     M.stop_before_runtime_ready = false;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = true;
@@ -1863,6 +1882,19 @@ static void test_runtime_kthread_and_requests(void)
     nv_rs_gpu_owner_quiesce_signed_gr(owner);
     assert(M.signed_gr_cancel && M.signed_gr_cancel_calls == 1);
     assert(M.signed_gr_active_polls == 0);
+
+    /* With the firmware phase already returned (active clear), the handoff to
+     * runtime readiness still keeps shutdown from clearing Bus Master. */
+    M.signed_gr_cancel = false;
+    M.signed_gr_cancel_calls = 0;
+    M.signed_gr_active_polls = 0;
+    M.signed_gr_handoff_polls = 3;
+    nv_rs_gpu_owner_quiesce_signed_gr(owner);
+    assert(M.signed_gr_cancel && M.signed_gr_cancel_calls == 1);
+    assert(M.signed_gr_handoff_polls == 0);
+
+    /* A direct open that finishes clears the handoff it may have set. */
+    assert(M.signed_gr_handoff_done_calls > 0);
 
     nv_rs_gpu_owner_remove(owner);
     assert(nv_rs_gpu_owner_pending() == 0);

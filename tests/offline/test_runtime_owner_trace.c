@@ -287,6 +287,12 @@ static void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci)
     assert(pci == active->pci);
     cancel_signed_gr_calls++;
 }
+static int signed_gr_handoff_done_calls;
+static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    signed_gr_handoff_done_calls++;
+}
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
 
@@ -446,7 +452,9 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     check_refused(owner, 2);
     assert(owner->runtime_stopping && owner->runtime_task == current && !current->puts);
     assert(!nv_rs_runtime_stop_pending(owner));
+    int handoff_done_before_open = signed_gr_handoff_done_calls;
     assert(open_gpu_locked(owner) == -ECANCELED);
+    assert(signed_gr_handoff_done_calls == handoff_done_before_open + 1);
     if (removal) {
         int stop_err = 1;
         assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err));
