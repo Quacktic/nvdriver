@@ -2351,8 +2351,8 @@ pub struct Channel {
     pub physical: u32,
     /// `bIsContextBound` (KernelChannel+0x28e): set by UVM's `bind_channel_resources`.
     pub context_bound: bool,
-    /// The channel had no `ENGINE_GR0` object when it became [context-bound](Self::context_bound), so
-    /// UVM installed no graphics context. Objects that come or go later do not change that.
+    /// The channel is [context-bound](Self::context_bound), and the bind has installed no graphics
+    /// context ([`Table::bind_context`]). Objects that come or go later do not change that.
     pub bound_without_graphics: bool,
     /// Physical channel +0x3d8: disables that an enable has not undone yet.
     pub disables: u32,
@@ -7701,17 +7701,48 @@ impl<A: RmAlloc> Table<A> {
     /// `bIsContextBound`: `nvGpuOpsBindChannelResources` sets it, `nvGpuOpsStopChannel`
     /// clears it. Returns false when the client has no such channel.
     pub fn set_context_bound(&mut self, client: u32, channel: u32, bound: bool) -> bool {
-        let graphics = self.has_graphics_object(client, channel);
         match self.channel_mut(client, channel) {
             Some(channel) => {
                 if bound != channel.context_bound {
-                    channel.bound_without_graphics = bound && !graphics;
+                    channel.bound_without_graphics = bound;
                 }
                 channel.context_bound = bound;
                 true
             }
             None => false,
         }
+    }
+
+    /// `nvGpuOpsBindChannelResources`: sets `bIsContextBound`, then runs `install`, which gives the
+    /// channel its graphics context. None: UVM retained no context buffers, or there is no engine to
+    /// install them. UVM asks for the buffers before it binds, so the channel's objects can have
+    /// changed since. With `needs_gr_object` ([`Engine::gr_ctx_needs_gr_object`]) a channel that got
+    /// a graphics or compute object in between is refused, and nothing changes: it would run without
+    /// a context.
+    pub fn bind_context(
+        &mut self,
+        client: u32,
+        channel: u32,
+        needs_gr_object: bool,
+        install: Option<impl FnOnce() -> NvStatus>,
+    ) -> NvStatus {
+        if self.channel(client, channel).is_none() {
+            return status::INVALID_CHANNEL;
+        }
+        if install.is_none() && needs_gr_object && self.has_graphics_object(client, channel) {
+            return status::INVALID_STATE;
+        }
+        self.set_context_bound(client, channel, true);
+        let Some(install) = install else {
+            return status::OK;
+        };
+        let result = install();
+        if result == status::OK {
+            if let Some(channel) = self.channel_mut(client, channel) {
+                channel.bound_without_graphics = false;
+            }
+        }
+        result
     }
 
     /// `nvGpuOpsStopChannel` on a channel the engine has just disabled and preempted: clears

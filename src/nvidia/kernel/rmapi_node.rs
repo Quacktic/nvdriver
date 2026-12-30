@@ -4561,12 +4561,13 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return nv_rs_core::rmapi::status::INVALID_CHANNEL;
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
-        if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-            if eng.active && !resources.is_empty() {
-                use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
+        use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
+        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu);
+        let needs_gr_object = engine
+            .as_ref()
+            .is_some_and(|engine| engine.gr_ctx_needs_gr_object(info.gpu));
+        let install = engine.filter(|engine| engine.active && !resources.is_empty()).map(|engine| {
+            move || {
                 let mut entries = [PromoteEntry {
                     gpu_phys_addr: 0,
                     gpu_virt_addr: 0,
@@ -4582,16 +4583,18 @@ pub(crate) unsafe fn bind_channel_context(
                     entries[i].gpu_virt_addr = resources[i].1;
                     entries[i].initialize = true;
                 }
-                return eng.promote_ctx(
+                engine.promote_ctx(
                     info.gpu,
                     info.group_id,
                     info.id,
                     info.instance,
                     &entries[..count],
-                );
+                )
             }
-        }
-        nv_rs_core::rmapi::status::OK
+        });
+        node.classes
+            .channels
+            .bind_context(client, handle, needs_gr_object, install)
     }
 }
 

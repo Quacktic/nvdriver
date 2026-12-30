@@ -6860,6 +6860,19 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     assert_eq!(channel.runlist, 0);
 }
 
+/// UVM's bind of `channel`. `install`: what the install of the retained context buffers answers;
+/// None where UVM has retained none.
+fn uvm_bind(world: &mut World, channel: u32, install: Option<NvStatus>) -> NvStatus {
+    let needs_gr_object = world.engine.gr_ctx_needs_gr_object;
+    let channels = &mut world.node.classes.channels;
+    channels.bind_context(
+        world.client,
+        channel,
+        needs_gr_object,
+        install.map(|result| move || result),
+    )
+}
+
 /// On a GP100 with signed graphics firmware UVM installs the graphics context of a channel when it
 /// registers it, and only if the channel has a graphics or compute object then. A first such object
 /// on a channel that UVM has bound without one would run without a context, so it is refused.
@@ -6878,11 +6891,7 @@ fn gp100_compute_object_after_the_registration_of_its_channel_is_refused() {
         let params = ChannelParams::workload(0, NOTIFIER, SHARE);
         assert_eq!(world.channel(TSG, CH0, &params).0, 0);
         if registered {
-            assert!(world
-                .node
-                .classes
-                .channels
-                .set_context_bound(client, CH0, true));
+            assert_eq!(uvm_bind(&mut world, CH0, None), status::OK);
         }
         world.engine.take();
         assert_eq!(
@@ -6897,8 +6906,7 @@ fn gp100_compute_object_after_the_registration_of_its_channel_is_refused() {
         assert_eq!(installed, expected == 0);
         if expected == 0 {
             // A channel that has one can get another, registered or not.
-            let channels = &mut world.node.classes.channels;
-            assert!(channels.set_context_bound(client, CH0, true));
+            assert_eq!(uvm_bind(&mut world, CH0, Some(status::OK)), status::OK);
             let second = world.alloc(CH0, CH0 + 2, channel::CLASS_COMPUTE, &[]).0;
             assert_ne!(second, status::INVALID_STATE.0);
         }
@@ -6917,22 +6925,71 @@ fn gp100_compute_object_of_a_registered_channel_can_be_freed_and_made_again() {
     let params = ChannelParams::workload(0, NOTIFIER, SHARE);
     assert_eq!(world.channel(TSG, CH0, &params).0, 0);
     let compute = |world: &mut World| world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0;
-    let bind = |world: &mut World, bound| {
+    let unbind = |world: &mut World| {
         let channels = &mut world.node.classes.channels;
-        assert!(channels.set_context_bound(client, CH0, bound));
+        assert!(channels.set_context_bound(client, CH0, false));
     };
     assert_eq!(compute(&mut world), 0);
-    bind(&mut world, true);
+    assert_eq!(uvm_bind(&mut world, CH0, Some(status::OK)), status::OK);
     for _ in 0..2 {
         assert_eq!(world.free(CH0 + 1), 0);
         assert_eq!(compute(&mut world), 0);
     }
     assert_eq!(world.free(CH0 + 1), 0);
-    bind(&mut world, false);
-    bind(&mut world, true);
+    unbind(&mut world);
+    assert_eq!(uvm_bind(&mut world, CH0, None), status::OK);
     assert_eq!(compute(&mut world), status::INVALID_STATE.0);
-    bind(&mut world, false);
+    unbind(&mut world);
     assert_eq!(compute(&mut world), 0);
+}
+
+/// UVM retains the context buffers of a channel first and binds them later. What the bind installs
+/// counts, not the objects the channel has at that time.
+#[test]
+fn gp100_objects_that_change_between_the_retain_and_the_bind_of_a_channel() {
+    for needs_object in [true, false] {
+        let new = || {
+            let mut world = World::bare();
+            world.engine.gr_ctx_needs_gr_object = needs_object;
+            let client = world.client;
+            world.populate(client);
+            world.compute_group(TSG, SHARE);
+            let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+            world
+        };
+        let compute = |world: &mut World| world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0;
+        let bound = |world: &World| {
+            let channels = &world.node.classes.channels;
+            channels.channel(world.client, CH0).unwrap().context_bound
+        };
+        let refused = if needs_object {
+            status::INVALID_STATE
+        } else {
+            status::OK
+        };
+        // Freed after the retain: the context is installed all the same, and serves the next object.
+        let mut world = new();
+        assert_eq!(compute(&mut world), 0);
+        assert_eq!(world.free(CH0 + 1), 0);
+        assert_eq!(uvm_bind(&mut world, CH0, Some(status::OK)), status::OK);
+        assert_eq!(compute(&mut world), 0);
+        // Made after the retain: there is nothing to install, and the channel stays unbound.
+        let mut world = new();
+        assert_eq!(compute(&mut world), 0);
+        assert_eq!(uvm_bind(&mut world, CH0, None), refused);
+        assert_eq!(bound(&world), !needs_object);
+        // An install that failed has given the channel no context.
+        let mut world = new();
+        let failed = status::INVALID_ADDRESS;
+        assert_eq!(uvm_bind(&mut world, CH0, Some(failed)), failed);
+        assert_eq!(compute(&mut world), refused.0);
+        // A channel with copy objects alone binds with nothing to install.
+        let mut world = new();
+        assert_eq!(uvm_bind(&mut world, CH0, None), status::OK);
+        assert!(bound(&world));
+        assert_eq!(uvm_bind(&mut world, 0x999, None), status::INVALID_CHANNEL);
+    }
 }
 
 #[test]
