@@ -1985,7 +1985,14 @@ static void test_runtime_kthread_and_requests(void)
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
 
-    /* A direct open runs its own first open and marks its signed start done. */
+    /* A direct open runs its own first open and marks its signed start done.
+     * Clear the worker mocks so the open does not run the runtime loop, and
+     * register the diagnostic device of this owner before it is dereferenced. */
+    M.first_open_runs_runtime_loop = false;
+    M.worker_state_owner = NULL;
+    if (!owner->open_registered)
+        assert(nv_rs_gpu_owner_register_open(owner) == 0);
+    assert(M.registered_misc != NULL);
     {
         struct inode direct_inode = {0};
         struct file direct_filp = { .private_data = M.registered_misc };
