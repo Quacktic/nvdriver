@@ -11589,14 +11589,12 @@ impl LiveEngine {
         status::OK
     }
 
-    /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
-    /// went out does not show that the hardware let go of the channel. While this is false the
-    /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
     /// Teardown of a GP100 that runs channels: pulses PFIFO, PGRAPH and the copy engines through
     /// `NV_PMC_ENABLE`, so that a channel which a killed client left hung cannot keep the runtime
     /// from being retired. The region is released next, with GR and PFIFO held in reset anyway.
     /// `reason`: 1 the drain timed out, 2 the unbind failed, 4 GR is not idle. The note gets
-    /// `reason`, with bit 8 set when every enable bit read back set again.
+    /// `reason`, with bit 8 set when the engines read back in reset and then every enable bit set
+    /// again.
     #[inline(never)]
     fn reset_gp100_channel_hardware(&self, reason: u32) -> bool {
         use nv_rs_core::gpu::{gr_golden::PMC_ENABLE_GR, nvlink_gv100};
@@ -11605,14 +11603,18 @@ impl LiveEngine {
         let register = nvlink_gv100::PMC_ENABLE;
         let pulse = || -> Option<bool> {
             let pmc = self.read_pri_register(register)?;
-            for value in [pmc & !ENGINES, pmc | ENGINES] {
+            let set = |value| {
                 self.write_pascal_register(u64::from(register), value).ok()?;
-                self.read_pri_register(register)?;
+                let found = self.read_pri_register(register);
                 // SAFETY: a bounded busy wait with no other effect.
                 unsafe { nv_rs_os_busy_us(20) };
-            }
+                found
+            };
+            let cleared = set(pmc & !ENGINES);
+            // Also after a clear that failed: the engines must not stay in reset.
+            set(pmc | ENGINES)?;
             let expected = pmc | PMC_ENABLE_PFIFO;
-            Some(self.read_pri_register(register)? & expected == expected)
+            Some(cleared? & ENGINES == 0 && self.read_pri_register(register)? & expected == expected)
         };
         let restored = pulse() == Some(true);
         if restored {
@@ -11624,6 +11626,9 @@ impl LiveEngine {
         restored
     }
 
+    /// Unbinds every tracked channel. On GP100 each one must also read back unbound: a write that
+    /// went out does not show that the hardware let go of the channel. While this is false the
+    /// runtime stays unconfirmed, and `deactivate` keeps its channels and their memory for a retry.
     fn unbind_tracked_channels(&self) -> bool {
         let mut clean = true;
         for &ch in self.tracked_channels.as_slice() {
@@ -34234,6 +34239,7 @@ mod tests {
         mock.with(|m| {
             m.mmu_ctrl_val = 0x0001_8000;
             m.plain_regs.insert(0x200, 0x0000_1100);
+            m.latching_regs.push(0x200);
             hang(m);
         });
         let mut eng = LiveEngine::new();
@@ -34271,9 +34277,21 @@ mod tests {
         // The engines do not come back: the runtime is not retired.
         let dead = |m: &mut MockPramin| {
             m.runlist_preempt_val = 1;
-            m.plain_regs.insert(0x200, 0x1000);
+            m.plain_regs.insert(0x200, 0);
+            m.latching_regs.clear();
         };
         assert!(!retire_hung_gp100(true, dead).0);
+        // They never went into reset, or that did not read back: the same, and they are enabled again.
+        let never = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.latching_regs.clear();
+        };
+        assert_eq!(retire_hung_gp100(true, never), (false, pulse.to_vec()));
+        let unread = |m: &mut MockPramin| {
+            m.runlist_preempt_val = 1;
+            m.read_seq.insert(0x200, [0x1100, 0xbadf_1100].into_iter().collect());
+        };
+        assert_eq!(retire_hung_gp100(true, unread), (false, pulse.to_vec()));
         // Without the signed firmware nothing changes: no reset, not retired.
         assert_eq!(retire_hung_gp100(false, preempt), (false, vec![]));
     }
