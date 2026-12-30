@@ -41016,7 +41016,7 @@ mod tests {
         };
         assert_eq!(unmask_rc, 0);
         assert_eq!(enabled, PMC_BIT_HUB | PMC_BIT_PGRAPH);
-        assert_eq!(empty_rc, -5);
+        assert_eq!(empty_rc, UNMASK_NO_HEALTHY_STALL);
         assert_eq!(fail_unmask_rc, -5);
         assert!(!ctx.armed.load(Ordering::Acquire));
 
@@ -42451,7 +42451,7 @@ mod tests {
             // PMC_BIT_PGRAPH`) post-sync mask failure during `nv_rs_irq_quiesce`: C rollback
             // invokes real `live_irq_unmask`, which must restore healthy PGRAPH into `0x140`
             // while keeping quarantined PFIFO masked and `irq.armed == true`. When no healthy
-            // sources remain (`active_mask == 0`), `live_irq_unmask` still fails closed (`-5`).
+            // sources remain (`active_mask == 0`), `live_irq_unmask` returns `UNMASK_NO_HEALTHY_STALL`.
             static POST_SYNC_MASK_CALLS: AtomicU32 = AtomicU32::new(0);
             static FAIL_SECOND_MASK: AtomicBool = AtomicBool::new(false);
             unsafe extern "C" fn partial_quarantine_mask(ctx: *mut c_void) -> i32 {
@@ -42498,9 +42498,9 @@ mod tests {
                 assert!(!irq.armed.load(Ordering::Acquire));
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut pq_effective), 0);
                 assert_eq!(pq_effective, 0);
-                // With zero healthy sources remaining, `live_irq_unmask` fails closed.
+                // With zero healthy sources remaining, `live_irq_unmask` enables nothing.
                 irq.active_mask.store(0, Ordering::Release);
-                assert_eq!(live_irq_unmask(ctx_ptr), -5);
+                assert_eq!(live_irq_unmask(ctx_ptr), UNMASK_NO_HEALTHY_STALL);
                 assert!(!irq.armed.load(Ordering::Acquire));
                 nv_rs_test_irq_free_raw(pq_owner);
                 fixture_gsp_regs(false);
