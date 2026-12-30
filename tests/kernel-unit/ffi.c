@@ -281,9 +281,18 @@ u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
-    *cpu = calloc(1, 4096);
-    *phys = (uintptr_t)*cpu;
-    return *cpu ? 0 : -ENOMEM;
+    void *p = NULL;
+    if (!phys || !cpu)
+        return -EINVAL;
+    if (posix_memalign(&p, 4096, 4096) != 0 || !p) {
+        *cpu = NULL;
+        *phys = 0;
+        return -ENOMEM;
+    }
+    memset(p, 0, 4096);
+    *cpu = p;
+    *phys = (uintptr_t)p;
+    return 0;
 }
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *coherent)
 {
@@ -321,6 +330,13 @@ void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32
     if (dev || dma != (uintptr_t)cpu || coherent || offset > 4096 - sizeof(val))
         abort();
     *(u64 *)((unsigned char *)cpu + offset) = val;
+}
+void nv_rs_uvm_sync_pt_for_cpu(void *dev, u64 dma, bool coherent, u32 offset, u32 bytes)
+{
+    (void)dma;
+    (void)coherent;
+    if (dev || offset > 4096 || bytes > 4096 - offset)
+        abort();
 }
 static void nv_rs_uvm_store64_batch_for_dev(void *dev, void *cpu, u64 dma, bool coherent,
                                             u32 first_offset, const u64 *vals, u32 count)

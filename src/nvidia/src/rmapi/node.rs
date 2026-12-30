@@ -4607,37 +4607,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             word(top, 12),
             word(top, 16),
         );
-        // `_rmAllocMemoryLocalPrivileged` (`0x3f`): requires `NVOS02_FLAGS_ALLOC_NONE`
-        // (`(flags >> 16) & 3 == 1`), writes `limit = 0xffff_ffff`, allocates class `0x3f`.
-        if class == 0x3f {
-            if ((flags >> 16) & 3) != 1 {
-                return status::INVALID_FLAGS;
-            }
-            crate::le::idx::zero(&mut top[24..32]);
-            set_quad(top, 32, 0xffff_ffff);
-            let mut alloc = Alloc {
-                root,
-                parent,
-                new,
-                class: 0x3f,
-                flags: 0,
-            };
-            let mut bound = Bound {
-                classes: &mut self.classes,
-                gpus: &mut self.gpus,
-                nice: &mut self.gpu_nice,
-                os,
-                engine,
-                nested: &mut [],
-            };
-            let rc = self
-                .server
-                .alloc(caller, &mut alloc, false, &mut [], &mut bound);
-            if rc == status::OK {
-                set_word(top, 8, alloc.new);
-            }
-            return rc;
-        }
         // `_rmAllocMemoryLocalUser` (`0x40` with `NVOS02_FLAGS_ALLOC_NONE`, REA `0x133050`):
         // tries `0xc2` (24-byte params) first; on `NV_ERR_INSUFFICIENT_PERMISSIONS` (`0x1b`,
         // non-admin caller), falls back to `_rmAllocGetHeapSize` + class `0x70`
@@ -5616,10 +5585,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rc
             }
             escape::RM_ALLOC_MEMORY
-                if matches!(
-                    word(top, 12),
-                    memory::CLASS_SYSTEM | 0x3f | memory::CLASS_VIDEO
-                ) =>
+                if matches!(word(top, 12), memory::CLASS_SYSTEM | memory::CLASS_VIDEO) =>
             {
                 let st = self.alloc_legacy_memory(os, engine, caller, top);
                 if st == status::OK {

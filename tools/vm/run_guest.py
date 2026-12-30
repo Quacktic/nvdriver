@@ -50,7 +50,7 @@ def main(argv=None):
         return run_guest(R, O, options)
 
 
-def run_guest(R, O, options, build_busy=False):
+def _guest_command(O, options):
     initrd = O / "initramfs.cpio.gz"
     kernel = O / "vmlinuz"
     edu_kernel = O / "edu-vmlinuz"
@@ -79,18 +79,30 @@ def run_guest(R, O, options, build_busy=False):
     if options.iommu:
         args[args.index("-append") + 1] += " intel_iommu=on iommu.strict=1"
         args += ["-device", "intel-iommu,intremap=off,caching-mode=on"]
+    return args, kernel, initrd
+
+
+def run_guest(R, O, options, build_busy=False):
     suffix = "-iommu" if options.iommu else ""
     timeout = False
     stderr = ""
     validation_errors = []
-    required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
-    publishing = O / ".edu-publishing"
-    if build_busy:
-        validation_errors.append("EDU guest artifacts are being built")
-    elif publishing.is_file() and initrd.is_file() and publishing.samefile(initrd):
-        validation_errors.append("EDU publication was interrupted. Rebuild with tools/vm/build_initramfs.sh")
-    if validation_errors:
-        required_inputs = ()
+    required_inputs = ()
+    try:
+        args, kernel, initrd = _guest_command(O, options)
+    except (SystemExit, KeyError, OSError) as exc:
+        # Keep the CLI diagnostic but replace the previous run's report and serial log.
+        print(exc, file=sys.stderr)
+        validation_errors.append(str(exc))
+        args = []
+    else:
+        publishing = O / ".edu-publishing"
+        if build_busy:
+            validation_errors.append("EDU guest artifacts are being built")
+        elif publishing.is_file() and initrd.is_file() and publishing.samefile(initrd):
+            validation_errors.append("EDU publication was interrupted. Rebuild with tools/vm/build_initramfs.sh")
+        else:
+            required_inputs = (kernel, initrd, R / "target/vm-module/nv_rs_edu_test.ko")
     missing = [str(p.relative_to(R)) for p in required_inputs if not p.is_file()]
     if missing or validation_errors:
         out = ""

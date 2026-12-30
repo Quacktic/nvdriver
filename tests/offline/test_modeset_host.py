@@ -112,6 +112,7 @@ MOCK_HEADERS: dict[str, str] = {
         #define __GFP_NOWARN 4u
         #define __GFP_HIGHMEM 8u
         #define __GFP_ACCOUNT 16u
+        #define GFP_NOWAIT 32u
         #define GFP_KERNEL_ACCOUNT (GFP_KERNEL | __GFP_ACCOUNT)
         #define WQ_UNBOUND 1u
         #define WQ_HIGHPRI 2u
@@ -268,8 +269,17 @@ MOCK_HEADERS: dict[str, str] = {
                 INIT_LIST_HEAD(list);
             }
         }
+        static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
+            if (!list_empty(list)) {
+                struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+                first->prev = at; at->next = first;
+                last->next = head; head->prev = last;
+            }
+        }
         #define list_entry(ptr, type, member) container_of(ptr, type, member)
         #define list_first_entry(ptr, type, member) list_entry((ptr)->next, type, member)
+        #define list_first_entry_or_null(ptr, type, member) \
+            (!list_empty(ptr) ? list_first_entry(ptr, type, member) : NULL)
         #define list_next_entry(pos, member) list_entry((pos)->member.next, __typeof__(*(pos)), member)
         #define list_for_each_entry(pos, head, member) \
             for (pos = list_first_entry(head, __typeof__(*(pos)), member); \
@@ -382,6 +392,12 @@ MOCK_HEADERS: dict[str, str] = {
         extern struct workqueue_struct *system_freezable_wq;
         #define INIT_WORK(w, f) do { (w)->func = (f); } while (0)
         #define INIT_DELAYED_WORK(dw, f) do { (dw)->work.func = (f); } while (0)
+        #define DECLARE_WORK(n, f) struct work_struct n = { .func = (f) }
+        #define DECLARE_DELAYED_WORK(n, f) struct delayed_work n = { .work = { .func = (f) } }
+        static inline signed long schedule_timeout_uninterruptible(signed long timeout) {
+            (void)timeout;
+            return 0;
+        }
         static inline struct delayed_work *to_delayed_work(struct work_struct *work) {
             return container_of(work, struct delayed_work, work);
         }
@@ -605,7 +621,7 @@ MOCK_HEADERS: dict[str, str] = {
 
             /* Registered callbacks from nvidia_rs_modeset */
             const struct nv_rs_modeset_callbacks *captured_rm_cbs;
-            void (*captured_bar1_revoke_fn)(u32 gpu_id);
+            int (*captured_bar1_revoke_fn)(u32 gpu_id, u32 op, bool has_deadline, unsigned long deadline);
             int rm_get_ops_calls;
             u32 rm_get_ops_rc;
             bool rm_alloc_ok;
@@ -722,6 +738,7 @@ MOCK_HEADERS: dict[str, str] = {
 
         /* Kernel mock function declarations */
         void mutex_lock(struct mutex *m);
+        int mutex_trylock(struct mutex *m);
         void mutex_unlock(struct mutex *m);
         bool mutex_is_locked(struct mutex *m);
         void spin_lock(spinlock_t *l);
@@ -957,6 +974,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
 
     /* ---- Locks & Rwsem ---- */
     void mutex_lock(struct mutex *m) { assert(m->locked == 0); m->locked = 1; M.active_mutex_locks++; }
+    int mutex_trylock(struct mutex *m) { if (m->locked) return 0; m->locked = 1; M.active_mutex_locks++; return 1; }
     void mutex_unlock(struct mutex *m) { assert(m->locked == 1); m->locked = 0; M.active_mutex_locks--; drain_pending_works(); }
     bool mutex_is_locked(struct mutex *m) { return m->locked != 0; }
     void spin_lock(spinlock_t *l) { assert(l->locked == 0); l->locked = 1; M.active_spinlocks++; }
@@ -1419,6 +1437,9 @@ MOCK_SUPPORT_C = textwrap.dedent(
         c->os_device_ptr = M.gpu_os_ptrs[0];
         return 0;
     }
+    int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out_caps) {
+        return nv_rs_modeset_query_gpu_caps(gpu_id, out_caps);
+    }
     int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id, u32 head_or_dpy_mask,
                                             u32 rg_line_num, unsigned long callback_fn,
                                             unsigned long user_data, bool *out_armed) {
@@ -1488,7 +1509,7 @@ MOCK_SUPPORT_C = textwrap.dedent(
         M.active_rm_bar1_maps--;
         M.bar1_unmap_calls++;
     }
-    void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id)) {
+    void nv_rs_modeset_register_bar1_revoke(int (*fn)(u32 gpu_id, u32 op, bool has_deadline, unsigned long deadline)) {
         M.captured_bar1_revoke_fn = fn;
     }
     int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory, struct nv_rs_modeset_vram_alloc *out) {
@@ -1596,6 +1617,20 @@ MOCK_SUPPORT_C = textwrap.dedent(
         return cmd < 66u ? sizes[cmd] : 0u;
     }
     int nv_rs_nvkms_cmd_from_620(u32 cmd) { return cmd < 66u ? (int)cmd : -EOPNOTSUPP; }
+    u32 nv_rs_nvkms_param_size(u32 cmd, u32 abi) {
+        (void)abi;
+        return nv_rs_nvkms_param_size_580(cmd);
+    }
+    int nv_rs_nvkms_cmd_from_615(u32 cmd) { return nv_rs_nvkms_cmd_from_620(cmd); }
+    bool nv_rs_nvkms_cmd_size_since_615(u32 cmd, u32 size) {
+        u32 expected = nv_rs_nvkms_param_size_580(cmd);
+        return expected != 0u && size == expected;
+    }
+    u32 nv_rs_nvkms_dpy_attr_from_615(u32 attr) { return attr; }
+    int nv_rs_nvkms_output_bpc(const u8 *edid, u32 edid_len, bool dp, const u8 color[16]) {
+        (void)edid; (void)edid_len; (void)dp; (void)color;
+        return 8;
+    }
     int nv_rs_nvkms_validate_alloc_device(u64 a, u32 s, u32 r, u32 m) { (void)a; (void)s; (void)r; (void)m; return M.force_validate_rc; }
     int nv_rs_nvkms_validate_event_interest(u64 a, u32 s, u32 m) { (void)a; (void)s; (void)m; return M.force_validate_rc; }
     int nv_rs_nvkms_validate_alloc_swap_group(u64 a, u32 s, const u32 *hm) { (void)a; (void)s; (void)hm; return M.force_validate_rc; }
@@ -1905,9 +1940,13 @@ TEST_HARNESS_C = textwrap.dedent(
         struct nv_rs_kms_bar1_revoker base;
         int fired;
     };
-    static void on_bar1_revoke(struct nv_rs_kms_bar1_revoker *rev) {
+    static int on_bar1_revoke(struct nv_rs_kms_bar1_revoker *rev,
+                              unsigned long deadline, bool can_sleep) {
         struct test_bar1_revoker *tr = container_of(rev, struct test_bar1_revoker, base);
+        (void)deadline;
+        (void)can_sleep;
         tr->fired++;
+        return 0;
     }
     static void register_bar1_revoker(struct nv_rs_kms_memory *mem, struct test_bar1_revoker *rev) {
         rev->base.revoke = on_bar1_revoke;
@@ -1967,8 +2006,8 @@ TEST_HARNESS_C = textwrap.dedent(
         struct test_bar1_revoker stat_rev;
         register_bar1_revoker(statm, &stat_rev);
 
-        /* Dynamic BAR1 revoke (suspend/teardown): revokes dynm ONLY, preserves statm */
-        M.captured_bar1_revoke_fn(0x101u);
+        /* Dynamic BAR1 revoke (NV_RS_BAR1_OP_REVOKE_DYN = 4): revokes dynm ONLY, preserves statm */
+        assert(M.captured_bar1_revoke_fn(0x101u, 4U, false, 0) == 0);
         assert(dyn_rev.fired == 1 && dynm->bar1_revoked == true && dynm->bar1_zap_done == true);
         assert(stat_rev.fired == 0 && statm->bar1_revoked == false);
 

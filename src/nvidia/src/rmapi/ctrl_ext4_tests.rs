@@ -88,17 +88,21 @@ fn vgpu_hshub_smc_and_ecc_handlers() {
 
 #[test]
 fn therm_and_clk_handlers() {
-    // CMD_THERM_852B and CMD_THERM_C5_C52D
-    for cmd in [CMD_THERM_852B, CMD_THERM_C5_C52D] {
-        assert_eq!(
-            dispatch(cmd, &mut [0u8; 3]),
-            Some(status::INVALID_PARAM_STRUCT)
-        );
-        let mut b = [0u8; 4];
-        assert_eq!(dispatch(cmd, &mut b), Some(status::INVALID_STATE));
-        put_u32(&mut b, 0, 1);
-        assert_eq!(dispatch(cmd, &mut b), Some(status::INVALID_ARGUMENT));
-    }
+    // CMD_THERM_C5_C52D (CMD_THERM_852B moved to rmapi/therm in #4926)
+    assert_eq!(
+        dispatch(CMD_THERM_C5_C52D, &mut [0u8; 3]),
+        Some(status::INVALID_PARAM_STRUCT)
+    );
+    let mut b = [0u8; 4];
+    assert_eq!(
+        dispatch(CMD_THERM_C5_C52D, &mut b),
+        Some(status::INVALID_STATE)
+    );
+    put_u32(&mut b, 0, 1);
+    assert_eq!(
+        dispatch(CMD_THERM_C5_C52D, &mut b),
+        Some(status::INVALID_ARGUMENT)
+    );
 
     // CMD_THERM_8545 (dispatched through therm_8545_ms)
     assert_eq!(
@@ -120,17 +124,6 @@ fn therm_and_clk_handlers() {
     assert_eq!(dispatch(CMD_THERM_8545, &mut b12), Some(status::OK));
     assert_eq!(get_u32(&b12, 4), 1);
     assert_eq!(get_u32(&b12, 8), 1);
-
-    // Direct check of helper therm_8545
-    assert_eq!(therm_8545(&mut [0u8; 11]), status::INVALID_PARAM_STRUCT);
-    let mut t12 = [0u8; 12];
-    assert_eq!(therm_8545(&mut t12), status::OK);
-    assert_eq!(get_u32(&t12, 4), 0x100);
-    assert_eq!(get_u32(&t12, 8), 0x100);
-    put_u32(&mut t12, 0, 1);
-    assert_eq!(therm_8545(&mut t12), status::OK);
-    assert_eq!(get_u32(&t12, 4), 1);
-    assert_eq!(get_u32(&t12, 8), 1);
 
     // CMD_CLK_9005, CMD_CLK_9006, CMD_CLK_9018
     for cmd in [CMD_CLK_9005, CMD_CLK_9006, CMD_CLK_9018] {

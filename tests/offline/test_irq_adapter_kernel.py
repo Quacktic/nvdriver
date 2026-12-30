@@ -40,6 +40,7 @@ typedef int64_t s64;
 typedef unsigned int gfp_t;
 
 #define GFP_KERNEL 0u
+#define READ_ONCE(var) (var)
 #define WRITE_ONCE(var, val) ((var) = (val))
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
@@ -114,7 +115,9 @@ int request_threaded_irq(unsigned int irq, irq_handler_t handler,
 void free_irq(unsigned int irq, void *dev_id);
 void enable_irq(unsigned int irq);
 void disable_irq(unsigned int irq);
+void disable_irq_nosync(unsigned int irq);
 void synchronize_irq(unsigned int irq);
+void synchronize_hardirq(unsigned int irq);
 #endif
 """
 
@@ -426,12 +429,22 @@ void disable_irq(unsigned int irq)
     mock_disable_irq_calls++;
 }
 
+void disable_irq_nosync(unsigned int irq)
+{
+    disable_irq(irq);
+}
+
 void synchronize_irq(unsigned int irq)
 {
     struct mock_irq_slot *s = find_irq_slot(irq);
     assert(s);
     s->sync_calls++;
     mock_sync_irq_calls++;
+}
+
+void synchronize_hardirq(unsigned int irq)
+{
+    synchronize_irq(irq);
 }
 
 /* Logging capture */

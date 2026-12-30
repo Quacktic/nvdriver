@@ -1594,55 +1594,6 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0x188, rd32(v580_in, 0x110));
             Ok(())
         }
-        CMD_FAN_COOLER_GET_INFO
-            if v580_in.len() == SIZE_580_FAN_COOLER_INFO
-                && r620_out.len() == SIZE_595_FAN_COOLER_INFO =>
-        {
-            zero(r620_out);
-            let mask = rd32(v580_in, 4);
-            if mask == 0 {
-                return Ok(());
-            }
-            wr32(r620_out, 0, 1);
-            wr32(r620_out, 4, mask);
-            copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
-            let mut i = 0usize;
-            while i < FAN_COOLER_COUNT {
-                if mask & (1 << i) != 0 {
-                    let s = 0x10 + i * FAN_COOLER_INFO_ENTRY_580;
-                    let d = 0x14 + i * FAN_COOLER_INFO_ENTRY_595;
-                    // The 595 numbers of the other types are not known.
-                    if rd32(v580_in, s) != FAN_COOLER_TYPE_580 {
-                        zero(r620_out);
-                        return Err(status::NOT_SUPPORTED.0);
-                    }
-                    wr32(r620_out, d, FAN_COOLER_TYPE_595);
-                    copy(&mut r620_out[d + 8..d + 36], &v580_in[s + 4..s + 32]);
-                }
-                i += 1;
-            }
-            Ok(())
-        }
-        CMD_PMGR_PWR_POLICY_GET_INFO
-            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_INFO
-                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_INFO =>
-        {
-            let (head, tail) = r620_out.split_at_mut(SIZE_580_PMGR_PWR_POLICY_INFO);
-            copy(head, v580_in);
-            copy(&mut tail[..8], &v580_in[0x04..0x0c]);
-            copy(&mut tail[8..], &v580_in[0x10..0x14]);
-            Ok(())
-        }
-        CMD_PMGR_PWR_POLICY_GET_CONTROL
-            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
-                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_GET_CONTROL =>
-        {
-            // The limit (mW) of policy 2: +0x110 in the 580 reply, +0x188 in the 595 one.
-            zero(r620_out);
-            copy(&mut r620_out[0x0c..0x14], &v580_in[0x0c..0x14]);
-            wr32(r620_out, 0x188, rd32(v580_in, 0x110));
-            Ok(())
-        }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
             if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
                 && matches!(

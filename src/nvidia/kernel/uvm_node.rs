@@ -2034,10 +2034,11 @@ impl SysmemPageTree {
             }
             return vid_pt_rd64(&area.window, page.phys + u64::from(offset));
         }
-        // `cpu` is the table's 4 KiB kernel mapping. The GPU only reads a table: a streaming page is mapped
-        // DMA_TO_DEVICE and a page swiotlb could bounce is coherent instead (uvm_node.c
-        // nv_rs_uvm_alloc_pt_page_for_dev), so the CPU copy holds the last `write64`, which stores it with
-        // WRITE_ONCE.
+        // `cpu` is the table's 4 KiB kernel mapping. On this tree only the CPU writes tables,
+        // so the CPU copy holds the last `write64` (stored with WRITE_ONCE). Streaming pages are
+        // mapped DMA_BIDIRECTIONAL and bounceable pages are coherent (uvm_node.c
+        // `nv_rs_uvm_alloc_pt_page_for_dev`); a future GPU writer must call
+        // `nv_rs_uvm_sync_pt_for_cpu` before a `read64` of what it wrote.
         if page.cpu.is_null() {
             return None;
         }
