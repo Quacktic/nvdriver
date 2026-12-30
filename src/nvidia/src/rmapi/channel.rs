@@ -737,8 +737,12 @@ pub trait Engine {
 
     /// The group of the channel that has this instance block starts again after a confirmed stop of the
     /// channel. Each MMU fault of it that still waits for its recovery is from before the stop: it stops no
-    /// channel, and has a report or a line in the log.
-    fn end_mmu_faults(&mut self, _gpu: u32, _instance: u64) {}
+    /// channel, and has a report or a line in the log. Returns `status::OK` only once those faults are
+    /// queued or dropped; any failure keeps the caller from advancing the restart number or enabling the
+    /// channel until a retry succeeds.
+    fn end_mmu_faults(&mut self, _gpu: u32, _instance: u64) -> NvStatus {
+        status::OK
+    }
 
     /// Hands out the errors that the interrupt found on the shader processors (SM) for the channel
     /// that has this instance block since `start_sm_errors` returned `since`, and forgets them.
@@ -4160,7 +4164,13 @@ impl<A: RmAlloc> Table<A> {
             return status::INVALID_STATE;
         };
         // As before the start of a group: an MMU fault from before this start must not stop the channel.
-        engine.end_mmu_faults(channel.gpu, channel.instance.address);
+        let result = engine.end_mmu_faults(channel.gpu, channel.instance.address);
+        if result != status::OK {
+            if let Some(gr_obj) = joined_gr.as_ref() {
+                engine.gr_object_free(channel.gpu, gr_obj);
+            }
+            return result;
+        }
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.flag_3b0 = false;
             channel.number_start();
@@ -5415,7 +5425,10 @@ impl<A: RmAlloc> Table<A> {
         }
         // Also for a member that does not start here: its MMU fault would stop the ones that do.
         for channel in self.members(client, handle).filter(|ch| ch.stop_confirmed) {
-            engine.end_mmu_faults(channel.gpu, channel.instance.address);
+            let result = engine.end_mmu_faults(channel.gpu, channel.instance.address);
+            if result != status::OK {
+                return result;
+            }
         }
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for

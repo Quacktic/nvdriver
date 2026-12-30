@@ -208,8 +208,9 @@ impl RecordingEngine {
 }
 
 impl Engine for RecordingEngine {
-    fn end_mmu_faults(&mut self, _: u32, instance: u64) {
+    fn end_mmu_faults(&mut self, _: u32, instance: u64) -> NvStatus {
         self.log.push(format!("end faults inst={instance:x}"));
+        self.result("end-mmu-faults")
     }
     fn present(&self, _: u32) -> bool {
         self.present
@@ -4528,6 +4529,84 @@ fn a_new_start_ends_the_mmu_faults_of_the_group() {
     for inst in [first, second].map(|ch| ch.instance.address) {
         assert!(at(format!("end faults inst={inst:x}")).is_some_and(|end| end < start));
     }
+}
+
+/// A group start whose old MMU faults cannot be cleaned up is refused before any member gets
+/// a new restart number or is enabled; the later retry starts it once cleanup succeeds.
+#[test]
+fn a_failed_mmu_fault_cleanup_defers_the_group_start() {
+    let (mut world, _) = notifier_world();
+    recover_ch0(&mut world, 31);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    let (old_restart, restarts) = (channel.restart, channel::restarts());
+    assert!(!channel.enabled);
+    world.engine.take();
+    world.engine.fail = Some(("end-mmu-faults", status::BUSY_RETRY));
+    let refused = world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    world.engine.fail = None;
+    assert_eq!(refused, status::BUSY_RETRY.0);
+    let channel = world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .unwrap();
+    assert!(!channel.enabled);
+    assert_eq!(channel.restart, old_restart);
+    let log = world.engine.take();
+    assert!(
+        !log.iter()
+            .any(|step| step.starts_with("bind") || step.starts_with("enable")),
+        "{log:?}"
+    );
+
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(record(&world, CH0).enabled);
+    assert!(channel::restarts() > restarts);
+}
+
+/// A channel that joins a scheduled group is refused when its old MMU faults cannot be cleaned
+/// up: no restart number is given out and it is not bound or enabled until the retry succeeds.
+#[test]
+fn a_failed_mmu_fault_cleanup_refuses_a_channel_joining_a_running_group() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    world.engine.take();
+    world.engine.fail = Some(("end-mmu-faults", status::BUSY_RETRY));
+    let refused = world.channel(COPY_TSG, CH1, &ChannelParams::workload(1, 0, 0));
+    world.engine.fail = None;
+    assert_eq!(refused.0, status::BUSY_RETRY.0);
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH1)
+        .is_none());
+    let log = world.engine.take();
+    assert!(
+        log.iter().any(|step| step.starts_with("end faults")),
+        "{log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|step| step.starts_with("bind") || step.starts_with("enable")),
+        "{log:?}"
+    );
+
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH1, &ChannelParams::workload(1, 0, 0))
+            .0,
+        0
+    );
+    let channel = record(&world, CH1);
+    assert!(channel.bound && channel.enabled && channel.on_runlist);
+    assert_eq!(channel.restart, 0);
 }
 
 /// Also an error of a channel that stays off must not stop the ones of its group that run again.
