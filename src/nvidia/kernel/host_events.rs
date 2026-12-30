@@ -590,10 +590,11 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        // No healthy stall source means no stall enable was attempted: it is not an arm failure, and the
-        // healthy non-stall sources below must still be armed.
-        if rc == crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL {
-            rc = 0;
+        // Without a healthy stall source nothing was enabled and nothing has failed: the non-stall
+        // sources alone decide, and with none of those the arm fails.
+        let no_stall = rc == crate::rmapi_engine::UNMASK_NO_HEALTHY_STALL;
+        if no_stall {
+            rc = -5;
         }
         let retry_pfifo = owner_arm && e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO != 0;
         if e.mask.load(Ordering::Acquire) != 0 || retry_pfifo
@@ -602,7 +603,7 @@ unsafe fn unmask_mode(ctx: *mut c_void, owner_arm: bool) -> i32 {
             // Arm healthy non-stall sources or publish delivery after a successful stall-only arm.
             // A failed stall enable keeps its error: the non-stall result must not overwrite it.
             let hw = e.unmask_hw(owner_arm);
-            if rc == 0 {
+            if rc == 0 || no_stall {
                 rc = hw;
             }
         }

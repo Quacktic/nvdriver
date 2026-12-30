@@ -111,6 +111,7 @@ pub(super) struct RecordingEngine {
     retained_gr_pdbs: Vec<u64>,
     rm_bound_channels: Vec<(u32, u32)>,
     rm_active_groups: Vec<u32>,
+    gr_ctx_needs_gr_object: bool,
     fail_gr_alloc_channel: Option<u32>,
     allow_vram_dma_map: bool,
     can_recover_retained_gr: bool,
@@ -180,6 +181,7 @@ impl Default for RecordingEngine {
             retained_gr_pdbs: Vec::new(),
             rm_bound_channels: Vec::new(),
             rm_active_groups: Vec::new(),
+            gr_ctx_needs_gr_object: false,
             fail_gr_alloc_channel: None,
             allow_vram_dma_map: false,
             can_recover_retained_gr: false,
@@ -456,6 +458,9 @@ impl Engine for RecordingEngine {
     }
     fn group_id_available(&self, _: u32, group: u32) -> bool {
         !self.quarantined_groups.contains(&group)
+    }
+    fn gr_ctx_needs_gr_object(&self, _: u32) -> bool {
+        self.gr_ctx_needs_gr_object
     }
     fn has_active_rm_gr_ctx(&self, _: u32, group: u32) -> bool {
         self.rm_active_groups.contains(&group)
@@ -6855,9 +6860,54 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
     assert_eq!(channel.runlist, 0);
 }
 
+/// On a GP100 with signed graphics firmware UVM installs the graphics context of a channel when it
+/// registers it, and only if the channel has a graphics or compute object then. A first such object
+/// on a channel that UVM has bound without one would run without a context, so it is refused.
+#[test]
+fn gp100_compute_object_after_the_registration_of_its_channel_is_refused() {
+    for (needs_object, registered, expected) in [
+        (true, false, 0),
+        (true, true, status::INVALID_STATE.0),
+        (false, true, 0),
+    ] {
+        let mut world = World::bare();
+        world.engine.gr_ctx_needs_gr_object = needs_object;
+        let client = world.client;
+        world.populate(client);
+        world.compute_group(TSG, SHARE);
+        let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        if registered {
+            assert!(world
+                .node
+                .classes
+                .channels
+                .set_context_bound(client, CH0, true));
+        }
+        world.engine.take();
+        assert_eq!(
+            world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0,
+            expected
+        );
+        let installed = world
+            .engine
+            .take()
+            .iter()
+            .any(|line| line.starts_with("gr-alloc"));
+        assert_eq!(installed, expected == 0);
+        if expected == 0 {
+            // A channel that has one can get another, registered or not.
+            let channels = &mut world.node.classes.channels;
+            assert!(channels.set_context_bound(client, CH0, true));
+            let second = world.alloc(CH0, CH0 + 2, channel::CLASS_COMPUTE, &[]).0;
+            assert_ne!(second, status::INVALID_STATE.0);
+        }
+    }
+}
+
 #[test]
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
-    for boot0 in [0x1300_00a1, 0x1340_00a1] {
+    for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
         let mut world = World::bare();
         let mut facts = GpuFacts::new(boot0, 0x15f8_10de, 0x0000_10de, 0xa1);
         facts.video = v100().facts.unwrap().video;
@@ -6890,6 +6940,25 @@ fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
         world.engine.unavailable_userd_block = Some(0);
         assert_eq!(allocate(&mut world), 0);
         assert_eq!(map_userd(&mut world, &map), status::NOT_SUPPORTED.0);
+        assert!(world.os.userd_calls.is_empty());
+        assert_eq!(world.free(CH0), 0);
+
+        // Validated caller-supplied contiguous video USERD (`params.userd != 0`) still
+        // proceeds through object extent validation and `os.map_video_with_cookie` when
+        // BAR1 takeover is not active.
+        let caller_params = ChannelParams::workload(0, NOTIFIER, SHARE);
+        assert_eq!(
+            world
+                .alloc(
+                    TSG,
+                    CH0,
+                    channel::CLASS_CHANNEL_PASCAL,
+                    &caller_params.bytes()
+                )
+                .0,
+            0
+        );
+        assert_eq!(map_userd(&mut world, &map), 0);
         assert!(world.os.userd_calls.is_empty());
         assert_eq!(world.free(CH0), 0);
 

@@ -557,6 +557,12 @@ pub trait Engine {
         false
     }
 
+    /// Whether UVM gives a channel of `gpu`'s graphics runlist a graphics context only when the
+    /// channel has a graphics or compute object at `UVM_REGISTER_CHANNEL`.
+    fn gr_ctx_needs_gr_object(&self, _gpu: u32) -> bool {
+        false
+    }
+
     /// True while `gpu` holds an active or unconfirmed-retired RM GR context
     /// mapped into hardware page directory `space_pdb` (`0` = `rm_default_pdb`).
     fn has_retained_rm_gr_ctx_in_pdb(&self, _gpu: u32, _space_pdb: u64) -> bool {
@@ -4680,6 +4686,15 @@ impl<A: RmAlloc> Table<A> {
             let external_space = resolver
                 .space(request.client, ch_space)
                 .is_ok_and(|space| space.space.externally_owned);
+            // UVM has bound this channel without a graphics context, and nothing installs one later.
+            if external_space
+                && engine.gr_ctx_needs_gr_object(ch_gpu)
+                && self
+                    .channel_info(request.client, request.parent)
+                    .is_some_and(|info| info.context_bound && !info.has_graphics_object)
+            {
+                return status::INVALID_STATE;
+            }
             rm_managed_gr = !external_space;
             let first_rm_in_group =
                 !external_space && !self.has_group_rm_gr_object(request.client, ch_group);
