@@ -1678,6 +1678,8 @@ static int runtime_kthread_fn(void *data)
 
     nv_rs_pci_call_while_operational(owner->pci, nv_rs_runtime_prepare_hwmon_cb, owner);
     err = nv_rs_gpu_first_open(&owner->key);
+    /* The worker's open returned after its signed GR session was retired. */
+    nv_rs_pci_signed_gr_session_done(owner->pci);
     nv_rs_hwmon_worker_stop(nv_rs_pci_device(owner->pci));
     if (!owner->runtime_parked) {
         owner->runtime_error = err ? err : -EIO;
@@ -2324,8 +2326,9 @@ out_starting:
     atomic_dec(&owner->runtime_starting);
     smp_store_release(&owner->worker_state, err ? NV_RS_WORKER_STOPPED : NV_RS_WORKER_STARTED);
     /* Runtime readiness is published (or the start failed and is retiring), so
-     * this open no longer has a signed start waiting to activate. */
-    nv_rs_pci_signed_gr_handoff_done(pci);
+     * this open no longer has a signed start waiting to activate. A ready signed
+     * session stays live until the runtime worker's open returns. */
+    nv_rs_pci_signed_gr_handoff_done(pci, !err);
     mutex_unlock(&owner->runtime_lock);
     if (do_bar1_restore) {
         nv_rs_rmapi_restore_runtime_bar1_seq(restore_gpu_id, restore_seq);
@@ -2514,6 +2517,11 @@ static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
     }
     stop_err = nv_rs_gpu_owner_runtime_stop_locked(owner, timeout_ms, wait_forever,
                                                  deadline, &retired);
+    /* A stop that owns runtime_lock has completed its request: no signed start
+     * is in flight under that lock, so the cancellation must not outlive the
+     * stop and refuse a later diagnostic open. A stop that timed out above while
+     * waiting for runtime_lock returns early with the cancellation still set. */
+    nv_rs_pci_clear_signed_gr_cancel(owner->pci);
     mutex_unlock(&owner->runtime_lock);
     if (out_err)
         *out_err = stop_err;
@@ -2538,8 +2546,12 @@ bool nv_rs_gpu_owner_runtime_stop_bounded(struct nv_rs_gpu_owner *owner, unsigne
  * shutdown never clears Bus Master while the start can still reach a firmware
  * step or run its activation. The handoff spans from signed_gr_begin to runtime
  * readiness (or the failed open's return), so a start whose firmware phase has
- * already returned is still waited for. Only a signed-GR start sets it: another
- * GPU's startup leaves it clear and keeps the bounded stop its deadline. */
+ * already returned is still waited for. If that start reached readiness after the
+ * bounded stop timed out, its signed session is live in the parked runtime worker;
+ * stop and join that worker while Bus Master is still enabled so the signed
+ * firmware retires before shutdown clears Bus Master. Only a signed-GR start sets
+ * the handoff or live flag: another GPU's startup leaves both clear and keeps the
+ * bounded stop its deadline. */
 void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner)
 {
     unsigned int waited_ms = 0;
@@ -2554,6 +2566,14 @@ void nv_rs_gpu_owner_quiesce_signed_gr(struct nv_rs_gpu_owner *owner)
                      waited_ms);
         msleep(10);
         waited_ms += 10;
+    }
+    if (nv_rs_pci_signed_gr_live(owner->pci)) {
+        int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+
+        if (stop_err)
+            dev_warn(nv_rs_pci_device(owner->pci),
+                     "nvidia_rs: signed GR runtime teardown reported error during shutdown (%d)\n",
+                     stop_err);
     }
 }
 
@@ -2915,8 +2935,9 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
          * Remove joins the callback before retiring and freeing the owner. */
         nv_rs_open_trace("glue-enter");
         ret = nv_rs_gpu_first_open(&owner->key);
-        /* A direct open's signed start has finished activating (or failed). */
-        nv_rs_pci_signed_gr_handoff_done(owner->pci);
+        /* A direct open's signed start has finished activating and retiring its
+         * session (or failed), so no signed session remains live. */
+        nv_rs_pci_signed_gr_handoff_done(owner->pci, false);
     }
     mutex_unlock(&owner->runtime_lock);
     return ret;

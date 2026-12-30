@@ -287,11 +287,24 @@ static void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci)
     assert(pci == active->pci);
     cancel_signed_gr_calls++;
 }
-static int signed_gr_handoff_done_calls;
-static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci)
+static int clear_signed_gr_cancel_calls;
+static void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci)
 {
-    (void)pci;
+    assert(pci == active->pci);
+    clear_signed_gr_cancel_calls++;
+}
+static int signed_gr_handoff_done_calls;
+static void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready)
+{
+    assert(pci == active->pci);
+    (void)ready;
     signed_gr_handoff_done_calls++;
+}
+static int signed_gr_session_done_calls;
+static void nv_rs_pci_signed_gr_session_done(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci);
+    signed_gr_session_done_calls++;
 }
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
 extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
@@ -333,8 +346,10 @@ static void check_reuse(struct nv_rs_gpu_owner *owner)
 static void stop_worker(struct nv_rs_gpu_owner *owner)
 {
     int before = cancel_signed_gr_calls;
+    int clear_before = clear_signed_gr_cancel_calls;
     assert(!nv_rs_gpu_owner_runtime_stop_impl(owner, 1, false, NULL));
     assert(cancel_signed_gr_calls == before + 1);
+    assert(clear_signed_gr_cancel_calls == clear_before + 1);
     check_stop_counts(1);
     assert(owner->runtime_stopping && owner->runtime_task == current);
     assert(open_gpu_locked(owner) == -EBUSY);
@@ -457,8 +472,10 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     assert(signed_gr_handoff_done_calls == handoff_done_before_open + 1);
     if (removal) {
         int stop_err = 1;
+        int clear_before = clear_signed_gr_cancel_calls;
         assert(nv_rs_gpu_owner_runtime_stop_impl(owner, 0, true, &stop_err));
         check_stop_counts(2);
+        assert(clear_signed_gr_cancel_calls == clear_before + 1);
         assert(stop_err == test->expected_error);
     } else {
         mutex_lock(&owner->runtime_lock);

@@ -753,6 +753,8 @@ static struct {
     bool bar1_trigger_aer;
     unsigned int bar1_reads;
     bool signed_gr_cancel;
+    bool signed_gr_live;
+    bool first_open_cancel_blocks;
     int signed_gr_cancel_calls;
     int signed_gr_clear_calls;
     int signed_gr_active_polls;
@@ -808,6 +810,8 @@ static void reset_mock(void)
     M.bar1_trigger_aer = false;
     M.bar1_reads = 0;
     M.signed_gr_cancel = false;
+    M.signed_gr_live = false;
+    M.first_open_cancel_blocks = false;
     M.signed_gr_cancel_calls = 0;
     M.signed_gr_clear_calls = 0;
     M.signed_gr_active_polls = 0;
@@ -1183,9 +1187,18 @@ bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *pci) {
     }
     return active || handoff;
 }
-void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci) {
+void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready) {
     (void)pci;
     M.signed_gr_handoff_done_calls++;
+    M.signed_gr_live = ready;
+}
+void nv_rs_pci_signed_gr_session_done(struct nv_rs_pci *pci) {
+    (void)pci;
+    M.signed_gr_live = false;
+}
+bool nv_rs_pci_signed_gr_live(struct nv_rs_pci *pci) {
+    (void)pci;
+    return M.signed_gr_live;
 }
 struct device *nv_rs_pci_device(struct nv_rs_pci *pci) { return pci ? pci->dev : NULL; }
 static enum mock_hwmon_state mock_hwmon_state(void) {
@@ -1362,6 +1375,8 @@ int nv_rs_gpu_retry_gv100_p0_restore(void *storage) { (void)storage; M.p0_restor
 int nv_rs_gpu_first_open(const struct nv_rs_gpu_key *key) {
     (void)key;
     __atomic_add_fetch(&M.first_open_calls, 1, __ATOMIC_SEQ_CST);
+    if (M.first_open_cancel_blocks && M.signed_gr_cancel)
+        return -ESHUTDOWN;
     if (M.worker_state_owner) {
         bool staging_blocked = M.active_pci->suspend_revoked ||
             nv_rs_gpu_owner_aer_recovering(M.worker_state_owner);
@@ -1685,6 +1700,19 @@ static void test_owner_lifecycle_and_diag_open(void)
     assert(M.registered_misc->fops->open(&inode, &filp) == -EBUSY);
     nv_rs_gpu_owner_set_aer_recovering(owner, false);
 
+    /* A stale signed-GR cancellation refuses the diagnostic open until a bounded
+     * stop completes; that completed stop clears it so the open succeeds. */
+    M.signed_gr_cancel = true;
+    M.first_open_cancel_blocks = true;
+    filp.private_data = M.registered_misc;
+    assert(M.registered_misc->fops->open(&inode, &filp) == -ESHUTDOWN);
+    assert(nv_rs_gpu_owner_runtime_stop_bounded(owner, 0));
+    assert(!M.signed_gr_cancel);
+    filp.private_data = M.registered_misc;
+    assert(M.registered_misc->fops->open(&inode, &filp) == 0);
+    assert(M.registered_misc->fops->release(&inode, &filp) == 0);
+    M.first_open_cancel_blocks = false;
+
     /* Lock operation rejects atomic/interrupt context with -EWOULDBLOCK */
     M.in_atomic_flag = true;
     assert(M.saved_lock(M.saved_owner_ctx) == -EWOULDBLOCK);
@@ -1850,6 +1878,8 @@ static void test_runtime_kthread_and_requests(void)
     assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
     assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
     assert(M.signed_gr_handoff_done_calls == 1);
+    /* The bounded stop that timed out on runtime_lock left its cancel set. */
+    assert(M.signed_gr_cancel);
     M.stop_before_runtime_ready = false;
     M.first_open_ret = 0;
     M.first_open_runs_runtime_loop = true;
@@ -1889,9 +1919,27 @@ static void test_runtime_kthread_and_requests(void)
     M.signed_gr_cancel_calls = 0;
     M.signed_gr_active_polls = 0;
     M.signed_gr_handoff_polls = 3;
+    M.signed_gr_live = false;
     nv_rs_gpu_owner_quiesce_signed_gr(owner);
     assert(M.signed_gr_cancel && M.signed_gr_cancel_calls == 1);
     assert(M.signed_gr_handoff_polls == 0);
+    assert(!nv_rs_gpu_owner_runtime_active(owner));
+
+    /* A signed session that reached readiness after the bounded stop timed out
+     * is still live in the worker: quiesce must retire it before returning. */
+    M.first_open_runs_runtime_loop = true;
+    assert(nv_rs_gpu_owner_runtime_start(owner) == 0);
+    M.signed_gr_live = true;
+    M.signed_gr_cancel_calls = 0;
+    M.signed_gr_handoff_polls = 2;
+    nv_rs_gpu_owner_quiesce_signed_gr(owner);
+    assert(M.signed_gr_handoff_polls == 0);
+    assert(M.signed_gr_cancel_calls == 1);
+    assert(!M.signed_gr_live);
+    assert(!M.signed_gr_cancel);
+    assert(!nv_rs_gpu_owner_runtime_active(owner));
+    assert(strcmp(nv_rs_gpu_owner_worker_state(owner), "stopped") == 0);
+    assert(mock_hwmon_state() == MOCK_HWMON_RETIRED);
 
     /* A direct open that finishes clears the handoff it may have set. */
     assert(M.signed_gr_handoff_done_calls > 0);

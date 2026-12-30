@@ -91,15 +91,19 @@ bool nv_rs_pci_is_aer_recovering(struct nv_rs_pci *pci);
  * by a bounded shutdown/AER stop refuses a new start and every later firmware step
  * before it writes; an active start is reported until its cleanup returns. The
  * handoff stays set from begin until the open that started it reaches runtime
- * readiness or returns, so quiesce waits for activation too. */
+ * readiness or returns, so quiesce waits for activation too. When readiness is
+ * reached, signed_gr_live stays set until the runtime worker's open returns, so
+ * quiesce can retire a session that became ready after its bounded stop timed out. */
 void nv_rs_pci_cancel_signed_gr(struct nv_rs_pci *pci);
 void nv_rs_pci_clear_signed_gr_cancel(struct nv_rs_pci *pci);
 int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *pci);
 int nv_rs_pci_signed_gr_step(struct nv_rs_pci *pci);
 void nv_rs_pci_signed_gr_end(struct nv_rs_pci *pci);
-void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci);
+void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *pci, bool ready);
+void nv_rs_pci_signed_gr_session_done(struct nv_rs_pci *pci);
 bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *pci);
 bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *pci);
+bool nv_rs_pci_signed_gr_live(struct nv_rs_pci *pci);
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *pci);
 void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 /* Process-context metadata lookup only; acquires/releases the target PCI ref.

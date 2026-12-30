@@ -271,6 +271,10 @@ struct nv_rs_pci {
      * started the firmware reaches runtime readiness (or returns), so a shutdown
      * quiesce also waits for the activation after the firmware phase. */
     bool signed_gr_handoff;
+    /* Set when the signed start reaches runtime readiness and cleared once the
+     * runtime worker's open returns, so shutdown can retire a session that became
+     * ready after its bounded stop timed out. */
+    bool signed_gr_live;
     u64 suspend_dma_gen;
     struct nv_rs_pci *next_retained;
     bool retained_dma;
@@ -1902,7 +1906,8 @@ int nv_rs_pci_signed_gr_begin(struct nv_rs_pci *p)
         error = -ENODEV;
     else if (READ_ONCE(p->signed_gr_cancel))
         error = -ESHUTDOWN;
-    else if (READ_ONCE(p->signed_gr_active) || READ_ONCE(p->signed_gr_handoff))
+    else if (READ_ONCE(p->signed_gr_active) || READ_ONCE(p->signed_gr_handoff) ||
+             smp_load_acquire(&p->signed_gr_live))
         error = -EBUSY;
     else {
         WRITE_ONCE(p->signed_gr_active, true);
@@ -1918,11 +1923,21 @@ void nv_rs_pci_signed_gr_end(struct nv_rs_pci *p)
     WRITE_ONCE(p->signed_gr_active, false);
     mutex_unlock(&p->access);
 }
-void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *p)
+void nv_rs_pci_signed_gr_handoff_done(struct nv_rs_pci *p, bool ready)
 {
     if (!p) return;
     mutex_lock(&p->access);
-    WRITE_ONCE(p->signed_gr_handoff, false);
+    if (READ_ONCE(p->signed_gr_handoff)) {
+        smp_store_release(&p->signed_gr_live, ready);
+        smp_store_release(&p->signed_gr_handoff, false);
+    }
+    mutex_unlock(&p->access);
+}
+void nv_rs_pci_signed_gr_session_done(struct nv_rs_pci *p)
+{
+    if (!p) return;
+    mutex_lock(&p->access);
+    smp_store_release(&p->signed_gr_live, false);
     mutex_unlock(&p->access);
 }
 bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *p)
@@ -1931,7 +1946,12 @@ bool nv_rs_pci_signed_gr_active(struct nv_rs_pci *p)
 }
 bool nv_rs_pci_signed_gr_busy(struct nv_rs_pci *p)
 {
-    return p && (READ_ONCE(p->signed_gr_active) || READ_ONCE(p->signed_gr_handoff));
+    return p && (smp_load_acquire(&p->signed_gr_active) ||
+                 smp_load_acquire(&p->signed_gr_handoff));
+}
+bool nv_rs_pci_signed_gr_live(struct nv_rs_pci *p)
+{
+    return p && smp_load_acquire(&p->signed_gr_live);
 }
 u64 nv_rs_pci_suspend_dma_gen(struct nv_rs_pci *p)
 {
