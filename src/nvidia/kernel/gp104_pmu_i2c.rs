@@ -66,6 +66,9 @@ const ACR_UNLOAD_BUNDLE: u32 = 0x0114_13c0;
 const ACR_UNLOAD_SIG_BUNDLE: u32 = 0x0114_10e8;
 const UNLOAD_SCRATCH_MAX: usize = 0x8000;
 
+const MMU_CONTROL: u32 = 0x10_0c80;
+const MMU_CONTROL_QUEUE_MASK: u32 = 0xff_0000;
+const MMU_CONTROL_ACK_BIT: u32 = 0x8000;
 const MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;
 const MMU_INVALIDATE_PDB_HIGH: u32 = 0x10_0cec;
 const MMU_INVALIDATE: u32 = 0x10_0cbc;
@@ -111,9 +114,34 @@ fn pramin_zero_range(
     Ok(())
 }
 
-fn invalidate_mmu_space(guard: &mut LockedGpuRegisters, root_pdb: u64, trigger: u32) -> Result<(), NvStatus> {
-    let pdb_val = ((root_pdb >> 12) as u32) | 0x4;
-    let pdb_hi = (root_pdb >> 44) as u32;
+fn encode_vram_pdb_words(root_pdb: u64) -> (u32, u32) {
+    let pdb_lo = (((root_pdb >> 12) as u32) & 0x0fff_ffff) << 4;
+    let pdb_hi = ((root_pdb >> 40) as u32) & 0xf_ffff;
+    (pdb_lo, pdb_hi)
+}
+
+fn wait_mmu_control_mask(guard: &mut LockedGpuRegisters, mask: u32) -> Result<(), NvStatus> {
+    for _ in 0..50_000 {
+        let ctrl = guard.read(MMU_CONTROL).map_err(|_| NvStatus(0xffff))?;
+        if !legacy_hal::readable_u32(ctrl) {
+            return Err(NvStatus(0xffff));
+        }
+        if (ctrl & mask) != 0 {
+            return Ok(());
+        }
+        // SAFETY: thread-safe busy-wait delay helper.
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(NvStatus(0x65))
+}
+
+fn invalidate_mmu_space(
+    guard: &mut LockedGpuRegisters,
+    root_pdb: u64,
+    trigger: u32,
+) -> Result<(), NvStatus> {
+    let (pdb_val, pdb_hi) = encode_vram_pdb_words(root_pdb);
+    wait_mmu_control_mask(guard, MMU_CONTROL_QUEUE_MASK)?;
     guard
         .write(MMU_INVALIDATE_PDB, pdb_val)
         .map_err(|_| NvStatus(0xffff))?;
@@ -123,14 +151,7 @@ fn invalidate_mmu_space(guard: &mut LockedGpuRegisters, root_pdb: u64, trigger: 
     guard
         .write(MMU_INVALIDATE, trigger)
         .map_err(|_| NvStatus(0xffff))?;
-    for _ in 0..50_000 {
-        if guard.read(MMU_INVALIDATE).map_err(|_| NvStatus(0xffff))? & 0x8000_0000 == 0 {
-            return Ok(());
-        }
-        // SAFETY: thread-safe busy-wait delay helper.
-        unsafe { nv_rs_os_busy_us(1) };
-    }
-    Err(NvStatus(0x65))
+    wait_mmu_control_mask(guard, MMU_CONTROL_ACK_BIT)
 }
 
 struct AcrIo<'a> {
@@ -3654,14 +3675,9 @@ mod tests {
                 fixture_gp104_set_sec2_halted(true);
                 assert_eq!(reconcile_recovery(&lease_b, None), Ok(()));
                 assert_eq!(fixture_gp104_unmaps_count(), 1);
-                assert_eq!(
-                    fixture_gp104_mmu_pdb_lo_value(),
-                    ((layout.sec2_page(1) >> 12) as u32) | 0x4
-                );
-                assert_eq!(
-                    fixture_gp104_mmu_pdb_hi_value(),
-                    (layout.sec2_page(1) >> 44) as u32
-                );
+                let (want_pdb_lo, want_pdb_hi) = encode_vram_pdb_words(layout.sec2_page(1));
+                assert_eq!(fixture_gp104_mmu_pdb_lo_value(), want_pdb_lo);
+                assert_eq!(fixture_gp104_mmu_pdb_hi_value(), want_pdb_hi);
                 assert_eq!(fixture_gp104_sec2_irq_value(), 0x200);
                 assert!(lease_b.gp104_pmu_i2c_recovery().is_clean());
 
@@ -4935,6 +4951,137 @@ mod tests {
                 {
                     let guard = lease.lock_register_io().unwrap();
                     guard.set_gp104_pmu_i2c_recovery(crate::gpu::Gp104PmuI2cRecovery::default());
+                }
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        #[test]
+        fn mmu_invalidate_encodes_vram_pdb_and_polls_mmu_control() {
+            // Quadro P4000 8 GiB BAR0 ground truth (`0x100cb8 = 0x01fffea0`, `0x100cec = 0`).
+            assert_eq!(encode_vram_pdb_words(0x1_fffe_a000), (0x01ff_fea0, 0x0));
+            // >1 TiB boundary: bits [39:12] shifted left by 4 into `lo`, bits [59:40] into `hi`.
+            assert_eq!(encode_vram_pdb_words(0x123_4567_89ab_c000), (0x6789_abc0, 0x1_2345));
+
+            let info = gp104_probe_info();
+            let mut storage = core::mem::MaybeUninit::uninit();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and stack `MaybeUninit<KernelGpu>` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x100, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                unsafe extern "C" {
+                    fn fixture_gp104_set_mmu_ctrl_script(vals: *const u32, len: u32, hold_last: bool);
+                    fn fixture_gp104_clear_mmu_ctrl_script();
+                    fn fixture_gp104_mmu_ctrl_reads_count() -> u32;
+                    fn fixture_gp104_mmu_ctrl_reads_before_trigger_count() -> u32;
+                }
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    // 1. Sequence verifying queue wait ignores ACK bit (0x8000) before trigger and
+                    // ACK wait ignores queue bits (0x10000) after trigger.
+                    let seq = [
+                        0x0000_8000u32,
+                        0x0000_0000,
+                        0x0001_0000,
+                        0x0001_0000,
+                        0x0000_0000,
+                        0x0000_8000,
+                    ];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(seq.as_ptr(), seq.len() as u32, false);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x123_4567_89ab_c000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Ok(())
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 1);
+                    assert_eq!(fixture_gp104_mmu_pdb_lo_value(), 0x6789_abc0);
+                    assert_eq!(fixture_gp104_mmu_pdb_hi_value(), 0x1_2345);
+                    assert_eq!(fixture_gp104_mmu_ctrl_reads_before_trigger_count(), 3);
+                    assert_eq!(fixture_gp104_mmu_ctrl_reads_count(), 6);
+
+                    // 2. Queue-wait timeout: returns 0x65 without writing MMU_INVALIDATE.
+                    let queue_stuck = [0x0000_8000u32];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(queue_stuck.as_ptr(), 1, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0x65))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 0);
+
+                    // 3. ACK-wait timeout: trigger was written once, ACK never arrived -> 0x65.
+                    let ack_stuck = [0x0001_0000u32];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(ack_stuck.as_ptr(), 1, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0x65))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 1);
+
+                    // 4. Unreadable (0xffff_ffff) during queue wait -> 0xffff without trigger.
+                    let bad_q = [0xffff_ffffu32];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(bad_q.as_ptr(), 1, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0xffff))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 0);
+
+                    // 5. Unreadable (0xffff_ffff) during ACK wait -> 0xffff after trigger.
+                    let bad_ack = [0x0001_0000u32, 0xffff_ffff];
+                    fixture_gp104_reset_counters();
+                    fixture_gp104_set_mmu_ctrl_script(bad_ack.as_ptr(), 2, true);
+                    assert_eq!(
+                        invalidate_mmu_space(
+                            &mut guard,
+                            0x1_fffe_a000,
+                            pmu_bar2::INVALIDATE_SPACE
+                        ),
+                        Err(NvStatus(0xffff))
+                    );
+                    assert_eq!(fixture_gp104_unmaps_count(), 1);
+
+                    fixture_gp104_clear_mmu_ctrl_script();
                 }
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);

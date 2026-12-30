@@ -8187,6 +8187,8 @@ pub unsafe extern "C" fn nv_rs_uvm_service_replayable_faults(
         // GA10x/AD10x under GSP-RM: the replayable buffers `uvm_r620` registered (none unless uvm_r620_faults=2) whose
         // pushes need the BAR0 window; the others are passed after the RM API node lock ([`nv_rs_uvm_service_r620`])
         let r620 = with_rmapi_lock(r620_poll);
+        #[cfg(not(nv_rs_edu_guest))]
+        r620_hmm_finish_cancelling();
         if let Some((summary, cancelled_gpu_id)) = serviced {
             if !pages_mapped_out.is_null() {
                 ptr::write(pages_mapped_out, summary.pages_mapped);
@@ -9042,6 +9044,17 @@ fn r620_poll() -> u32 {
     0
 }
 
+/// Clears [`nv_rs_core::uvm::hmm_faults::State::Cancelling`] entries once a fault-service pass finishes so
+/// duplicates and `cancel_precise` re-fetches within the pass stay [`Serviced::NotManaged`], while later passes retry.
+///
+/// # Safety
+/// The caller holds `nv_rs_uvm_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn r620_hmm_finish_cancelling() {
+    // SAFETY: the caller holds `nv_rs_uvm_lock`, under which alone `HMM_DEFERRED` changes.
+    unsafe { (*ptr::addr_of_mut!(HMM_DEFERRED)).clear_cancelling() };
+}
+
 /// The fault poll worker's R620 pass without the RM API node lock (`uvm_node.c`): every GA10x/AD10x replayable buffer
 /// registered with GSP-RM whose pushes need no BAR0 window ([`crate::uvm_r620::poll_without_rm_lock`]), under the
 /// fault service mutex only. `uvm_held`: the worker holds `nv_rs_uvm_lock` (it only tries it), which a GPU in mode 3
@@ -9053,7 +9066,12 @@ fn r620_poll() -> u32 {
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_service_r620(uvm_held: bool) -> u32 {
-    crate::uvm_r620::poll_without_rm_lock(uvm_held)
+    let raw = crate::uvm_r620::poll_without_rm_lock(uvm_held);
+    if uvm_held {
+        // SAFETY: `uvm_held` guarantees the caller holds `nv_rs_uvm_lock`.
+        unsafe { r620_hmm_finish_cancelling() };
+    }
+    raw
 }
 
 #[cfg(nv_rs_edu_guest)]

@@ -455,8 +455,8 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
             mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
             nv_rs_rmapi_node_unlock();
             if (raw > 0) {
-                pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
-                        raw, mapped, replays);
+                pr_info_ratelimited("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=%u replays=%u\n",
+                                    raw, mapped, replays);
             }
             if (retry)
                 break;
@@ -493,7 +493,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         if (uvm_held)
             mutex_unlock(&nv_rs_uvm_lock);
         if (raw > 0)
-            pr_info("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
+            pr_info_ratelimited("nvidia_rs: UVM replayable fault batch serviced: raw=%u mapped=0 replays=0\n", raw);
     }
     if (atomic_read(&nv_rs_uvm_fault_poll_active))
         nv_rs_uvm_hmm_pass();

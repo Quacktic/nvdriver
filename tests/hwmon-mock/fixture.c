@@ -3016,6 +3016,24 @@ static void replay_gp104(void)
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
+static void test_invalidated_temp_limits_clear_only_temp_thresholds(void)
+{
+    reset_slot();
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 68) == 0, "register temp limit invalidation slot");
+    nv_rs_hwmon_set_limits(68, 95000, 93, 96);
+    CHECK(read_power_cap() == 95000000, "power_cap set before temp limit invalidation");
+    CHECK(read_temp_max() == 93000 && read_temp_crit() == 96000,
+          "temp limits set before invalidation");
+    nv_rs_hwmon_invalidate_temp_limits(68);
+    CHECK(read_power_cap() == 95000000, "power_cap preserved across temp limit invalidation");
+    CHECK(read_temp_max() == -ENODATA && read_temp_crit() == -ENODATA,
+          "temp_max and temp_crit cleared by invalidation");
+    nv_rs_hwmon_set_limits(68, 0, 91, 0);
+    CHECK(read_temp_max() == 91000 && read_temp_crit() == -ENODATA,
+          "partial temp limit republish keeps cleared sibling invalid");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -3054,6 +3072,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_invalidate_volt(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_invalidate_temp_limits(77);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -3123,6 +3142,7 @@ int main(void)
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
     test_incremental_mirror_poll_preserves_other_channels_and_fails_closed_on_eio();
+    test_invalidated_temp_limits_clear_only_temp_thresholds();
 #else
     test_disabled_hwmon_stubs();
 #endif

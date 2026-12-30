@@ -84,6 +84,8 @@ static bool nv_rs_hwmon_uses_worker_gv100(unsigned short vendor, unsigned short 
     (void)vendor; (void)device; return false;
 }
 static int nv_rs_hwmon_register(struct pci_dev *pdev) { (void)pdev; return 0; }
+static unsigned int nv_rs_pdev_gpu_id(struct pci_dev *pdev) { (void)pdev; return 0; }
+static void nv_rs_rmapi_hwmon_registered(unsigned int gpu_id) { (void)gpu_id; }
 static bool nv_rs_runtime_engines(void) { return true; }
 """
 

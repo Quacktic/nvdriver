@@ -151,6 +151,9 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 temp_max_c,
                             u32 temp_crit_c);
 
+/* Clear static thermal slowdown/shutdown limits without touching power_cap or live telemetry. */
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id);
+
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 

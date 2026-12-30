@@ -1049,6 +1049,7 @@ void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled) {
     M.rtd3_enabled_calls++;
     M.rtd3_enabled_last = enabled;
 }
+void nv_rs_rmapi_hwmon_registered(u32 gpu_id) { (void)gpu_id; }
 int nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost) {
     (void)gpu_id;
     M.revoke_userd_calls++;
