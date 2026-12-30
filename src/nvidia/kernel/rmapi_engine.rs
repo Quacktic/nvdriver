@@ -13251,8 +13251,21 @@ impl LiveEngine {
     /// unit the RC ring has no room for stays pending (returned, as all bits when the bitmap cannot
     /// be read; no other Maxwell or Pascal path clears an uncaptured unit); the reservation then
     /// marks a retry poll, so the worker queues it again.
+    ///
+    /// The unit read, record reads and `0x259c` acknowledgement run with the live interrupt pass
+    /// excluded: it services the same units and could clear one after this path read it, making
+    /// this path's write clear a newer fault. When the exclusion cannot be taken nothing is
+    /// queued or cleared and every unit stays pending.
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
+        self.with_pascal_mmu_fault_units_exclusive(|| self.queue_pascal_mmu_faults_exclusive())
+            .unwrap_or(u32::MAX)
+    }
+
+    /// [`Self::queue_pascal_mmu_faults`] with the live interrupt pass already excluded: reads the
+    /// units, queues each readable fault and acknowledges only the units read and queued here.
+    #[inline(never)]
+    fn queue_pascal_mmu_faults_exclusive(&self) -> u32 {
         let Some(units) = self.read_pri_register(0x259c) else {
             return u32::MAX;
         };
@@ -13311,8 +13324,18 @@ impl LiveEngine {
     /// again. [`Self::queue_pascal_mmu_faults`] leaves a unit pending while the RC ring is full, and
     /// recovery finds the channel by the instance address: captured after the reuse, the record
     /// would stop the new owner. Stock's service `_nv027958rm` leaves no unit pending [A]. The units of other
-    /// instances stay for the next poll. A record that cannot be read stays too.
+    /// instances stay for the next poll. A record that cannot be read stays too. The unit reads
+    /// and the `0x259c` acknowledgement run with the live interrupt pass excluded, so this write
+    /// cannot acknowledge a fault the pass captured meanwhile.
     fn drop_pascal_mmu_faults_of(&self, instance: u64) {
+        let _ = self.with_pascal_mmu_fault_units_exclusive(|| {
+            self.drop_pascal_mmu_faults_of_exclusive(instance);
+        });
+    }
+
+    /// [`Self::drop_pascal_mmu_faults_of`] with the live interrupt pass already excluded:
+    /// acknowledges only the units read here whose record names `instance`.
+    fn drop_pascal_mmu_faults_of_exclusive(&self, instance: u64) {
         let units = self.read_pri_register(0x259c).unwrap_or(0);
         let own = (0..32u32).filter(|&unit| {
             units & (1 << unit) != 0
@@ -13341,6 +13364,17 @@ impl LiveEngine {
             && self.live_irq_ctx().is_some_and(|ctx| {
                 ctx.armed.load(Ordering::Acquire)
                     && (ctx.active_mask.load(Ordering::Acquire) & PMC_BIT_HUB) != 0
+            })
+    }
+
+    /// Returns `true` while the threaded live PCI IRQ handler actively owns PFIFO stall
+    /// servicing, including the Maxwell and Pascal MMU fault records of `0x259c`.
+    #[inline]
+    fn pfifo_irq_live(&self) -> bool {
+        self.irq_armed
+            && self.live_irq_ctx().is_some_and(|ctx| {
+                ctx.armed.load(Ordering::Acquire)
+                    && (ctx.active_mask.load(Ordering::Acquire) & PMC_BIT_PFIFO) != 0
             })
     }
 
@@ -13625,21 +13659,28 @@ impl LiveEngine {
         }
     }
 
-    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`)
-    /// and synchronized against any in-flight `live_irq_thread` batch publication.
+    /// Runs `f` with `live_irq_thread` excluded from a register latch that both it and this
+    /// engine service, synchronizing out any in-flight batch publication.
     ///
     /// Whenever a Linux IRQ handle is registered (`!self.irq_handle.is_null()`) and not already
-    /// quiesced by an outer caller, quiesces it before running `f` — even if `PMC_BIT_HUB` (or
-    /// all stall banks) recently left `active_mask`, because `live_irq_thread` publishes
-    /// `active_mask` before queuing its captured `FatalFaultBatch`. Preserves already-quiesced
-    /// callers' state, fails closed (`None`) and schedules a delayed refresh/rearm on quiesce
-    /// failure, and rearms via [`finish_quiesced_irq_rearm`] (which masks all PMC banks and
-    /// schedules a delayed refresh/rearm on failure) only when this call acquired the quiesce.
+    /// quiesced by an outer caller, quiesces it before running `f` — even if the relevant stall
+    /// bank recently left `active_mask`, because `live_irq_thread` publishes `active_mask`
+    /// before queuing its captured `FatalFaultBatch`. `live_without_handle` is that bank's
+    /// liveness when no handle is registered. Preserves already-quiesced callers' state, fails
+    /// closed (`None`) and schedules a delayed refresh/rearm on quiesce failure, and rearms via
+    /// [`finish_quiesced_irq_rearm`] (which masks all PMC banks and schedules a delayed
+    /// refresh/rearm on failure) only when this call acquired the quiesce.
     #[inline]
-    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+    fn with_live_irq_exclusive<R>(
+        &self,
+        live_without_handle: bool,
+        f: impl FnOnce() -> R,
+    ) -> Option<R> {
         if self.pci.is_null() {
             return None;
         }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = live_without_handle;
         #[cfg(not(nv_rs_edu_guest))]
         let mut acquired_quiesce_handle: *mut c_void = core::ptr::null_mut();
         #[cfg(not(nv_rs_edu_guest))]
@@ -13647,15 +13688,15 @@ impl LiveEngine {
             if !is_irq_handle_quiesced(self.irq_handle) {
                 // SAFETY: `self.irq_handle` is the registered Linux IRQ adapter owned by this
                 // active engine under `nv_rs_rmapi_lock`; quiescing synchronizes out any
-                // in-flight `live_irq_thread` before touching the shared HUB latch or
-                // cancelling queued RC faults.
+                // in-flight `live_irq_thread` before touching the shared latch or cancelling
+                // queued RC faults.
                 if unsafe { quiesce_irq_handle(self.irq_handle) } != 0 {
                     defer_irq_refresh_retry(self.gpu_id, self.pci);
                     return None;
                 }
                 acquired_quiesce_handle = self.irq_handle;
             }
-        } else if self.hub_irq_live() {
+        } else if live_without_handle {
             return None;
         }
         let result = f();
@@ -13669,6 +13710,21 @@ impl LiveEngine {
             }
         }
         Some(result)
+    }
+
+    /// Runs `f` with exclusive access to the GV100 HUB MMU fault latch (`0x100e4c..0x100e60`)
+    /// and synchronized against any in-flight `live_irq_thread` batch publication.
+    #[inline]
+    fn with_gv100_hub_latch_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.with_live_irq_exclusive(self.hub_irq_live(), f)
+    }
+
+    /// Runs `f` with exclusive access to the Maxwell/Pascal MMU fault units (`0x259c` and
+    /// the records of `0x2800..`) against the live interrupt pass that captures and clears
+    /// the same units.
+    #[inline]
+    fn with_pascal_mmu_fault_units_exclusive<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.with_live_irq_exclusive(self.pfifo_irq_live(), f)
     }
 
     /// Synchronous RC-path counterpart to [`Self::queue_gv100_non_replayable_mmu_fault`]:
@@ -13899,13 +13955,17 @@ impl LiveEngine {
                 });
             });
         }
-        // Queued now, a fault gets a number from before the start.
-        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell())
-            && !self.pci.is_null()
-            && self.queue_pascal_mmu_faults() != 0
-        {
-            // The queue is full.
-            self.drop_pascal_mmu_faults_of(instance);
+        // Queued now, a fault gets a number from before the start. The unit read, queue and
+        // clear run with the live interrupt pass excluded, so a fault the pass captured
+        // cannot be cleared again from a stale units word; when exclusion cannot be taken
+        // every unit stays pending.
+        if (self.arch_mode.is_pascal() || self.arch_mode.is_maxwell()) && !self.pci.is_null() {
+            let _ = self.with_pascal_mmu_fault_units_exclusive(|| {
+                if self.queue_pascal_mmu_faults_exclusive() != 0 {
+                    // The queue is full.
+                    self.drop_pascal_mmu_faults_of_exclusive(instance);
+                }
+            });
         }
         if dropped != 0 {
             // SAFETY: `pci` is null or the live handle of this engine; a null one gives no note.
@@ -24394,6 +24454,188 @@ mod tests {
         assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
         assert!(mock_writes_to(0x259c).is_empty());
         assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+        eng.clear_and_free();
+    }
+
+    /// Channel start reads, queues and clears Pascal MMU fault units with the live IRQ handle
+    /// quiesced, so the interrupt pass cannot clear a unit behind it and leave this path's write
+    /// acknowledging a newer fault. Only the units read and queued here are acknowledged.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_channel_start_reads_and_clears_mmu_units_with_the_live_irq_quiesced() {
+        const GPU: u32 = 0x5a01;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a01usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        eng.end_mmu_faults_waiting(GPU, 0x1234_5000, &mut || {});
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+        }
+        assert!(!is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(
+                0x1234_5000,
+                nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
+                0,
+                0xdead_0000,
+                0x80,
+            )]
+        );
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
+    /// Instance free drops the units naming the freed block with the live IRQ handle quiesced;
+    /// another instance's pending unit is left for the next poll.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_instance_free_reads_and_clears_mmu_units_with_the_live_irq_quiesced() {
+        const GPU: u32 = 0x5a02;
+        const OLD: u64 = 0x1234_5000;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let regs = [
+            (0x259c, (1 << 3) | (1 << 7)),
+            (0x2870, 0x1002_2345),
+            (0x2874, 0x1000),
+            (0x2878, 0),
+            (0x287c, 0),
+        ];
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &regs);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a02usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        eng.instance_free(GPU, 0, Instance { address: OLD, aperture: Aperture::Video });
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 1);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 1);
+        }
+        assert!(!is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
+        eng.clear_and_free();
+    }
+
+    /// A live IRQ handle that cannot be quiesced stops both Pascal paths before they read or
+    /// clear the units: nothing is queued, `0x259c` is untouched and every unit stays pending.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_mmu_fault_paths_leave_units_pending_when_the_live_irq_cannot_be_quiesced() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        for (gpu, free) in [(0x5a03u32, false), (0x5a04u32, true)] {
+            let mock = MockPraminGuard::install();
+            RC_RING_FULL.with(|f| f.set(false));
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            clear_gr_reset_deferred(gpu);
+            let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+            eng.gpu_id = gpu;
+            let fake_irq_handle = (gpu as usize) as *mut c_void;
+            eng.irq_handle = fake_irq_handle;
+            register_live_irq_handle(gpu, fake_irq_handle);
+            // SAFETY: host-test-only IRQ control hook returning -EIO on quiesce.
+            unsafe { nv_rs_test_irq_ctl_arm(true, -5, 0) };
+            if free {
+                eng.instance_free(
+                    gpu,
+                    0,
+                    Instance { address: 0x1234_5000, aperture: Aperture::Video },
+                );
+            } else {
+                eng.end_mmu_faults_waiting(gpu, 0x1234_5000, &mut || {});
+            }
+            // SAFETY: reads host-test-only counters armed above.
+            unsafe {
+                assert_eq!(nv_rs_test_irq_quiesce_calls(), 1, "free={free}");
+                assert_eq!(nv_rs_test_irq_arm_calls(), 0, "free={free}");
+            }
+            assert!(mock_writes_to(0x259c).is_empty(), "free={free}");
+            assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()), "free={free}");
+            assert!(take_irq_rearm_after_gr_reset(gpu), "free={free}");
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().as_slice(),
+                    &[(gpu, IRQ_REFRESH_RETRY_DELAY_MS)],
+                    "free={free}"
+                );
+                v.borrow_mut().clear();
+            });
+            clear_gr_reset_deferred(gpu);
+            // SAFETY: resets host-test IRQ hook before teardown.
+            unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+            register_live_irq_handle(gpu, core::ptr::null_mut());
+            eng.irq_handle = core::ptr::null_mut();
+            eng.clear_and_free();
+        }
+    }
+
+    /// The polled service already quiesced the live IRQ handle: the Pascal unit read and clear
+    /// reuse that quiesce and do not rearm it.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_mmu_fault_units_preserve_an_outer_irq_quiesce() {
+        const GPU: u32 = 0x5a05;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_ctl_arm(armed: bool, quiesce_rc: i32, arm_rc: i32);
+            fn nv_rs_test_irq_quiesce_calls() -> u32;
+            fn nv_rs_test_irq_arm_calls() -> u32;
+        }
+        let mock = MockPraminGuard::install();
+        RC_RING_FULL.with(|f| f.set(false));
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[]);
+        eng.gpu_id = GPU;
+        let fake_irq_handle = 0x5a05usize as *mut c_void;
+        eng.irq_handle = fake_irq_handle;
+        register_live_irq_handle(GPU, fake_irq_handle);
+        set_irq_handle_quiesced(fake_irq_handle, true);
+        // SAFETY: host-test-only IRQ control hook in `tests/kernel-unit/ffi.c`.
+        unsafe { nv_rs_test_irq_ctl_arm(true, 0, 0) };
+        assert_eq!(eng.queue_pascal_mmu_faults(), 0);
+        // SAFETY: reads host-test-only counters armed above.
+        unsafe {
+            assert_eq!(nv_rs_test_irq_quiesce_calls(), 0);
+            assert_eq!(nv_rs_test_irq_arm_calls(), 0);
+        }
+        assert!(is_irq_handle_quiesced(fake_irq_handle));
+        assert_eq!(mock_writes_to(0x259c), [1 << 3]);
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().len()), 1);
+        // SAFETY: resets host-test IRQ hook before teardown.
+        unsafe { nv_rs_test_irq_ctl_arm(false, 0, 0) };
+        register_live_irq_handle(GPU, core::ptr::null_mut());
+        eng.irq_handle = core::ptr::null_mut();
         eng.clear_and_free();
     }
 
