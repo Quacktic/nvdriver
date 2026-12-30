@@ -16346,6 +16346,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                 .memory
                 .release_bar1_mappings_for_gpu(&mut KernelOs, gpu_id);
             let _ = crate::ga10x::end(gpu_id, true);
+            // `ga10x::end` may briefly drop `nv_rs_rmapi_node_lock` while waiting for an external
+            // KCB dispatcher to drop its slot ref; re-invalidate before mutating `node`.
+            crate::gsp_route::invalidate_fast_nonstall_table();
             // A waited teardown already dropped the channel without closing. Closing
             // again would leave scrub-on-free off for the rest of this load.
             if ga10x_scrub_armed(gpu_id) {

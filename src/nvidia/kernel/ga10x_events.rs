@@ -1391,14 +1391,12 @@ impl Events {
     /// `client` when `h_event == 0`) without blocking. If a matching callback is currently
     /// executing on another thread, returns `Some(seq)` so the caller can pin the slot and join
     /// that execution via [`Self::wait_kernel_cb_exec`] strictly outside `nv_rs_rmapi_node_lock`.
-    #[allow(dead_code)]
     pub(crate) fn cancel_queued_kernel_cb(&self, client: u32, h_event: u32) -> Option<u32> {
         self.kcb.cancel_queued(client, h_event)
     }
 
     /// Waits until the callback execution observed at `seq` by [`Self::cancel_queued_kernel_cb`]
     /// has returned. Caller must NOT hold `nv_rs_rmapi_node_lock`.
-    #[allow(dead_code)]
     pub(crate) fn wait_kernel_cb_exec(&self, seq: u32) {
         self.kcb.wait_exec(seq);
     }
@@ -1406,6 +1404,7 @@ impl Events {
     /// Cancels all queued `0x78`/`0x7e` callbacks for `(client, h_event)` (or all callbacks for
     /// `client` when `h_event == 0`) and waits until any currently executing matching callback
     /// returns so the caller can safely free callback state.
+    #[cfg(test)]
     pub(crate) fn cancel_kernel_cb(&self, client: u32, h_event: u32) {
         self.kcb.cancel(client, h_event);
     }
@@ -1486,9 +1485,7 @@ pub(crate) fn dispatch_one_modeset(pm: PendingModeset) {
         crate::modeset_ffi::dispatch_irq(kind, pm.gpu_id, head_or_dpy, unplug_mask, Some(vblank_edges));
         true
     });
-    if let Some(g) = crate::ga10x::get(pm.gpu_id) {
-        g.events().dispatch_kernel_cbs();
-    }
+    crate::ga10x::dispatch_pending_kcb_for_gpu(pm.gpu_id);
     if SEMSURF_KCB.has_pending() {
         SEMSURF_KCB.dispatch();
     }
