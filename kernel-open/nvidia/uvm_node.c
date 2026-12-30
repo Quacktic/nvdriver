@@ -3139,9 +3139,9 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
         return err;
     }
     if (nv_rs_runtime_engines())
-        pr_info("nvidia_rs: UVM open caller_libcuda=%s open_module=%d\n",
-                caller_ver_len ? caller_ver : "-",
-                nv_rs_uvm_file_open_module(handle->state) ? 1 : 0);
+        pr_debug("nvidia_rs: UVM open caller_libcuda=%s open_module=%d\n",
+                 caller_ver_len ? caller_ver : "-",
+                 nv_rs_uvm_file_open_module(handle->state) ? 1 : 0);
     file->f_mapping = handle->mapping;
     mutex_lock(&nv_rs_uvm_lock);
     list_add(&handle->link, &nv_rs_uvm_handles);

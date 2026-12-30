@@ -17,11 +17,14 @@ import argparse
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+cargo_rustfmt = runpy.run_path(str(Path(__file__).resolve().with_name("_generator_paths.py")))["cargo_rustfmt"]
+
 SOURCE = ROOT / "analysis/closed-driver-580/first-open-spine.json"
 TARGET = ROOT / "src/nvidia/src/gpu/engine_set_tables.rs"
 SLOTS = ("ConstructEngine", "InitMissing", "PreInitLocked", "PreInitUnlocked", "InitLocked",
@@ -51,15 +54,7 @@ def find_rustfmt() -> str:
     which = shutil.which("rustfmt")
     if which:
         return which
-    candidates = []
-    cargo_home = os.environ.get("CARGO_HOME")
-    if cargo_home:
-        candidates.append(Path(cargo_home) / "bin/rustfmt")
-    candidates.append(Path.home() / ".cargo/bin/rustfmt")
-    for candidate in candidates:
-        if candidate.is_file():
-            return str(candidate)
-    raise SystemExit("rustfmt not found; set RUSTFMT or add rustfmt to PATH")
+    return cargo_rustfmt()
 
 
 def render():

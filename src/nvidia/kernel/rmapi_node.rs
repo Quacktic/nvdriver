@@ -13150,13 +13150,16 @@ unsafe fn rc_recover_fault_inner(
                 // `nv_rs_runtime_gr_reset_complete` wakes the deferred PGRAPH worker.
                 // Re-check after setting the flag so a reset that completed right before
                 // the store still schedules the wakeup.
-                mask_all_or_fail_close_irq_for_gpu(gpu_id, irq_handle);
+                let _ = crate::rmapi_engine::mask_all_after_rearm_failure_pci(
+                    pci_for_note,
+                    irq_handle,
+                );
                 crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id, pci_for_note);
                 if !crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note) {
                     crate::rmapi_engine::notify_gr_reset_complete(pci_for_note);
                 }
             } else {
-                finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+                crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
             }
         } else if !refresh_ok {
             // Initial/recovery binding or arming failed transiently while no live IRQ
@@ -13504,6 +13507,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             }
             let poll_outcome =
                 engines.service_interrupts_for_gpu_outcome(gpu_id, &mut follow_up_faults);
+            if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+                let _ = eng.resume_gv100_hub_irq_if_paused();
+            }
             if deferred_rearm
                 && !irq_quiesced
                 && let Some(eng) = engines.by_gpu_mut(gpu_id)
@@ -13551,7 +13557,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
             crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         } else if irq_quiesced {
-            finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
+            crate::rmapi_engine::finish_quiesced_irq_rearm(gpu_id, irq_handle, pci_for_note);
         }
     }
 }
@@ -13586,54 +13592,6 @@ unsafe fn quiesce_live_irq_for_gpu(gpu_id: u32, irq_handle: *mut core::ffi::c_vo
     }
     // SAFETY: Any `&mut LiveEngine` borrow above has ended; `irq_handle` is live.
     unsafe { crate::rmapi_engine::quiesce_irq_handle(irq_handle) }
-}
-
-/// Masks all PMC interrupt banks for `gpu_id` (dropping `&mut LiveEngine` before
-/// calling C IRQ teardown helpers) and fail-closes `irq_handle` if masking cannot
-/// be verified.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock` with no active `LIVE_ENGINES` borrow, and
-/// `irq_handle` belongs to `gpu_id`.
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn mask_all_or_fail_close_irq_for_gpu(gpu_id: u32, irq_handle: *mut core::ffi::c_void) {
-    let masked_ok = {
-        // SAFETY: Caller holds `nv_rs_rmapi_lock` with no active `LIVE_ENGINES` borrow.
-        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-        engines
-            .by_gpu_mut(gpu_id)
-            .is_none_or(crate::rmapi_engine::LiveEngine::mask_all_after_rearm_failure)
-    };
-    if !masked_ok {
-        // SAFETY: `irq_handle` is the live IRQ owner and `&mut LiveEngine` is dropped.
-        unsafe { crate::rmapi_engine::fail_closed_irq_handle(irq_handle) };
-    }
-}
-
-/// Rearms a quiesced live IRQ handle and resets refresh retry accounting on
-/// success. On rearm failure, verifies all PMC banks are masked (fail-closing
-/// `irq_handle` if masking fails) and schedules a bounded delayed retry.
-///
-/// # Safety
-/// Caller holds `nv_rs_rmapi_lock` with no `&mut LiveEngine` borrow active,
-/// and `irq_handle` / `pci_for_note` belong to `gpu_id`.
-#[cfg(not(nv_rs_edu_guest))]
-unsafe fn finish_quiesced_irq_rearm(
-    gpu_id: u32,
-    irq_handle: *mut core::ffi::c_void,
-    pci_for_note: *mut core::ffi::c_void,
-) {
-    // SAFETY: Caller holds `nv_rs_rmapi_lock` with no `&mut LiveEngine` borrow active.
-    let rearm_err = unsafe { crate::rmapi_engine::rearm_irq_handle(irq_handle) };
-    if rearm_err != 0 {
-        // SAFETY: Caller guarantees `pci_for_note` is the GPU's live PCI handle or null.
-        unsafe { crate::rmapi_engine::note_irq_rearm_failure(pci_for_note, rearm_err) };
-        // SAFETY: Caller holds `nv_rs_rmapi_lock` and `rearm_irq_handle` has returned.
-        unsafe { mask_all_or_fail_close_irq_for_gpu(gpu_id, irq_handle) };
-        crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
-        return;
-    }
-    crate::rmapi_engine::reset_irq_refresh_retries(gpu_id);
 }
 
 /// Retries any pending RC `SCHED_DISABLE` restore holds across active engines, and the channel
@@ -14928,6 +14886,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
+                (&mut *node).classes.memory.drop_video_cache(gpu_id);
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     clear_live_fan_slot(None, gpu_id);

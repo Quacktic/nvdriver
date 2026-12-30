@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exact selected020153 base-level cache-prefix stores from original inference."""
 from pathlib import Path
-import argparse, hashlib, json, os, re, shutil, subprocess
+import argparse, hashlib, json, os, re, runpy, shutil, subprocess
 
 
 def find_rustfmt(repo_root):
@@ -24,8 +24,8 @@ def find_rustfmt(repo_root):
     if which:
         return which
     toolchain = re.search(r'channel\s*=\s*"([^"]+)"', (repo_root / 'rust-toolchain.toml').read_text()).group(1)
-    rustup_home = Path(os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')))
-    return str(rustup_home / 'toolchains' / f'{toolchain}-x86_64-unknown-linux-gnu/bin/rustfmt')
+    paths = runpy.run_path(str(Path(__file__).resolve().with_name('_clock_rustfmt.py')))
+    return str(paths['pinned_rustfmt'](toolchain))
 
 
 def main(argv=None):

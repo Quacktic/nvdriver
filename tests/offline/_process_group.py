@@ -8,13 +8,53 @@ from threading import current_thread, main_thread
 import time
 
 
+def _restore_handlers(handlers):
+    items = [
+        (signum, handler)
+        for signum, handler in handlers.items()
+        if handler is not None
+    ]
+    if not items:
+        return
+    # Restore SIGINT last so SIGINT remains deferred while earlier handlers
+    # are restored even on platforms without pthread_sigmask.
+    items = [i for i in items if i[0] != signal.SIGINT] + [
+        i for i in items if i[0] == signal.SIGINT
+    ]
+    prev_mask = None
+    if hasattr(signal, "pthread_sigmask"):
+        prev_mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signum for signum, _ in items}
+        )
+    first_exc = None
+    idx = 0
+    try:
+        while idx < len(items):
+            try:
+                signum, handler = items[idx]
+                signal.signal(signum, handler)
+                idx += 1
+            except (KeyboardInterrupt, SystemExit) as exc:
+                if first_exc is None:
+                    first_exc = exc
+            except Exception as exc:
+                if first_exc is None:
+                    first_exc = exc
+                idx += 1
+    finally:
+        if prev_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, prev_mask)
+    if first_exc is not None:
+        raise first_exc
+
+
 @contextmanager
 def termination_as_exit():
     """Unwind on termination signals so the private child group can be killed."""
     if current_thread() is not main_thread():
         yield
         return
-    installed = []
+    installed = {}
     exiting = False
 
     def terminate(signum, _frame):
@@ -26,12 +66,35 @@ def termination_as_exit():
     try:
         for signum in (signal.SIGTERM, signal.SIGHUP):
             if signal.getsignal(signum) == signal.SIG_DFL:
+                installed[signum] = signal.SIG_DFL
                 signal.signal(signum, terminate)
-                installed.append(signum)
         yield
     finally:
-        for signum in installed:
-            signal.signal(signum, signal.SIG_DFL)
+        _restore_handlers(installed)
+
+
+@contextmanager
+def _defer_cancellation(signals=(signal.SIGINT, signal.SIGTERM, signal.SIGHUP)):
+    """Record the first arrival of each signal without changing signal masks."""
+    pending = []
+    seen = set()
+    handlers = {}
+
+    def record(signum, frame):
+        if signum not in seen:
+            seen.add(signum)
+            pending.append((handlers[signum], signum, frame))
+
+    try:
+        if current_thread() is main_thread():
+            for signum in signals:
+                handler = signal.getsignal(signum)
+                if callable(handler):
+                    handlers[signum] = handler
+                    signal.signal(signum, record)
+        yield pending
+    finally:
+        _restore_handlers(handlers)
 
 
 def _owns_group(proc, error):
@@ -213,7 +276,18 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
             signum = None
             try:
                 try:
-                    proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+                    pending = []
+                    try:
+                        with _defer_cancellation() as pending:
+                            proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+                    finally:
+                        ordered = [p for p in pending if p[1] != signal.SIGINT] + [
+                            p for p in pending if p[1] == signal.SIGINT
+                        ]
+                        for handler, pending_signum, frame in ordered:
+                            handler(pending_signum, frame)
+                            if disarm() is not None:
+                                break
                     arm(on_terminate=defer_sigint)
                     stdout, stderr = _communicate(proc, input, timeout)
                     succeeded = True
@@ -228,23 +302,37 @@ def run_process_group(argv, *, timeout, check=False, capture_output=False, input
                     signum = disarm()
                 if signum is not None:
                     suppress_sigint_resend(True)
+                cleanup_pending = []
                 if proc is not None:
                     if not succeeded:
                         # An unreaped leader pins the PGID, even if a descendant
                         # alone holds a pipe open. Cleanup errors must not replace
                         # the communication failure.
-                        _cleanup_group(
-                            proc,
-                            failed_error,
-                            signum,
-                            termination_grace=termination_grace,
-                        )
+                        with _defer_cancellation(
+                            signals=(signal.SIGTERM, signal.SIGHUP)
+                        ) as cleanup_pending:
+                            _cleanup_group(
+                                proc,
+                                failed_error,
+                                signum,
+                                termination_grace=termination_grace,
+                            )
                     for stream in (proc.stdin, proc.stdout, proc.stderr):
                         if stream is not None:
                             # communicate already closed its pipes on success. A failed
                             # flush during cleanup must not mask a communication error.
                             with suppress(OSError):
                                 stream.close()
+                if signum is None and cleanup_pending:
+                    for handler, pending_signum, frame in cleanup_pending:
+                        try:
+                            handler(pending_signum, frame)
+                        except BaseException:
+                            suppress_sigint_resend(True)
+                            raise
+                        if disarm() is not None:
+                            suppress_sigint_resend(True)
+                            break
 
     result = subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     if check:

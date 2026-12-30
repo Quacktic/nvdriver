@@ -59,7 +59,12 @@ Key module parameters:
 - `vram_limit_mb=0` *(opt-in)*: Caps exposed VRAM size in MiB (useful for testing or isolating bad memory regions).
 - `v100_internal_vram_mb=0` *(default, read-only `0444`, requires module reload)*: GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks, runlists, and GR contexts, in MiB (`0` = automatic stock-aligned FB-scaled reserve `212 MiB + ceil(FB / 512)` rounded up to an even MiB: `276 MiB` on 32 GiB and `244 MiB` on 16 GiB; explicit non-zero values are clamped to `192..1024` and rounded up to an even MiB, e.g. `512` restores the historical 512 MiB layout while `192` trims the reserve to the floor, returning +84 MiB on 32 GiB vs automatic `276 MiB`; ignored when `vram_limit_mb` clamps below 1 GiB). Bring-up notes `0x4957_0001` / `0x4957_0002` log the allocator window size excluding the 48 MiB top guard (`effective_reserve - 48 MiB`, e.g. `228 MiB` at default `276 MiB` on 32 GiB, `196 MiB` at default `244 MiB` on 16 GiB, `464 MiB` at explicit `512`) and bump-cursor usage in KiB at activate/deactivate.
 - `idle_pstate=1` *(default, runtime-writable `0644`; plus `idle_pstate_delay_s=5`, `idle_pstate_gpc_khz=0`)*: Built-in headless idle P-state governor (steps GPC & LOGIC rail to P8 `300 MHz / 650 mV` after `idle_pstate_delay_s` and wakes immediately on activity).
-- `hwmon_poll_ms` *(runtime-writable `0644`)*: Cache TTL in ms for on-demand GSP-RM `hwmon` telemetry polling.
+- `hwmon_poll_ms` *(default `500`, runtime-writable `0644`)* sets the minimum interval in ms between on-demand
+  `hwmon` polls. `0` disables active polls and the RUSD observer. While the RUSD provider is live, the observer polls
+  at intervals of at most 500 ms and stops at the first tick five seconds or more after the last refresh-capable
+  sysfs read. A read resumes observation when the provider is available. If a sample's age cannot be established
+  after a gap, the read can return `ENODATA` until a fresh measurement arrives. GSP-RM collection into the buffer
+  continues independently of host polling.
 - `gsp_abi=620` *(default)*: Selects R620 MCTP+NVDM framing (`580` for `580.178.04` compat). In auto mode the separate GSP path reports `620.85.02` to userspace and probes compatible `620.70.06`, `620.73.04`, or `620.85.02` firmware in that order; the default GA10x path uses R580 firmware. See [GSP firmware](GSP_FIRMWARE.md).
 - With `driver_version=auto` and `strict_version_check=0` *(defaults)*, each open file keeps the version it negotiates. Files that skip negotiation use a shared fallback that tracks the most recently negotiated version.
   On hosts with mixed userspace versions, running a 620-series `nvidia-smi` can therefore change the version seen by a later 580-series CUDA process and cause `cuInit` to fail with error 803 ([#1581](https://github.com/nvdriver/nvdriver/issues/1581)).
@@ -77,12 +82,35 @@ Key module parameters:
 Every GPU exposes a Linux `hwmon` sensor node (`name = nvdriver`) readable by `lm-sensors`, `btop`, `nvtop`, and Prometheus `node_exporter`. GV100 clocks can be adjusted live without reloading `nvidia_rs.ko`:
 
 ```sh
-# Read live per-GPU sensors directly from sysfs (no libnvidia-ml.so required)
+# Report board power in microwatts from each nvdriver hwmon node.
 for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)%"
+  [ "$(cat "$h/name" 2>/dev/null)" = nvdriver ] || continue
+  if [ -e "$h/power1_input" ]; then
+    field=power1_input
+    source=instantaneous
+  else
+    field=power1_average
+    source=legacy_unqualified
+  fi
+  value=$(cat "$h/$field" 2>/dev/null) || value=
+  case "$value" in
+    ''|*[!0-9]*) value=unavailable ;;
+  esac
+  printf '%s power_uw=%s power_source=%s\n' "$h" "$value" "$source"
 done
+```
 
+The tuner, GDDR5X VRAM gate and GA10x guest check prefer instantaneous `power1_input` in µW. They select
+`power1_average` only when reading `power1_input` returns `ENOENT`. A missing sample (`ENODATA`), a permission
+error or a malformed reading leaves a gap. Older drivers can serve a single sample under `power1_average`,
+so the tools label that statistic `legacy_unqualified`. A windowed average requires a verified averaging window.
+
+The GDDR5X VRAM gate records the available raw filenames in `hwmon_before` and `hwmon_after` with a
+`power_source` label. These observations are diagnostic. The guest GA10x hwmon check requires a positive board
+power observation at or below 2 kW, a positive reported cap, and the existing thermal comparison. An expired,
+unreadable, or malformed `power1_input` fails that check when the attribute exists.
+
+```sh
 # Tune GV100 GPC NAFLL clock live (takes effect within 1 s, no reload)
 echo 160 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1200 MHz
 echo 172 | sudo tee /sys/module/nvidia_rs/parameters/v100_p0_gpc_ndiv   # 1290 MHz

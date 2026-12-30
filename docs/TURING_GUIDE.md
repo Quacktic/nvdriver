@@ -357,14 +357,10 @@ fields with no `Invalid Argument` entries. With matched `580.178.04` userspace, 
 (verify with `nvidia-smi -q -d POWER`),
 and NVML fan control (`nvmlDeviceSetFanSpeed_v2`) works.
 
-Native `hwmon` telemetry works without NVML:
-
-```sh
-for h in /sys/class/hwmon/hwmon*; do
-  [ "$(cat "$h/name" 2>/dev/null)" = "nvdriver" ] && \
-    echo "$h: $(( $(cat $h/temp1_input)/1000 ))C $(( $(cat $h/power1_average)/1000000 ))W gpc=$(cat $h/gpc_clock_mhz)MHz mem=$(cat $h/mem_clock_mhz)MHz util=$(cat $h/gpu_util_pct)% memutil=$(cat $h/mem_util_pct)%"
-done
-```
+Native `hwmon` telemetry works without NVML. The sensor directory also provides `temp1_input` in
+millidegrees Celsius, `gpc_clock_mhz` and `mem_clock_mhz` in MHz, and `gpu_util_pct` and `mem_util_pct`
+in percent. The board-power example handles both the newer and legacy filenames.
+[Read board power through hwmon](MODULE_PARAMETERS.md#live-sysclasshwmon-telemetry--runtime-clock-tuning)
 
 ### 6.3 CUDA smoke checks
 

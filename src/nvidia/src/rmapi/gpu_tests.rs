@@ -12071,6 +12071,12 @@ fn gsp_rm_uses_gsp_rm_arch_detection() {
     }
 }
 
+/// A node made in a frame of its own: a test with several nodes does not fit on the stack of a test thread.
+#[inline(never)]
+fn boxed_node() -> Box<Node> {
+    Box::new(Node::new())
+}
+
 #[test]
 fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     use super::memory::Backing;
@@ -12079,7 +12085,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     //    Display (0x0073, 0xc670, 0xc67d, 0xc67e), DispSfUser (0xc671 -> BAR0 0x6f0000),
     //    SemaphoreSurface (0x00da), MemoryExport (0x00e0), Hopper usermode (0xc661 -> BAR0 0x010000).
     {
-        let mut node = Box::new(Node::new());
+        let mut node = boxed_node();
         node.gpus
             .add(gsp_gpu(0, 0x0100, 0x2204, 0x1720_00a1))
             .unwrap();
@@ -12157,7 +12163,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     // 2. Ada AD102 (boot0 = 0x1920_00a1): 3D (0xc997), Display (0x0073, 0xc770, 0xc77d, 0xc67e, 0xc67b, 0xc67a),
     //    DispSfUser (0xc771 -> BAR0 0x6f0000), DispCapabilities (0xc773 -> BAR0 0x640000).
     {
-        let mut node = Box::new(Node::new());
+        let mut node = boxed_node();
         node.gpus
             .add(gsp_gpu(0, 0x0200, 0x2684, 0x1920_00a1))
             .unwrap();
@@ -12215,7 +12221,7 @@ fn gsp_rm_desktop_classes_and_bar0_windows_allocate_cleanly() {
     //    DispSfUser (0xca71 -> BAR0 0x6f0000), DispCapabilities (0xca73 -> BAR0 0x640000),
     //    Blackwell usermode (0xc761 -> BAR0 0xbb0000), SemaphoreSurface (0x00da), MemoryExport (0x00e0).
     {
-        let mut node = Box::new(Node::new());
+        let mut node = boxed_node();
         node.gpus
             .add(gsp_gpu(0, 0x0300, 0x2b85, 0x1b20_00a1))
             .unwrap();

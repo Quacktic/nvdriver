@@ -41,7 +41,9 @@ pub struct NvkmsModeTiming {
     pub refresh_mhz: u32,
     pub preferred: u8,
     pub source: u8,
-    pub pad: [u8; 2],
+    /// CTA Short Video Descriptor code for the indexed mode description, or zero.
+    pub cta_vic: u8,
+    pub pad: u8,
 }
 
 // NvKmsValidateModeIndexReply::NvKmsModeSource in the public 580 NVKMS ABI.
@@ -67,7 +69,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_000,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 74_250,
@@ -86,7 +89,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_000,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 65_000,
@@ -105,7 +109,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_004,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 40_000,
@@ -124,7 +129,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 60_317,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
     NvkmsModeTiming {
         pixel_clock_khz: 25_175,
@@ -143,7 +149,8 @@ const FALLBACK_MODES: [NvkmsModeTiming; 5] = [
         refresh_mhz: 59_940,
         preferred: 0,
         source: MODE_SOURCE_VESA,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     },
 ];
 
@@ -175,7 +182,8 @@ const fn edid_raster(
         refresh_mhz: compute_refresh_mhz(pixel_clock_khz * fields, htotal, vtotal),
         preferred: 0,
         source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     }
 }
 
@@ -902,7 +910,8 @@ fn cta_vic_table(vic: u8, w_mm: u32, h_mm: u32) -> Option<NvkmsModeTiming> {
         refresh_mhz,
         preferred: 0,
         source: MODE_SOURCE_EDID,
-        pad: [0; 2],
+        cta_vic: 0,
+        pad: 0,
     })
 }
 
@@ -1647,10 +1656,12 @@ impl EdidTimings<'_> {
                             let bit = 1u64 << (vic % 64);
                             if *word & bit == 0 {
                                 *word |= bit;
-                                if let Some(m) = cta_vic_timing(vic, w_mm, h_mm)
-                                    && offer(m)
-                                {
-                                    return true;
+                                if let Some(mut mode) = cta_vic_timing(vic, w_mm, h_mm) {
+                                    // HDMI vendor codes reuse these rasters without a CTA description.
+                                    mode.cta_vic = vic;
+                                    if offer(mode) {
+                                        return true;
+                                    }
                                 }
                             }
                         }

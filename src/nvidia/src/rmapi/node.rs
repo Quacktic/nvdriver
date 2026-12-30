@@ -7886,6 +7886,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
 #[cfg(test)]
 mod version_negotiation_tests {
+    extern crate std;
     use super::*;
     use nv_rs_abi::{RmApiVersion, Wire};
 
@@ -7897,6 +7898,12 @@ mod version_negotiation_tests {
             gpu_access: 0,
             pinned: false,
         }
+    }
+
+    /// A node made in a frame of its own: three do not fit on the stack of a test thread.
+    #[inline(never)]
+    fn boxed_node() -> std::boxed::Box<ControlNode<0, 0>> {
+        std::boxed::Box::new(ControlNode::new())
     }
 
     fn read_cstr(bytes: &[u8]) -> &[u8] {
@@ -8560,7 +8567,7 @@ mod version_negotiation_tests {
         // non-negotiating R620 and R580 libcuda processes probing 0x101 against the
         // same loaded driver each receive their own build version and channel layout
         // (376 vs 368 bytes), without mutating the global fallback or breaking #1581.
-        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut node = boxed_node();
         node.configure_version_for_test(false, true, b"580.178.04");
         let mut ga102 = ga102_gpu();
         ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
@@ -8749,7 +8756,7 @@ mod version_negotiation_tests {
         node.close(explicit_620_fd);
 
         // 8. Pinned driver_version (non-auto) and strict_version_check=1 both ignore caller hints.
-        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        let mut pinned = boxed_node();
         pinned.configure_version_for_test(false, false, b"580.178.04");
         assert_eq!(
             pinned.hint_caller_build_version(0x9601, 6202, b"620.73.04"),
@@ -8757,7 +8764,7 @@ mod version_negotiation_tests {
         );
         assert_eq!(pinned.negotiated_major(0x9601), Some(580));
 
-        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        let mut strict = boxed_node();
         strict.configure_version_for_test(true, true, b"580.178.04");
         assert_eq!(
             strict.hint_caller_build_version(0x9602, 6203, b"620.73.04"),

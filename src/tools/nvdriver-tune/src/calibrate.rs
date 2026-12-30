@@ -2941,6 +2941,36 @@ pub fn run_watch_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::BoardPower;
+    use std::fs;
+
+    #[test]
+    fn power_observation_does_not_change_probe_guard() {
+        let root = std::env::temp_dir().join(format!("nvdriver-tune-power-{}", std::process::id()));
+        let proc_root = root.join("proc");
+        let pci = root.join("pci");
+        let bdf = "0000:81:00.0";
+        let hwmon = pci.join(bdf).join("hwmon/hwmon9");
+        fs::create_dir_all(&hwmon).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+        fs::write(hwmon.join("power1_average"), "42000000\n").unwrap();
+        let busy = || probe_busy_guard(&proc_root, &pci, bdf, Some(0), std::process::id());
+
+        fs::write(hwmon.join("temp1_input"), "40000\n").unwrap();
+        assert!(!busy());
+        fs::write(hwmon.join("power1_input"), "1900000000\n").unwrap();
+        assert!(!busy());
+        for malformed in ["123 W\n", "-1\n", "4294967296\n"] {
+            fs::write(hwmon.join("power1_input"), malformed).unwrap();
+            assert_eq!(read_hwmon_sample(&pci, bdf).power, None);
+            assert!(!busy());
+        }
+        fs::write(hwmon.join("temp1_input"), "80000\n").unwrap();
+        assert!(busy());
+        fs::remove_file(hwmon.join("temp1_input")).unwrap();
+        assert!(busy());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     struct MockBackend {
         gpus: Vec<DiscoveredGpu>,
@@ -3836,7 +3866,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
         let mut store = ProfileStore::new();
@@ -4129,7 +4159,7 @@ mod tests {
             gpu_util_pct: Some(0),
             mem_util_pct: Some(0),
             temp_c: Some(40),
-            power_mw: Some(50_000),
+            power: Some(BoardPower::LegacyUnqualified(50_000)),
         };
         backend.hwmon_seq.borrow_mut().insert(
             "0000:81:00.0".into(),
@@ -4176,7 +4206,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             }]),
         );
 
@@ -4207,7 +4237,7 @@ mod tests {
             gpu_util_pct: Some(0),
             mem_util_pct: Some(0),
             temp_c: Some(40),
-            power_mw: Some(50_000),
+            power: Some(BoardPower::LegacyUnqualified(50_000)),
         };
         backend.hwmon_seq.borrow_mut().insert(
             "0000:81:00.0".into(),
@@ -4274,7 +4304,7 @@ mod tests {
             gpu_util_pct: Some(0),
             mem_util_pct: Some(0),
             temp_c: Some(40),
-            power_mw: Some(50_000),
+            power: Some(BoardPower::LegacyUnqualified(50_000)),
         };
         // A backs off 82 -> 78 (1053 MHz), then rechecks at 999 MHz (74) -> defers!
         backend.hwmon_seq.borrow_mut().insert(
@@ -4595,7 +4625,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
 
@@ -4745,7 +4775,7 @@ mod tests {
             gpu_util_pct: Some(0),
             mem_util_pct: Some(0),
             temp_c: Some(40),
-            power_mw: Some(50_000),
+            power: Some(BoardPower::LegacyUnqualified(50_000)),
         };
         backend.hwmon_seq.borrow_mut().insert(
             "0000:81:00.0".into(),
@@ -4972,7 +5002,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
 
@@ -5055,7 +5085,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
 
@@ -5177,7 +5207,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
         backend.fail_next_write = Some(("v100_p0_gpc_ndiv_map".into(), false));
@@ -5233,7 +5263,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
         let mut store_shared = ProfileStore::new();
@@ -5293,7 +5323,7 @@ mod tests {
             gpu_util_pct: Some(0),
             mem_util_pct: Some(0),
             temp_c: Some(40),
-            power_mw: Some(50_000),
+            power: Some(BoardPower::LegacyUnqualified(50_000)),
         };
         backend.hwmon.insert("0000:81:00.0".into(), sample_stock);
         backend.hwmon.insert("0000:82:00.0".into(), sample_stock);
@@ -5336,7 +5366,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
         backend2.hwmon_seq.borrow_mut().insert(
@@ -5348,7 +5378,7 @@ mod tests {
                     gpu_util_pct: Some(0),
                     mem_util_pct: Some(0),
                     temp_c: Some(40),
-                    power_mw: Some(50_000),
+                    power: Some(BoardPower::LegacyUnqualified(50_000)),
                 },
                 HwmonSample {
                     mem_clock_mhz: Some(999),
@@ -5356,7 +5386,7 @@ mod tests {
                     gpu_util_pct: Some(0),
                     mem_util_pct: Some(0),
                     temp_c: Some(40),
-                    power_mw: Some(50_000),
+                    power: Some(BoardPower::LegacyUnqualified(50_000)),
                 },
             ]),
         );
@@ -5394,7 +5424,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
         backend3.hwmon_seq.borrow_mut().insert(
@@ -5406,7 +5436,7 @@ mod tests {
                     gpu_util_pct: Some(0),
                     mem_util_pct: Some(0),
                     temp_c: Some(40),
-                    power_mw: Some(50_000),
+                    power: Some(BoardPower::LegacyUnqualified(50_000)),
                 },
                 HwmonSample {
                     mem_clock_mhz: Some(999),
@@ -5414,7 +5444,7 @@ mod tests {
                     gpu_util_pct: Some(0),
                     mem_util_pct: Some(0),
                     temp_c: Some(40),
-                    power_mw: Some(50_000),
+                    power: Some(BoardPower::LegacyUnqualified(50_000)),
                 },
             ]),
         );
@@ -5452,7 +5482,7 @@ mod tests {
                 gpu_util_pct: Some(0),
                 mem_util_pct: Some(0),
                 temp_c: Some(40),
-                power_mw: Some(50_000),
+                power: Some(BoardPower::LegacyUnqualified(50_000)),
             },
         );
         let mut store4 = ProfileStore::new();

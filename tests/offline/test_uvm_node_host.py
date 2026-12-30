@@ -147,7 +147,8 @@ MOCK_HEADERS: dict[str, str] = {
         static inline void *u64_to_user_ptr(u64 x) { return (void *)(uintptr_t)x; }
         static inline int WARN_ON(int cond) { return cond ? 1 : 0; }
 
-        #define pr_info(fmt, ...) do { if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        #define pr_info(fmt, ...) do { M.log_lines++; if (0) printf(fmt, ##__VA_ARGS__); } while (0)
+        #define pr_debug(fmt, ...) do { M.debug_lines++; if (0) printf(fmt, ##__VA_ARGS__); } while (0)
         #define pr_info_once(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
         #define pr_info_ratelimited(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
         #define pr_warn(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
@@ -611,6 +612,8 @@ MOCK_HEADERS: dict[str, str] = {
             int fail_copy_from_user;
             int fail_copy_to_user;
             bool runtime_engines;
+            /* Lines at info level or above, and at debug level. */
+            unsigned log_lines, debug_lines;
 
             /* fd table for fget */
             struct file *fd_table[16];
@@ -2807,10 +2810,16 @@ TEST_HARNESS_C = textwrap.dedent(
         va_file.f_op = fops;
         mm_file.f_op = fops;
         snprintf(M.caller_lib_ver, sizeof(M.caller_lib_ver), "610.43.03");
+        M.log_lines = M.debug_lines = 0;
         assert(fops->open(&ino, &va_file) == 0);
+        assert(M.log_lines == 0 && M.debug_lines == 0);
         assert(M.file_init_saw_rmapi_locked);
         assert(va_file.private_data != NULL && va_file.f_mapping != NULL);
+        /* With the engines on, a successful open is named once, at debug level. */
+        M.runtime_engines = true;
         assert(fops->open(&ino, &mm_file) == 0);
+        assert(M.log_lines == 0 && M.debug_lines == 1);
+        M.runtime_engines = false;
 
         /* Entry gate rejection */
         M.gate_enter_rc = -ERESTARTSYS;

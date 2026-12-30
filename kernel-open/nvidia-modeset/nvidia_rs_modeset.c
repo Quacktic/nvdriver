@@ -358,7 +358,8 @@ struct nv_rs_nvkms_mode_timing {
 	u32 refresh_mhz;
 	u8  preferred;
 	u8  source;
-	u8  pad[2];
+	u8  cta_vic;
+	u8  pad;
 };
 
 /* Matches Rust #[repr(C)] nv_rs_core::nvkms::state::NvkmsAttrValidValues. */
@@ -12217,6 +12218,33 @@ static long nv_rs_modeset_release_surface(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* QUERY_DISP and both QUERY_CONNECTOR commands have a fixed-size request followed by a reply.
+ * Stock 620 takes the first disp of the device and looks up connectors on that device, ignoring
+ * the dispHandle word still present at +4. Translate only our copy, as for the dpy queries. */
+static bool nv_rs_modeset_discovery_request(const struct nv_rs_modeset_file *f,
+					    const struct nv_rs_kms_ioctl_params *p,
+					    u32 *req, size_t req_size, size_t reply_size)
+{
+	if (!p->address || p->size != req_size + reply_size ||
+	    copy_from_user(req, (const void __user *)(uintptr_t)p->address, req_size))
+		return false;
+	req[1] = nv_rs_kms_client_disp(f, req[1]);
+	return true;
+}
+
+/* [D] nvKmsIoctl (580.178.04 .text+0x51f7 and 620.85.02 +0x88673) copies the zeroed reply
+ * even after a failed lookup. Size and copy-in failures skip that step. nvkms_ioctl_common
+ * maps FALSE to -EPERM in both cases. */
+static long nv_rs_modeset_discovery_reply(const struct nv_rs_kms_ioctl_params *p,
+					  const u8 *reply, size_t size, bool found)
+{
+	u8 __user *dst = (u8 __user *)(uintptr_t)p->address + (p->size - size);
+
+	if (copy_to_user(dst, reply, size))
+		return -EPERM;
+	return found ? 0 : -EPERM;
+}
+
 static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 				     const struct nv_rs_kms_ioctl_params *p)
 {
@@ -12227,23 +12255,22 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	u32 num_conns = 0;
 	u32 num_disps = 0;
 	bool exists = false;
-	u8 reply[164];
+	u8 reply[164] = { 0 };
 	u32 valid_dpys = 0;
 	u32 boot_dpys = 0;
 	u32 i;
 	int rc;
 
-	if (!p->address || p->size != 172u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
+	if (!nv_rs_modeset_discovery_request(f, p, req, sizeof(req), sizeof(reply)))
+		return -EPERM;
 
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_device_locked(f, req[0]);
 	if (dev) {
-		exists = true;
 		num_disps = dev->num_disps;
 		kms_dev = kms_dev_get(dev->kms_dev);
+		/* Removal can refuse the reference before it revokes the file slot. */
+		exists = kms_dev != NULL;
 	}
 	mutex_unlock(&f->lock);
 
@@ -12252,7 +12279,7 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	if (rc) {
 		if (kms_dev)
 			kms_close_device(kms_dev);
-		return rc;
+		goto out;
 	}
 
 	conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
@@ -12292,7 +12319,6 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 		}
 	}
 
-	memset(reply, 0, sizeof(reply));
 	if (num_conns > 16u)
 		num_conns = 16u;
 	for (i = 0; i < num_conns; i++) {
@@ -12311,9 +12337,8 @@ static long nv_rs_modeset_query_disp(struct nv_rs_modeset_file *f,
 	memcpy(reply + 0x10u, &num_conns, 4);
 	strscpy((char *)(reply + 0x54u), "NVIDIA Clean-Room KMS", 80);
 
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 8u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+out:
+	return nv_rs_modeset_discovery_reply(p, reply, sizeof(reply), !rc);
 }
 
 static long nv_rs_modeset_query_framelock(const struct nv_rs_kms_ioctl_params *p)
@@ -13870,6 +13895,17 @@ static u32 nv_rs_connector_signal(const struct nv_rs_kms_connector_info *ci)
 	}
 }
 
+/* Display and connector handles are one-based indices in the inventory protected by f->lock. */
+static struct nv_rs_kms_device_slot *
+nv_rs_modeset_discovery_connector_locked(struct nv_rs_modeset_file *f, const u32 req[3])
+{
+	struct nv_rs_kms_device_slot *dev = nv_rs_modeset_find_device_locked(f, req[0]);
+
+	if (!dev || !req[1] || req[1] > dev->num_disps || !req[2] || req[2] > dev->num_conns)
+		return NULL;
+	return dev;
+}
+
 static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file *f,
 						      const struct nv_rs_kms_ioctl_params *p)
 {
@@ -13877,24 +13913,21 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_connector_info ci;
 	bool found = false;
-	u8 reply[32];
+	u8 reply[32] = { 0 };
 	struct nv_rs_connector_class cls;
 	u32 type_index = 0, legacy_index = 0, signal;
 	int rc;
 
-	if (!p->address || p->size != 44u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
+	if (!nv_rs_modeset_discovery_request(f, p, req, sizeof(req), sizeof(reply)))
+		return -EPERM;
 	rc = nv_rs_nvkms_validate_query_connector_static_data(p->address, p->size,
 							      req[0], req[1], req[2]);
 	if (rc)
-		return rc;
+		goto out;
 
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
-	if (dev && req[1] >= 1u && req[1] <= dev->num_disps &&
-	    req[2] >= 1u && req[2] <= dev->num_conns) {
+	dev = nv_rs_modeset_discovery_connector_locked(f, req);
+	if (dev) {
 		ci = dev->conns[req[2] - 1u];
 		type_index = nv_rs_connector_index(dev, req[2] - 1u, false);
 		legacy_index = nv_rs_connector_index(dev, req[2] - 1u, true);
@@ -13906,7 +13939,7 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	}
 	mutex_unlock(&f->lock);
 	if (!found)
-		return -EINVAL;
+		goto out;
 
 	cls = nv_rs_connector_class(ci.type);
 	signal = nv_rs_connector_signal(&ci);
@@ -13915,7 +13948,6 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	 * dpyId(+0), isDP(+4), isLvds(+5), locationOnChip(+6), legacyTypeIndex(+8),
 	 * type(+12), typeIndex(+16), signalFormat(+20), physicalIndex(+24),
 	 * physicalLocation(+28). Internal eDP is DP (isDP=1, isLvds=0). */
-	memset(reply, 0, sizeof(reply));
 	memcpy(reply + 0u, &ci.dpy_id, 4);
 	/* QueryConnectorStaticData (nvkms.c): isDP when the connector uses the DP library, which
 	 * stock binds only to a display ID whose OR protocol is DP; isLvds and locationOnChip
@@ -13930,42 +13962,31 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	memcpy(reply + 20u, &signal, 4);            /* signalFormat */
 	memcpy(reply + 24u, &ci.physical_index, 4); /* physicalIndex */
 	memcpy(reply + 28u, &ci.physical_location, 4); /* physicalLocation */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+out:
+	return nv_rs_modeset_discovery_reply(p, reply, sizeof(reply), found);
 }
 
 static long nv_rs_modeset_query_connector_dynamic_data(struct nv_rs_modeset_file *f,
 						       const struct nv_rs_kms_ioctl_params *p)
 {
 	u32 req[3] = { 0, 0, 0 };
-	struct nv_rs_kms_device_slot *dev;
 	bool found = false;
-	u8 reply[8];
+	u8 reply[8] = { 0 };
 	int rc;
 
-	if (!p->address || p->size != 20u)
-		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
+	if (!nv_rs_modeset_discovery_request(f, p, req, sizeof(req), sizeof(reply)))
+		return -EPERM;
 	rc = nv_rs_nvkms_validate_query_connector_dynamic_data(p->address, p->size,
 							       req[0], req[1], req[2]);
 	if (rc)
-		return rc;
+		goto out;
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
-	if (dev && req[1] >= 1u && req[1] <= dev->num_disps &&
-	    req[2] >= 1u && req[2] <= dev->num_conns)
-		found = true;
+	found = nv_rs_modeset_discovery_connector_locked(f, req) != NULL;
 	mutex_unlock(&f->lock);
-	if (!found)
-		return -EINVAL;
 
-	memset(reply, 0, sizeof(reply));
-	reply[0] = 1u; /* detectComplete = TRUE */
-	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
-		return -EFAULT;
-	return 0;
+	reply[0] = found; /* detectComplete */
+out:
+	return nv_rs_modeset_discovery_reply(p, reply, sizeof(reply), found);
 }
 
 /* nvGetDpyEvoFromDispEvo takes the first entry that intersects the
@@ -14249,11 +14270,14 @@ static bool nv_rs_modeset_check_mode_validation(const u8 *mv,
  * src/common/unix/common/inc/nv_mode_timings.h). _nv000614kms clears 48
  * bytes and stores sizeMM.w and sizeMM.h at 0x1e and 0x20, respectively. */
 static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
-						 const struct nv_rs_nvkms_mode_timing *mt)
+						 const struct nv_rs_nvkms_mode_timing *mt,
+						 u32 abi)
 {
-	/* R580 stores pclk in 10 kHz units after computing refresh from
-	 * the 1 kHz clock (DisplayID Type VII). */
-	u64 pclk_hz = (u64)((mt->pixel_clock_khz + 5u) / 10u) * 10000ULL;
+	/* R580 _nv000614kms and R615 use the rounded 10 kHz clock. R620
+	 * NVT_TIMINGtoNvModeTimings uses kHz but still tests VGA in 10 kHz. */
+	u32 pclk_10khz = (mt->pixel_clock_khz + 5u) / 10u;
+	u64 pclk_hz = abi == NV_RS_KMS_CLIENT_620 ? (u64)mt->pixel_clock_khz * 1000ULL :
+						    (u64)pclk_10khz * 10000ULL;
 	u32 refresh_mhz = mt->refresh_mhz;
 	u16 hv = (u16)mt->hdisplay;
 	u16 hss = (u16)mt->hsync_start;
@@ -14270,7 +14294,7 @@ static void nv_rs_modeset_encode_nv_mode_timings(u8 dst[48],
 	if (interlaced)
 		vt &= ~1u;
 	/* IsEdid640x480_60_NVT_TIMING restores the precise VGA clock. */
-	if (pclk_hz == 25180000ULL && (mt->flags & 0x1fu) == 0x0au &&
+	if (pclk_10khz == 2518u && (mt->flags & 0x1fu) == 0x0au &&
 	    hv == 640 && hss == 656 && hse == 752 && ht == 800 &&
 	    vv == 480 && vss == 490 && vse == 492 && vt == 525 &&
 	    (refresh_mhz == 60000u || refresh_mhz == 59940u)) {
@@ -14425,18 +14449,21 @@ static long nv_rs_modeset_validate_mode_index(struct nv_rs_modeset_file *f,
 
 		reply[0] = 0u; /* end = FALSE */
 		reply[236] = mt.preferred ? 1u : 0u;
+		/* 580 _nv003280kms copies the CTA description even on failed
+		 * validation. _nv003297kms leaves the VGA VIC without a CEA format. */
+		if (mt.cta_vic > 1u)
+			scnprintf((char *)(reply + 237u), 64,
+				  "CTA-861G:#%3u:%5ux%4ux%3u.%03uHz/%c",
+				  mt.cta_vic, mt.hdisplay, mt.vdisplay,
+				  mt.refresh_mhz / 1000u, mt.refresh_mhz % 1000u,
+				  (mt.flags & 0x10u) ? 'I' : 'P');
 		memcpy(reply + 304u, &source, sizeof(source));
-		if (color_ok && nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt)) {
-			reply[1] = 1u; /* valid = TRUE */
-			nv_rs_modeset_encode_nv_mode_timings(reply + 8u, &mt);
-			scnprintf((char *)(reply + 8u + 48u), 32, "%ux%u",
-				  mt.hdisplay, mt.vdisplay);
-			scnprintf((char *)(reply + 237u), 64, "%ux%u@%u.%03uHz",
-				  mt.hdisplay, mt.vdisplay,
-				  mt.refresh_mhz / 1000u, mt.refresh_mhz % 1000u);
-		} else {
-			reply[1] = 0u; /* candidate exists, but failed validation constraints */
-		}
+		/* 580 _nv003280kms and 620 nvValidateModeIndex return the selected
+		 * timing and name even when validation fails. */
+		reply[1] = color_ok && nv_rs_modeset_check_mode_validation(req_buf + 12u, &mt);
+		nv_rs_modeset_encode_nv_mode_timings(reply + 8u, &mt, READ_ONCE(f->abi));
+		scnprintf((char *)(reply + 8u + 48u), 32, "%ux%u",
+			  mt.hdisplay, mt.vdisplay);
 	} else {
 		reply[0] = 1u; /* end = TRUE */
 		reply[1] = 0u; /* valid = FALSE */
