@@ -13914,8 +13914,10 @@ impl LiveEngine {
         // An interrupt pass that captured a Pascal MMU fault has already cleared its unit
         // before it queues its batch. Wait until it has queued the batch before the channel
         // starts, so the record keeps the restart number from before this start and recovery
-        // drops it instead of stopping the restarted channel.
-        if let Some(irq) = self.live_irq_ctx() {
+        // drops it instead of stopping the restarted channel. Only Pascal passes capture them.
+        if self.arch_mode.is_pascal()
+            && let Some(irq) = self.live_irq_ctx()
+        {
             self.wait_for_irq_batch_queued(irq, while_waiting);
         }
     }
@@ -24213,6 +24215,28 @@ mod tests {
         irq.armed.store(false, Ordering::Release);
         irq.pci.store(core::ptr::null_mut(), Ordering::Release);
         eng.clear_and_free();
+    }
+
+    /// Volta's MMU faults do not come through the Pascal records, so a channel start on Volta
+    /// does not wait for an interrupt pass whose batch is in flight.
+    #[test]
+    fn volta_channel_start_does_not_wait_for_an_irq_batch() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x1062;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::VoltaGv100;
+        eng.irq_ctx_slot = 0;
+        let irq = eng.live_irq_ctx().expect("live IRQ context");
+        irq.batch_in_flight.store(1, Ordering::Release);
+        let waits = Cell::new(0);
+        eng.end_mmu_faults_waiting(0x1062, 0x1234_5000, &mut || {
+            waits.set(waits.get() + 1);
+            irq.batch_in_flight.store(0, Ordering::Release);
+        });
+        assert_eq!(waits.get(), 0);
+        irq.batch_in_flight.store(0, Ordering::Release);
     }
 
     /// A Pascal MMU fault record captured by an interrupt pass before a channel starts keeps

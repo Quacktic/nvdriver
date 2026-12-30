@@ -1800,8 +1800,9 @@ fn update_word(io: &mut impl RegisterIo, reg: u32, mask: u32, bits: u32) -> Resu
 /// Xid 31, the address as `exception:gpc_detail` and the information word as `warp_esr` (the
 /// runtime's polled route queues them the same way), and clears each unit once its record is
 /// with the sink. False when the sink had no room: that unit and the rest stay pending. A unit
-/// whose instance word does not read stays pending too, for the storm breaker; one that names
-/// no instance block has no channel to recover and is only cleared.
+/// whose instance word does not read stays pending too, for the storm breaker, and so does
+/// every unit when `units` itself does not read; one that names no instance block has no
+/// channel to recover and is only cleared.
 fn forward_pascal_mmu_faults(
     io: &mut impl RegisterIo,
     units: u32,
@@ -6835,6 +6836,25 @@ mod tests {
         );
         assert_eq!(gpu.inner.units, 1 << 2);
         assert_eq!(out.error_source_mask, PMC_BIT_PFIFO);
+        assert!(sink.seen.is_empty());
+    }
+
+    /// A units word that does not read takes no record and clears no unit: they all stay
+    /// pending, and PFIFO goes out of the armed set for the storm breaker.
+    #[test]
+    fn pascal_mmu_units_word_that_does_not_read_leaves_every_unit_pending() {
+        let mut records = [[0; 4]; 32];
+        records[1] = [0x0012_3456, 0xbad0_0000, 0x1, 0x8000_0102];
+        let mut gpu = PascalFaults {
+            units: 0xbadf_1100,
+            records,
+        };
+        let mut sink = Faults {
+            room: 2,
+            seen: std::vec::Vec::new(),
+        };
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (0xbadf_1100, PMC_BIT_PFIFO));
         assert!(sink.seen.is_empty());
     }
 }
