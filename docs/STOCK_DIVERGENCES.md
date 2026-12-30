@@ -356,42 +356,42 @@ Existing entries keep their original numbers.
   (seen on Tesla P100: the three requests below are enough). What else stock asks of it was not examined; that clocks,
   voltage, power and temperature are among it is an assumption. How stock releases the region is not known.
 - **nvdriver:** `gp100_secure_boot` sends the same firmware three requests: the region, FECS, GPCCS. Then the firmware
-  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is written.
-  Both are read before the ACR runs and compared after every step and during every wait for the firmware or FECS; the
-  caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the voltage
-  is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
+  runs on without another one until `stop` resets the PMU. No register of the board's two voltage regulators is
+  written. Both are read before the ACR runs and compared after every step and during every wait for the firmware or
+  FECS; the caller does it with `check_in_use` every 200 ms while the card is in use. On a change the PMU is reset, the
+  voltage is left as it is, and the session is marked `distrusted`, as after any other failure once the firmware ran. A
   register that does not read twice in a row stops the PMU too, but marks only `unreadable`, for this card alone; when
   the PMU cannot be reset then and the card still answers, `distrusted`. The region is released with
   `acr/ucode_unload.bin` and `acr/bl.bin` of linux-firmware's `nvidia/gp100`. While `gp100_signed_gr=1` holds a card,
-  no channel runs: no engine has a runlist, and the UVM copy channels are refused. The CPU does not read the board's
-  power sensor then. The start is refused when a retired page is where the region goes, when the list of retired pages
-  does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock.
-  Once the machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more.
-  The shutdown callback posts a signed-start cancellation before its bounded runtime-worker stop waits for
-  `runtime_lock`; the start checks it before every firmware step writes, and Bus Master Enable is cleared only
-  once the signed start has also finished the activation that follows its firmware steps (or failed and returned)
-  and, if that activation reached readiness after the stop deadline, the runtime worker has retired the signed
-  session. A bounded runtime stop clears the cancellation once it owns `runtime_lock` and its stop request has
-  been posted, while a stop still waiting on `runtime_lock` keeps it set so a signed start stays refused.
+  compute and copy channels run on the graphics context that FECS and GPCCS saved at the first activation, and the CPU
+  does not read the board's power sensor. The start is refused when a retired page is where the region goes, when the
+  list of retired pages does not read, and when `p100_hbm_ndiv` or its map asks for another memory clock. Once the
+  machine goes down (reboot, power off, kexec), `gp100_signed_gr=1` opens no GP100 any more. The shutdown callback
+  posts a signed-start cancellation before its bounded runtime-worker stop waits for `runtime_lock`; the start checks
+  it before every firmware step writes, and Bus Master Enable is cleared only once the signed start has also finished
+  the activation that follows its firmware steps (or failed and returned) and, if that activation reached readiness
+  after the stop deadline, the runtime worker has retired the signed session. A bounded runtime stop clears the
+  cancellation once it owns `runtime_lock` and its stop request has been posted, while a stop still waiting on
+  `runtime_lock` keeps it set so a signed start stays refused.
 - **Why:** nothing here can check yet what this firmware does with a clock or voltage request, and a wrong voltage can
-  damage the card. No unload image for GP100 is known in 580.178.04. No channel was tried behind this start, nor another
-  memory clock. The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video
-  memory, and whether that is good would only show after it is protected. What stock does about a retired page there is
-  not known. After the driver's shutdown callback nobody would stop the firmware again, and the region would stay
-  protected.
-- **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more task.
+  damage the card. No unload image for GP100 is known in 580.178.04. No other memory clock was tried behind this start.
+  The firmware may use the sensor's I2C bus. The region has one place here, at the end of the video memory, and whether
+  that is good would only show after it is protected. What stock does about a retired page there is not known. After
+  the driver's shutdown callback nobody would stop the firmware again, and the region would stay protected.
+- **Stock's likely reason:** Guess: the firmware is there for power management, and loading the falcons is one more
+  task.
 - **Suspect it when:** with `gp100_signed_gr=1` a CUDA context is not created, an open fails with a `gp100_signed_gr:`
   line in the kernel log or no board power is shown; a P100 is slower than with the stock driver or stays at one clock;
   `NV_PMC_ENABLE` bit 13 is off while graphics still runs; the bring-up notes have `4c47037c` (a voltage word changed),
   `4c47037d` (one did not read) or a nonzero `4c470360` (a step of the teardown failed; bit 3 means that the region is
   still protected and the stock driver cannot start the card).
-- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`), `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs`
-  (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`, `Session::distrusted`, `Session::voltage_changed`,
-  `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c` (`nv_rs_going_down`).
+- **Code:** `src/nvidia/src/gpu/gp100_secure_boot/firmware.rs` (`REQUESTS`),
+  `src/nvidia/src/gpu/gp100_secure_boot/voltage.rs` (`check`), `src/nvidia/src/gpu/gp100_secure_boot.rs` (`stop`,
+  `Session::distrusted`, `Session::voltage_changed`, `Session::unreadable`), `kernel-open/nvidia/gpu_owner.c`
+  (`nv_rs_going_down`).
 - **Status:** open. `gp100_signed_gr=1` starts it (`src/nvidia/kernel/gp100_signed_gr.rs`; default 0). After a mark of
   the session no GP100 (a voltage word changed) or this one (any other mark, or a register or the region that could not
-  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`). `LiveEngine::channels_closed` keeps
-  the channels off.
+  be put back) opens until the module is loaded again (`nv_rs_gp100_check_stopped`).
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
 

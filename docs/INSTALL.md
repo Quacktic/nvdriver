@@ -457,7 +457,7 @@ done
 
 ## Tesla P100 (GP100)
 
-**State:** `nvidia-smi` works. CUDA does not run yet: a program hangs or fails when it creates its CUDA context, because the driver does not start the card's context controllers (FECS and GPCCS). After such a program the card can stay blocked until a reboot. This was seen on the PCIe 16 GB board (`10de:15f8`). The work on it is in [issue 1649](https://github.com/nvdriver/nvdriver/issues/1649).
+**State:** `nvidia-smi` works. CUDA runs on the PCIe 16 GB board (`10de:15f8`) when the module is loaded with [`gp100_signed_gr=1`](MODULE_PARAMETERS.md). Without it, and on the other boards, a program hangs or fails when it creates its CUDA context, because the driver does not start the card's context controllers (FECS and GPCCS). After such a program the card can stay blocked until a reboot. The work on it is in [issue 1649](https://github.com/nvdriver/nvdriver/issues/1649).
 
 Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-running-driver). At this first open the kernel log (`dmesg | grep nvidia_rs`) can have these lines:
 
@@ -465,7 +465,7 @@ Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-
 | :--- | :--- | :--- |
 | `GPU not started: its memory size cannot be measured` | The driver could not measure usable VRAM. One possible cause is that system firmware did not initialize the GPU. | For a Tesla P100, see [Starting a Tesla P100 that no firmware initialized](#starting-a-tesla-p100-that-no-firmware-initialized). For a GTX 960M (GM107M) with `4c470020 badf1201`, see [#2797](https://github.com/nvdriver/nvdriver/issues/2797). The Pascal cold-POST options do not apply to GM107M. |
 | `pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with ...` | The driver goes on without the firmware pack. The number at the end is `-2` when there is no such file, and `-22` when the file is not a usable pack. | Nothing for `nvidia-smi`. The next part has the commands for the pack. |
-| `CUDA does not run on GP100 yet: ...` | Every P100 logs this. It is not a fault of your installation. | Nothing. |
+| `CUDA does not run on this GPU yet: ...` | FECS and GPCCS are not started. | On a Tesla P100 PCIe 16 GB, load the module with `gp100_signed_gr=1`. |
 
 **The firmware pack `gp100.fw`** is made from one file of NVIDIA's driver 580.178.04, `nv-kernel.o_binary`. `./install.sh` makes and installs it when it finds that version under `/usr/src`. With another version there it prints `WARN: pre-GSP firmware extraction (gp100) ... failed` or the same with `(all)`, and with none it prints nothing about it. By hand, from the root of this repository:
 
@@ -631,7 +631,7 @@ the DRM device registered after the failed firmware request.
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
-  With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. With good files FECS and GPCCS start and the kernel log has their context sizes; CUDA does not run on GP100 yet. If the log says `STILL PROTECTED` (after an unload or a failed start), cut the machine's power before you load either this module or NVIDIA's driver; if it says `NOT PUT BACK`, do the same; if it says `STOPPED`, look at the card before you load the module again.
+  With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. With good files FECS and GPCCS start, the kernel log has their context sizes, and CUDA programs run. If the log says `STILL PROTECTED` (after an unload or a failed start), cut the machine's power before you load either this module or NVIDIA's driver; if it says `NOT PUT BACK`, do the same; if it says `STOPPED`, look at the card before you load the module again.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 

@@ -651,14 +651,14 @@ pub(super) struct SignedGr {
     /// Bytes of FECS's main context image.
     pub ctx_size: u32,
     sizes: ContextSizes,
-    topology: Topology,
+    topology: Heap<Topology>,
     firmware: Firmware,
     unload_image: HeapBuf,
     session: Heap<Session>,
 }
 
 impl SignedGr {
-    /// The one line of a start that worked. It says that CUDA does not run all the same.
+    /// The one line of a start that worked.
     pub(super) fn log_running(&self, pci: *mut c_void) {
         let ContextSizes { main, zcull, pm } = self.sizes;
         // SAFETY: the caller passes the token of the adapter it holds; the rest are numbers.
@@ -666,14 +666,14 @@ impl SignedGr {
     }
 
     pub(super) fn topology(&self) -> &Topology {
-        &self.topology
+        self.topology.as_ref()
     }
 
     /// The input of `gr_golden::gp100`: the geometry with `sw_ctx_load`, `sw_bundle_init` and
     /// `sw_method_init`. A list that the netlist does not have is empty, and the save refuses it.
     pub(super) fn golden_regions(&self) -> GoldenRegions<'_> {
         let records = &self.firmware.records;
-        let mut regions = self.topology.regions();
+        let mut regions = self.topology().regions();
         regions.sw_ctx_load = records.list(REGION_CTX);
         regions.sw_bundle_init = records.list(REGION_BUNDLE_INIT);
         regions.sw_method_init = records.list(REGION_METHOD_INIT);
@@ -876,6 +876,8 @@ pub(super) fn start(
     let no_memory = || failed((Prepare::PmuFirmware, -12));
     let mut transport = on_heap::<Transport>().ok_or_else(no_memory)?;
     let mut session = on_heap::<Session>().ok_or_else(no_memory)?;
+    // SAFETY: `Topology` holds only integers, for which all zeros is a value.
+    let mut topology = unsafe { Heap::<Topology>::zeroed() }.ok_or_else(no_memory)?;
     let pmu = PmuFirmware {
         boot_vector,
         transport: transport.get(),
@@ -892,9 +894,8 @@ pub(super) fn start(
             firmware: &unload,
         },
     };
-    let mut topology = None;
     let mut started = secure_boot::start(guard, session.get(), layout, &images, pmu, |guard| {
-        topology = Some(gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?);
+        *topology.get() = gp100_gr_init::init(&mut RegsGoldenIo(guard), firmware.sw_nonctx())?;
         Ok(())
     });
     // A stop posted during the last step must not report a running engine.
@@ -904,9 +905,7 @@ pub(super) fn start(
         }
     }
     let unload = images.unload;
-    let started = started.and_then(|sizes| Ok((sizes, topology.ok_or(Error::Fault)?)));
-    let (sizes, topology) =
-        started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
+    let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
     Ok(SignedGr {
         ctx_size: sizes.main,
         sizes,

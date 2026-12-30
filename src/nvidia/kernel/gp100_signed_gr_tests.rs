@@ -80,10 +80,13 @@ fn test_topology() -> Topology {
 /// What [`start`] returns, without anything behind it on the card.
 pub(super) fn running(firmware: Firmware) -> SignedGr {
     let sizes = ContextSizes { main: 0xb_0f00, zcull: 0, pm: 0 };
+    // SAFETY: `Topology` holds only integers, for which all zeros is a value.
+    let mut topology = unsafe { Heap::<Topology>::zeroed() }.unwrap();
+    *topology.get() = test_topology();
     SignedGr {
         ctx_size: sizes.main,
         sizes,
-        topology: test_topology(),
+        topology,
         firmware,
         unload_image: HeapBuf::alloc(4).unwrap(),
         session: on_heap().unwrap(),
