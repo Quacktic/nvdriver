@@ -40,8 +40,9 @@ HWMON_START = "NV_PARITY_HWMON_START"
 HWMON_END = "NV_PARITY_HWMON_END"
 
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
-# Custom workloads can also report `NAME: FAIL ...`.
+# Custom workloads can also report `NAME: FAIL ...` (including mixed-case or punctuation in NAME).
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
+NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s+FAIL(?=\s|$)\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_INIT_RE = re.compile(r"ga10x:[ \t]*GSP-RM (up|init failed):[^\r\n]*")
 GSP_RESULT_RE = re.compile(r"\bresult[ \t]+([0-9a-fA-F]{1,16})[ \t]+([0-9a-fA-F]{1,8})(?=[ \t]|$)")
@@ -204,15 +205,18 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             if name == "MULTIPROC_2X" and status == "PASS" and detail != "[(1, 'OK'), (2, 'OK')]":
                 status = "FAIL"
             m = None
-        unparsed = not (m or sm) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
-        dm = DEVICE_LINE_RE.match(s)
-        if dm and not (m or sm):
+        dm = None if (m or sm) else DEVICE_LINE_RE.match(s)
+        nf = None if (m or sm or dm) else NAMED_FAIL_RE.match(s)
+        unparsed = not (m or sm or dm or nf) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
+        if dm:
             name, status, detail = "DEVICE", "INFO", dm.group(1).strip()
-        if m or sm or unparsed or dm:
+        if m or sm or nf or unparsed or dm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not
             # overwrite each other): name, name#2, name#3 ... in log order.
             if m:
                 name, status, detail = m.group(2), m.group(1), (m.group(3) or "").strip()
+            elif nf:
+                name, status, detail = nf.group(1), "FAIL", nf.group(2).strip()
             elif unparsed:
                 name, status, detail = "FAIL_UNPARSED", "FAIL", s
             n = occurrences[name] = occurrences.get(name, 0) + 1
@@ -655,7 +659,7 @@ def config_problems(stock_report: Any, rust_report: Any, *, same_invocation: boo
 # without a unit and all words must be equal.
 _VOLATILE_DETAIL = re.compile(
     r"\b(?P<key>elapsed_ms|duration_ms)=-?\d+(?:\.\d+)?"
-    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us)(?!\w)")
+    r"|(?<![\w.])-?\d+(?:\.\d+)?\s*(?P<unit>W|C|MHz|GHz|ms|us|ns|s)(?!\w)")
 
 
 def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:

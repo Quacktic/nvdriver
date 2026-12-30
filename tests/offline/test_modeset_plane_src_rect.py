@@ -15,10 +15,14 @@ Verifies:
 
 from pathlib import Path
 import os
-import shlex
 import subprocess
 import tempfile
 import unittest
+
+try:
+    from ._compiler import cc_cmd
+except ImportError:
+    from _compiler import cc_cmd
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -50,10 +54,6 @@ def extract_function(source: str, signature_prefix: str) -> str:
             end = source.index("\n}\n", close_paren) + 3
             return source[start:end]
         pos = close_paren + 1
-
-
-def cc_cmd() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 HARNESS_PREFIX = r"""

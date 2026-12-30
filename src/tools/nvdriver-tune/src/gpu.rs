@@ -217,6 +217,23 @@ impl DiscoveredGpu {
     pub fn has_stable_identity(&self) -> bool {
         self.dsn.is_some() || self.uuid.is_some()
     }
+
+    /// True when `recorded_id` matches this GPU's hardware identity, including when a previously
+    /// UUID-bound event is re-checked after PCIe DSN discovery recovers (so `self.id` changed from
+    /// `"uuid:..."` to `"dsn:..."` while `self.uuid` still matches). Never matches solely by BDF
+    /// when a hardware identity was recorded.
+    pub fn matches_recorded_id(&self, recorded_id: &str) -> bool {
+        if self.id == recorded_id {
+            return true;
+        }
+        if let Some(uuid) = recorded_id.strip_prefix("uuid:") {
+            return self.uuid.as_deref() == Some(uuid);
+        }
+        if let Some(dsn_hex) = recorded_id.strip_prefix("dsn:") {
+            return self.dsn.is_some_and(|d| format!("{d:016x}") == dsn_hex);
+        }
+        false
+    }
 }
 
 /// Parses a PCI BDF selector into `(domain_opt, bus, dev, func)`.
@@ -245,6 +262,18 @@ pub fn normalize_bdf(raw: &str) -> Option<String> {
     let (dom_opt, bus, dev, func) = parse_bdf_parts(raw)?;
     let dom = dom_opt.unwrap_or(0);
     Some(format!("{dom:04x}:{bus:02x}:{dev:02x}.{func:x}"))
+}
+
+/// True when a fault-event PCI address matches `gpu_bdf`. Explicit `dddd:bb:dd.f` addresses match
+/// exactly; functionless stock/GSP-RM Xid addresses (`dddd:bb:dd`) match any function on that
+/// device. Callers with a GPU inventory must only resolve functionless addresses when unique.
+pub fn fault_bdf_matches(fault_bdf: &str, gpu_bdf: &str) -> bool {
+    if fault_bdf.contains('.') {
+        return fault_bdf == gpu_bdf;
+    }
+    gpu_bdf
+        .rsplit_once('.')
+        .is_some_and(|(device, _)| device == fault_bdf)
 }
 
 /// Computes the driver's `nv_rs_pci_gpu_id` encoding (`(domain << 16) | (bus << 8) | dev`)
@@ -464,6 +493,14 @@ mod tests {
         assert_eq!(pci_gpu_id_of_bdf("0001:b3:04.0"), Some(0x0001_b304));
         assert_eq!(parse_bdf_parts("81:00.0"), Some((None, 0x81, 0, 0)));
         assert_eq!(parse_bdf_parts("0000:81:00.0"), Some((Some(0), 0x81, 0, 0)));
+    }
+
+    #[test]
+    fn fault_bdf_matches_explicit_and_functionless_devices() {
+        assert!(fault_bdf_matches("0000:81:00.1", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00.1", "0000:81:00.0"));
+        assert!(fault_bdf_matches("0000:81:00", "0000:81:00.1"));
+        assert!(!fault_bdf_matches("0000:81:00", "0000:81:01.0"));
     }
 
     #[test]

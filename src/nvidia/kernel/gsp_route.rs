@@ -138,6 +138,23 @@ fn post_os_file_data(
     unsafe { nv_rs_rmapi_file_post_data(owner, h_object, notify_index, info32, info16) }
 }
 
+/// `GSP_RPC_TIMEOUT` (`nverror.h`): the Xid number of a request GSP-RM left unanswered.
+const XID_GSP_RPC_TIMEOUT: u32 = 119;
+
+/// `gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_GPU_UNAVAILABLE, NULL, 0, GSP_RPC_TIMEOUT, 0)` for each unanswered
+/// request that owes it ([`crate::ga10x_gsp::Ga10xGsp::rpc_timed_out`]), to the actions armed when it was counted.
+/// From the deferred pass, without the bound notifier memory, always 119: stock divergence SD-40.
+fn post_gsp_timeouts<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
+    g: &mut Ga10xGpu,
+    gpu: u32,
+    classes: &nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
+) {
+    while let Some(counted_at) = g.take_gsp_timeout_event() {
+        let (d, mut ring_full) = (Delivery::list(XID_GSP_RPC_TIMEOUT, 0), false);
+        let _ = notify_subdevices(g, gpu, classes, NV2080_NOTIFIERS_GPU_UNAVAILABLE, &d, &mut ring_full, counted_at);
+    }
+}
+
 /// The CPU-RM half of `_kgspRpcRCTriggered` for each queued RC, oldest first ([`objs::rc_triggered`]): the channel's
 /// error notifier (615.71.09+), its clients (`krcErrorNotifyClients`), then the subdevices. Each record is completed
 /// in one go, as stock handles it when it arrives, and a stop is traced (the record names no channel nvidia_rs holds,
@@ -1695,10 +1712,8 @@ fn wr64(b: &mut [u8], off: usize, v: u64) {
 
 /// Host-side `NV_MEMORY_MAPPER` (`0x00fe`) instance state, matching 580.196.07
 /// `memmapperConstruct_IMPL` (`0x250830`), `memmapperCtrlCmdSubmitOperations_IMPL` (`0x250f60`),
-/// `memmapperCtrlCmdResizeQueue_IMPL` (`0x251360`), and `memoryMapperWorker` (`0x24fdf0`).
-/// Operations blocked on an unsatisfied `SEMAPHORE_WAIT` (`type == 3`) are queued in a `.bss`
-/// FIFO pool and pumped asynchronously from GPU interrupts, `0x00da_0004` signals, and event
-/// retries — never sleeping while holding `nv_rs_rmapi_lock`.
+/// `memmapperCtrlCmdResizeQueue_IMPL` (`0x251360`), and `memoryMapperWorker` (`0x24fdf0`). Ops behind an unsatisfied
+/// `SEMAPHORE_WAIT` wait in the mapper's ring and are pumped later: the wait never sleeps under `nv_rs_rmapi_lock`.
 #[derive(Clone, Copy)]
 struct MemMapper {
     used: bool,
@@ -1753,16 +1768,24 @@ const EMPTY_MEM_MAPPER: MemMapper = MemMapper {
     queue: MemMapperQueue::EMPTY,
 };
 const MAX_MEM_MAPPERS: usize = 2048;
-/// Stock sizes each mapper's ring by its own `maxQueueSize`; this shared pool stays under the
-/// `u16` links of the queues.
-const MAX_MM_PENDING: usize = 32768;
 const MAX_MM_OPS_PER_DRAIN: usize = 64;
 static mut MEM_MAPPERS: [MemMapper; MAX_MEM_MAPPERS] = [EMPTY_MEM_MAPPER; MAX_MEM_MAPPERS];
 static mut MEM_MAPPERS_HI: usize = 0;
-static mut MM_POOL: [MemMapperNode; MAX_MM_PENDING] = [MemMapperNode::EMPTY; MAX_MM_PENDING];
+/// Each mapper's op ring, indexed like `MEM_MAPPERS`: stock's `pOperationQueue` of `maxQueueSize` ops.
+static mut MM_RINGS: [crate::kernel_vec::KernelVec<MemMapperNode>; MAX_MEM_MAPPERS] =
+    [const { crate::kernel_vec::KernelVec::new() }; MAX_MEM_MAPPERS];
+// SAFETY: `MemMapperNode` holds only `bool` and integers, and `EMPTY` is all zero.
+unsafe impl crate::kernel_vec::Zeroable for MemMapperNode {}
 
-static mut MM_POOL_STATE: MemMapperPoolState = MemMapperPoolState { pending: 0, first_free: 0 };
+static mut MM_RING_STATES: [MemMapperPoolState; MAX_MEM_MAPPERS] =
+    [MemMapperPoolState { pending: 0, first_free: 0 }; MAX_MEM_MAPPERS];
 static mut MM_PUMP_CURSOR: usize = 0;
+
+fn mm_rings() -> &'static mut [crate::kernel_vec::KernelVec<MemMapperNode>; MAX_MEM_MAPPERS] {
+    // SAFETY: like `MEM_MAPPERS`, the rings are read and written only under the RM API node's lock, and no caller
+    // keeps a slice of a ring across a call that frees or replaces it.
+    unsafe { &mut *core::ptr::addr_of_mut!(MM_RINGS) }
+}
 
 fn mem_mappers() -> &'static mut [MemMapper; MAX_MEM_MAPPERS] {
     unsafe { &mut *core::ptr::addr_of_mut!(MEM_MAPPERS) }
@@ -1785,6 +1808,8 @@ fn mem_mapper_set(idx: usize, mm: MemMapper) {
 fn mem_mapper_clear(idx: usize) {
     let tbl = mem_mappers();
     tbl[idx] = EMPTY_MEM_MAPPER;
+    mm_rings()[idx].clear_and_free();
+    *mm_ring_state(idx) = MemMapperPoolState::default();
     let mut hi = mem_mappers_hi();
     while hi > 0 && !tbl[hi - 1].used {
         hi -= 1;
@@ -1792,56 +1817,101 @@ fn mem_mapper_clear(idx: usize) {
     unsafe { core::ptr::write(core::ptr::addr_of_mut!(MEM_MAPPERS_HI), hi) };
 }
 
-fn mm_pool() -> &'static mut [MemMapperNode; MAX_MM_PENDING] {
-    unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL) }
+fn mm_ring(idx: usize) -> &'static mut [MemMapperNode] {
+    mm_rings()[idx].as_mut_slice()
 }
 
-fn mm_pool_state() -> &'static mut MemMapperPoolState {
-    unsafe { &mut *core::ptr::addr_of_mut!(MM_POOL_STATE) }
+/// Gives mapper `idx` a ring of `size` ops and moves its queued ops over, as stock's construct and `RESIZE_QUEUE`
+/// do. A refused request leaves the mapper as it was. The RAM budget is ours (stock divergence SD-4856).
+fn mm_resize_ring(idx: usize, size: u32) -> u32 {
+    let old = mem_mappers()[idx].queue;
+    // As stock: every queued op must fit, with the ring's one open slot.
+    if old.q_len + 1 > size {
+        return ST_INVALID_ARGUMENT;
+    }
+    // kvmalloc refuses requests over INT_MAX. Rings get a quarter of UVM's RAM budget, shared between uids by the
+    // mapper-slot rule on bytes; kernel modeset mappers are exempt.
+    let node = core::mem::size_of::<MemMapperNode>() as u64;
+    let uid = mem_mappers()[idx].uid;
+    let (mut others, mut uid_bytes) = (0u64, 0u64);
+    for i in (0..mem_mappers_hi()).filter(|&i| i != idx) {
+        if mem_mappers()[i].owner != KERNEL_MODESET_OWNER {
+            others += mm_rings()[i].len() as u64 * node;
+            if mem_mappers()[i].uid == uid {
+                uid_bytes += mm_rings()[i].len() as u64 * node;
+            }
+        }
+    }
+    let bytes = u64::from(size) * node;
+    let budget = crate::uvm_node::eager_budget_bytes();
+    let kernel = mem_mappers()[idx].owner == KERNEL_MODESET_OWNER;
+    let fits = bytes <= i32::MAX as u64
+        && nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
+            (uid_bytes + bytes - 1) as usize,
+            (others + bytes - 1) as usize,
+            (budget / 4) as usize,
+            kernel,
+        );
+    let Some(mut ring) = fits
+        .then(|| crate::kernel_vec::KernelVec::new_zeroed(size as usize))
+        .flatten()
+    else {
+        return ST_NO_MEMORY;
+    };
+    let mut queue = MemMapperQueue {
+        max_queue_size: size,
+        ..MemMapperQueue::EMPTY
+    };
+    let mut moved = MemMapperPoolState::default();
+    while let Some(op) = mem_mappers()[idx].queue.pop(mm_ring(idx), mm_ring_state(idx)) {
+        queue.push(ring.as_mut_slice(), &mut moved, op);
+    }
+    queue.failed_status = old.failed_status;
+    queue.head_retries = old.head_retries;
+    mem_mappers()[idx].queue = queue;
+    *mm_ring_state(idx) = moved;
+    core::mem::replace(&mut mm_rings()[idx], ring).clear_and_free();
+    0
 }
 
-/// Returns `(uid_used, non_kernel_used)` for mapper slots (`nodes` false) or queued operation
-/// nodes (`nodes` true). Kernel (modeset) mappers are excluded from both counts. The key is the
-/// uid, not the file: one user who opens many files still gets one share.
-fn mm_non_kernel_usage(uid: u32, nodes: bool) -> (usize, usize) {
+fn mm_ring_state(idx: usize) -> &'static mut MemMapperPoolState {
+    // SAFETY: as [`mm_rings`]: only under the RM API node's lock.
+    unsafe { &mut (*core::ptr::addr_of_mut!(MM_RING_STATES))[idx] }
+}
+
+/// Returns `(uid_used, non_kernel_used)` mapper slots. Kernel (modeset) mappers are excluded.
+/// The key is the uid, not the file: one user who opens many files still gets one share.
+fn mm_non_kernel_usage(uid: u32) -> (usize, usize) {
     let mut uid_used = 0usize;
     let mut non_kernel_used = 0usize;
     for m in &mem_mappers()[..mem_mappers_hi()] {
         if !m.used || m.owner == KERNEL_MODESET_OWNER {
             continue;
         }
-        let weight = if nodes { m.queue.q_len as usize } else { 1 };
-        non_kernel_used += weight;
+        non_kernel_used += 1;
         if m.uid == uid {
-            uid_used += weight;
+            uid_used += 1;
         }
     }
     (uid_used, non_kernel_used)
 }
 
+/// Whether `mm_push` on mapper `idx` would succeed now: as stock, the ring keeps one slot open.
+fn mm_has_room(idx: usize) -> bool {
+    mem_mappers()[idx].queue.q_len + 1 < mem_mappers()[idx].queue.max_queue_size
+}
+
 fn mm_push(idx: usize, op: MemMapperNode) -> bool {
-    // One user may not take more than its per-UID share, and all non-kernel users combined must
-    // leave kernel-modeset headroom in the global queue pool. The stored uid is used because the
-    // pump can run in another task's context.
-    let (owner, uid) = (mem_mappers()[idx].owner, mem_mappers()[idx].uid);
-    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid, true);
-    if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
-        uid_used,
-        non_kernel_used,
-        MAX_MM_PENDING,
-        owner == KERNEL_MODESET_OWNER,
-    ) {
-        return false;
-    }
-    mem_mappers()[idx]
-        .queue
-        .push(mm_pool(), mm_pool_state(), op)
+    mm_has_room(idx)
+        && mem_mappers()[idx]
+            .queue
+            .push(mm_ring(idx), mm_ring_state(idx), op)
 }
 
 fn mm_clear_queue(idx: usize) {
     mem_mappers()[idx]
         .queue
-        .clear(mm_pool(), mm_pool_state());
+        .clear(mm_ring(idx), mm_ring_state(idx));
 }
 
 fn drop_mem_mapper(client: u32, object: u32) {
@@ -8006,36 +8076,9 @@ fn post_alloc_mem_mapper(
     let max_queue_size = rd(params, 4);
     let handle = rd(params, 8);
     let offset = rd64(params, 16);
-    if max_queue_size == 0
-        || mem_mapper_semsurf(node, client, h_semsurf).is_none()
-        || offset & 3 != 0
-    {
+    if max_queue_size == 0 {
         return Some(ST_INVALID_ARGUMENT);
     }
-    let Some(semsurf_instance) = node.server.resource_instance_id(client, h_semsurf) else {
-        return Some(ST_INVALID_OBJECT_HANDLE);
-    };
-    let Some(instance) = node.server.resource_instance_id(client, handle) else {
-        return Some(ST_INVALID_OBJECT_HANDLE);
-    };
-    let Some(memory) = node.classes.memory.find(client, handle) else {
-        return Some(ST_INVALID_ARGUMENT);
-    };
-    if offset.checked_add(4).is_none_or(|end| end > memory.size)
-        || !matches!(
-            memory.backing,
-            Backing::System { .. }
-                | Backing::UserPages { writable: true, .. }
-                | Backing::Video { .. }
-        )
-    {
-        return Some(ST_INVALID_ARGUMENT);
-    }
-    let notification = MemMapperNotification {
-        handle,
-        instance,
-        offset,
-    };
     let h_device = if par.class == 0x2080 {
         par.parent
     } else {
@@ -8059,12 +8102,24 @@ fn post_alloc_mem_mapper(
             object,
             h_device,
             h_semsurf,
-            semsurf_instance,
-            notification,
-            notification_pending: false,
-            queue: MemMapperQueue::with_max_size(max_queue_size),
+            ..EMPTY_MEM_MAPPER
         },
     );
+    // As stock: the ring is allocated before the notification memory and the surface are looked at.
+    let st = match mm_resize_ring(idx, max_queue_size) {
+        0 => mem_mapper_targets(node, client, h_semsurf, handle, offset),
+        st => Err(st),
+    };
+    match st {
+        Ok((semsurf_instance, notification)) => {
+            let mm = &mut mem_mappers()[idx];
+            (mm.semsurf_instance, mm.notification) = (semsurf_instance, notification);
+        }
+        Err(st) => {
+            mem_mapper_clear(idx);
+            return Some(st);
+        }
+    }
     trace(
         b"alloc mem_mapper 0x00fe (client, obj, semsurf, qsz)\0",
         client,
@@ -8073,6 +8128,39 @@ fn post_alloc_mem_mapper(
         max_queue_size,
     );
     Some(0)
+}
+
+/// The semaphore surface's instance and the notification target of a new mapper, or the status that refuses them.
+fn mem_mapper_targets(
+    node: &Node,
+    client: u32,
+    h_semsurf: u32,
+    handle: u32,
+    offset: u64,
+) -> Result<(u64, MemMapperNotification), u32> {
+    if mem_mapper_semsurf(node, client, h_semsurf).is_none() || offset & 3 != 0 {
+        return Err(ST_INVALID_ARGUMENT);
+    }
+    let Some(semsurf_instance) = node.server.resource_instance_id(client, h_semsurf) else {
+        return Err(ST_INVALID_OBJECT_HANDLE);
+    };
+    let Some(instance) = node.server.resource_instance_id(client, handle) else {
+        return Err(ST_INVALID_OBJECT_HANDLE);
+    };
+    let Some(memory) = node.classes.memory.find(client, handle) else {
+        return Err(ST_INVALID_ARGUMENT);
+    };
+    if offset.checked_add(4).is_none_or(|end| end > memory.size)
+        || !matches!(
+            memory.backing,
+            Backing::System { .. }
+                | Backing::UserPages { writable: true, .. }
+                | Backing::Video { .. }
+        )
+    {
+        return Err(ST_INVALID_ARGUMENT);
+    }
+    Ok((semsurf_instance, MemMapperNotification { handle, instance, offset }))
 }
 
 #[inline(never)]
@@ -8452,7 +8540,7 @@ fn drain_mem_mapper(
     mut exec: impl FnMut(&MemMapperNode) -> Result<bool, u32>,
 ) -> bool {
     while *remaining != 0 {
-        let Some(&op) = mem_mappers()[idx].queue.peek(mm_pool()) else {
+        let Some(&op) = mem_mappers()[idx].queue.peek(mm_ring(idx)) else {
             break;
         };
         *remaining -= 1;
@@ -8463,7 +8551,7 @@ fn drain_mem_mapper(
         let mm = &mut mem_mappers()[idx];
         if !mm
             .queue
-            .apply_op_outcome(mm_pool(), mm_pool_state(), result)
+            .apply_op_outcome(mm_ring(idx), mm_ring_state(idx), result)
         {
             mm.notification_pending |= mm.queue.failed_status != 0;
             break;
@@ -8544,7 +8632,7 @@ fn write_mem_mapper_status(
 }
 
 fn reserve_mem_mapper_slot(uid: u32, owner: u64) -> Option<usize> {
-    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid, false);
+    let (uid_used, non_kernel_used) = mm_non_kernel_usage(uid);
     if !nv_rs_core::rmapi::memory::mem_mapper_owner_may_take(
         uid_used,
         non_kernel_used,
@@ -8620,12 +8708,7 @@ fn handle_mem_mapper_ctrl(
         if params.len() < 4 {
             return Some(ST_INVALID_ARGUMENT);
         }
-        let new_sz = rd(params, 0);
-        if new_sz == 0 {
-            return Some(ST_INVALID_ARGUMENT);
-        }
-        mem_mappers()[idx].queue.max_queue_size = new_sz;
-        return Some(0);
+        return Some(mm_resize_ring(idx, rd(params, 0)));
     }
     // 0x00fe_0101: NV00FE_CTRL_CMD_SUBMIT_OPERATIONS
     // +0x00000: operationsCount (u32, <= 0x1000)
@@ -8650,6 +8733,11 @@ fn handle_mem_mapper_ctrl(
     let mut processed: u32 = 0;
     let mut ret_st: u32 = 0;
     for i in 0..(ops_count as usize) {
+        // As stock: room for the op comes before a look at it, so an op that is refused was not started.
+        if !mm_has_room(idx) {
+            ret_st = ST_NOT_READY;
+            break;
+        }
         let off = 8 + i * 56;
         let mut op = decode_mm_op(params, off);
         if op.op_type == 0 {
@@ -11271,6 +11359,11 @@ fn disp_instmem_bind(
     if !nv_rs_core::rmapi::memory::usable_on_gpu(&mem, gpu_id) || !chan_gpu_ok {
         return ST_INVALID_ARGUMENT;
     }
+    // Lent pages keep the page kind of the video memory they answer as, which the system arm below does not
+    // read (stock divergence SD-4791).
+    if !nv_rs_core::rmapi::memory::display_readable(&mem) {
+        return ST_INVALID_ARGUMENT;
+    }
     // Match 580.196.07 `instmemCommitContextDma_v03_00` (0x1aa1c5..0x1aa3c7):
     // - (flags >> 16) & 3: 1 = force BLOCK_LINEAR, 2 = force PITCH, 0 = auto from PTE kind, 3 = INVALID_STATE.
     // - (flags & 3) == 1: READ_ONLY (clears w0 bit 2).
@@ -12112,6 +12205,8 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             0,
         );
         stash_pending_cuda_limit_disables(g, gpu, m.client, Some(m.object));
+        // The device's memory mappers have no mirror: they and their rings go here, whatever the firmware answered.
+        drop_mem_mapper(m.client, m.object);
         drop_subtree(
             &mut node.gpu_nice,
             Some(&mut *g),
@@ -14253,7 +14348,7 @@ fn rearm_mem_mapper_thresholds(node: &mut Node) -> bool {
             pending = true;
             continue;
         }
-        let Some(&op) = mm.queue.peek(mm_pool()) else {
+        let Some(&op) = mm.queue.peek(mm_ring(i)) else {
             continue;
         };
         if op.op_type == 3 {
@@ -14334,6 +14429,7 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
         ga10x::each_active(|g| {
             let gpu = g.gpu_id;
             write_rc_notifiers(g, gpu, classes);
+            post_gsp_timeouts(g, gpu, classes);
             g.log_gsp_xids(gpu);
         });
     }
@@ -16527,6 +16623,36 @@ mod tests {
         }
     }
 
+    struct CurrentTaskGuard;
+    impl CurrentTaskGuard {
+        fn enter(tgid: u32, nice: i32) -> Self {
+            // SAFETY: sets thread-local host test stub state for the current test thread only.
+            unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
+            Self
+        }
+    }
+    impl Drop for CurrentTaskGuard {
+        fn drop(&mut self) {
+            // SAFETY: clears thread-local host test stub state on exit/unwind.
+            unsafe { nv_rs_test_set_current_task(false, 0, 0, 0, 0, false) };
+        }
+    }
+
+    /// No test mapper and no ring is left, also when an assertion fails.
+    struct NoMemMappers;
+    impl NoMemMappers {
+        fn new() -> Self {
+            clear_mem_mappers_for_test();
+            Self
+        }
+    }
+    impl Drop for NoMemMappers {
+        fn drop(&mut self) {
+            clear_mem_mappers_for_test();
+            assert!(std::thread::panicking() || (0..MAX_MEM_MAPPERS).all(|i| mm_ring(i).is_empty()));
+        }
+    }
+
     /// NV20_SUBDEVICE_DIAG and GF100_SUBDEVICE_INFOROM live in GSP-RM like the binary-API objects, and the InfoROM
     /// check and the black-box queries on them are routed there.
     #[test]
@@ -16715,6 +16841,150 @@ mod tests {
         assert_eq!(validate(0x2080_0a45, 0, false, false, None), Err(ST_NOT_SUPPORTED));
         assert_eq!(validate(0x2080_0a45, 4, false, false, None), Err(ST_INVALID_ARGUMENT));
         assert_eq!(validate(0x2080_0a45, 0, true, false, None), Ok(()));
+    }
+
+    /// `RESIZE_QUEUE` and `SUBMIT_OPERATIONS` answer for the ring as stock (`memmapperCtrlCmdResizeQueue_IMPL`,
+    /// `memmapperCtrlCmdSubmitOperations_IMPL`): a refused resize keeps the ring and its ops, and room is asked for
+    /// before an op is looked at.
+    #[test]
+    fn mapper_controls_answer_for_the_ring_as_stock() {
+        use nv_rs_core::rmapi::channel::NoEngine;
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _none_left = NoMemMappers::new();
+        let (gpu, owner, client, object) = (0xd1e0, 7u64, 0xc1d0_0001u32, 0x00fe_0001u32);
+        mem_mapper_set(0, MemMapper { used: true, gpu, uid: 1000, owner, client, object, ..EMPTY_MEM_MAPPER });
+        assert_eq!(mm_resize_ring(0, 3), 0);
+        assert!(mm_push(0, MemMapperNode { op_type: 1, virt_off: 5, ..MemMapperNode::EMPTY }));
+        // a deferred MAP at the head, tried three times
+        mem_mappers()[0].queue.head_retries = 3;
+        let kept = core::cell::Cell::new((3, 0, false));
+        let mut node = Node::new();
+        let mut resize = |size: u32| {
+            let st = handle_mem_mapper_ctrl(&mut node, &mut NoEngine, owner, client, object, 0x00fe_0102, &mut size.to_le_bytes());
+            let (q, pending) = (mem_mappers()[0].queue, mem_mappers()[0].notification_pending);
+            assert_eq!((q.head_retries, q.failed_status, pending), kept.get(), "kept over a resize to {size:#x}");
+            (st, q.max_queue_size, mm_ring(0).len(), q.q_len)
+        };
+        let counts = crate::kernel_vec::test_oom::alloc_free_counts;
+        let (allocs, frees) = counts();
+        // the queued op and the ring's open slot do not fit
+        assert_eq!(resize(0), (Some(ST_INVALID_ARGUMENT), 3, 3, 1));
+        assert_eq!(resize(1), (Some(ST_INVALID_ARGUMENT), 3, 3, 1));
+        // more than one allocation takes, more than this user's share of the RAM budget, no memory
+        assert_eq!(resize(u32::MAX), (Some(ST_NO_MEMORY), 3, 3, 1));
+        let over_share = ((16u64 << 20) / core::mem::size_of::<MemMapperNode>() as u64) as u32;
+        assert_eq!(resize(over_share), (Some(ST_NO_MEMORY), 3, 3, 1));
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(resize(8), (Some(ST_NO_MEMORY), 3, 3, 1));
+        }
+        assert_eq!(counts(), (allocs, frees), "a refused resize allocates and frees nothing");
+        assert_eq!(resize(2), (Some(0), 2, 2, 1));
+        assert_eq!(counts(), (allocs + 1, frees + 1), "the ring that is replaced is freed");
+        assert_eq!(mem_mappers()[0].queue.pop(mm_ring(0), mm_ring_state(0)).map(|op| op.virt_off), Some(5));
+        // a failed mapper: its queue is empty, its failure latched and not yet published
+        assert!(mm_push(0, MemMapperNode::EMPTY));
+        fail_mem_mapper(0, ST_INVALID_STATE);
+        kept.set((0, ST_INVALID_STATE, true));
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert_eq!(resize(8), (Some(ST_NO_MEMORY), 2, 2, 0));
+        }
+        assert_eq!(resize(4), (Some(0), 4, 4, 0));
+        mem_mappers()[0].queue.failed_status = 0;
+        mem_mappers()[0].notification_pending = false;
+
+        let mut submit = std::vec![0u8; 0x3_8010];
+        let submitted = |node: &mut Node, submit: &mut [u8], count: u32| {
+            wr(submit, 0, count);
+            wr(submit, 0x3_8008, 9);
+            let st = handle_mem_mapper_ctrl(node, &mut NoEngine, owner, client, object, 0x00fe_0101, submit);
+            (st, rd(submit, 0x3_8008), mem_mappers()[0].queue.q_len)
+        };
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                // one op of no type (`NV00FE_CTRL_OPERATION_TYPE_NOP`): refused for itself only where the ring has room
+                for (size, want) in [(2, ST_INVALID_ARGUMENT), (1, ST_NOT_READY)] {
+                    assert_eq!(mm_resize_ring(0, size), 0);
+                    assert_eq!(submitted(&mut node, &mut submit, 1), (Some(want), 0, 0), "ring of {size}");
+                }
+                // The same once ops are queued and not run: 64 UNMAPs of a range no address space holds use up the
+                // pass, the 65th fills the ring of 2, and the op of no type after it is not looked at.
+                let h_virt = 0x70;
+                let range = Some(nv_rs_core::rmapi::memory::Extent { base: 0x10_0000, last: 0x10_0fff });
+                let backing = Backing::Virtual { space: 0, range, pte_kind: 0, page_size: 0x1000, sparse: false };
+                let object = nv_rs_core::rmapi::memory::Object {
+                    client,
+                    handle: h_virt,
+                    gpu,
+                    size: 0x1000,
+                    backing,
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                };
+                node.classes.memory.insert(object).unwrap();
+                for i in 0..=MAX_MM_OPS_PER_DRAIN {
+                    wr(&mut submit, 8 + i * 56, 2);
+                    wr(&mut submit, 8 + i * 56 + 8, h_virt);
+                    wr(&mut submit, 8 + i * 56 + 0x18, 0x1000);
+                }
+                assert_eq!(mm_resize_ring(0, 2), 0);
+                let count = MAX_MM_OPS_PER_DRAIN as u32 + 2;
+                assert_eq!(submitted(&mut node, &mut submit, count), (Some(ST_NOT_READY), count - 1, 1));
+            });
+        });
+        let frees = counts().1;
+        mm_clear_queue(0);
+        mem_mapper_clear(0);
+        assert_eq!(counts().1, frees + 1, "a freed mapper frees its ring");
+    }
+
+    /// A new mapper's ring is allocated before its notification memory and surface are looked at
+    /// (`memmapperConstruct_IMPL`), and a mapper that is refused leaves no slot behind.
+    #[test]
+    fn a_new_mapper_gets_its_ring_before_its_handles_are_checked() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _none_left = NoMemMappers::new();
+        let (gpu, owner, client, parent, object) = (0xd1e1, 7u64, 0xc1d0_0002u32, 0x2080_0001u32, 0x00fe_0002u32);
+        /// The client's mirrors go, also when an assertion fails.
+        struct Mirrors(u32, u32);
+        impl Drop for Mirrors {
+            fn drop(&mut self) {
+                drop_client(self.0, self.1);
+            }
+        }
+        assert!(add(Mirror { gpu, owner, client, parent: client, object: parent, class: 0x2080, ..EMPTY }));
+        let _mirrors = Mirrors(gpu, client);
+        let node = Node::new();
+        let _task = CurrentTaskGuard::enter(4243, 0);
+        // no semaphore surface and no notification memory, with a queue of the given size
+        for (size, want) in [(0, ST_INVALID_ARGUMENT), (u32::MAX, ST_NO_MEMORY), (4, ST_INVALID_ARGUMENT)] {
+            let mut params = [0u8; 24];
+            wr(&mut params, 4, size);
+            assert_eq!(post_alloc_mem_mapper(&node, client, parent, object, &params, owner), Some(want), "{size:#x}");
+            assert_eq!(mem_mappers_hi(), 0);
+            assert_eq!(mm_ring(0).len(), 0);
+        }
+    }
+
+    #[test]
+    fn mm_has_room_matches_push_at_a_full_ring() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _none_left = NoMemMappers::new();
+        let m = MemMapper {
+            used: true,
+            uid: 1000,
+            owner: 7,
+            client: 0xc1d0_0001,
+            ..EMPTY_MEM_MAPPER
+        };
+        mem_mapper_set(0, m);
+        assert_eq!(mm_resize_ring(0, 2), 0);
+        assert!(mm_has_room(0));
+        assert!(mm_push(0, MemMapperNode::EMPTY));
+        assert!(!mm_has_room(0));
+        assert!(!mm_push(0, MemMapperNode::EMPTY));
     }
 
     #[test]
@@ -17538,7 +17808,7 @@ mod tests {
     #[test]
     fn mapper_rejects_reused_operands_and_notifies_without_another_submit() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
-        clear_mem_mappers_for_test();
+        let _none_left = NoMemMappers::new();
         use nv_rs_core::rmapi::{
             server::{Alloc, Caller, NoObjects},
             status,
@@ -17579,10 +17849,10 @@ mod tests {
                     .unwrap();
             }
             let mm = MemMapper {
+                used: true,
                 client,
                 h_semsurf,
                 semsurf_instance: node.server.resource_instance_id(client, h_semsurf).unwrap(),
-                queue: MemMapperQueue::with_max_size(2),
                 notification: MemMapperNotification {
                     handle: 5,
                     instance: 9,
@@ -17591,6 +17861,7 @@ mod tests {
                 ..EMPTY_MEM_MAPPER
             };
             mem_mapper_set(idx, mm);
+            assert_eq!(mm_resize_ring(idx, 3), 0);
             let mut op = MemMapperNode {
                 op_type,
                 h_virt: if op_type <= 2 { h_virt } else { 0 },
@@ -17678,7 +17949,7 @@ mod tests {
                 assert!(node.server.free_object(client, handle, &mut NoObjects));
             }
         }
-        mem_mappers()[idx].queue = MemMapperQueue::with_max_size(MAX_MM_OPS_PER_DRAIN as u32 + 1);
+        assert_eq!(mm_resize_ring(idx, MAX_MM_OPS_PER_DRAIN as u32 + 2), 0);
         for n in 0..=MAX_MM_OPS_PER_DRAIN {
             assert!(mm_push(
                 idx,
@@ -17706,7 +17977,7 @@ mod tests {
             Ok(true)
         }));
         assert_eq!(remaining, MAX_MM_OPS_PER_DRAIN - 1);
-        assert_eq!(mm_pool_state().pending, 0);
+        assert_eq!(mm_ring_state(idx).pending, 0);
         mem_mapper_clear(idx);
     }
 
@@ -18404,6 +18675,70 @@ mod tests {
         drop_client(other_gpu, client);
     }
 
+    /// A request GSP-RM leaves unanswered asks for an event pass, which tells the subdevices that listened when it was
+    /// counted: each of the three on 580, only the third on 615 and later. Not a listener armed afterwards, not
+    /// another GPU's, and not twice.
+    #[test]
+    fn an_unanswered_request_tells_the_subdevices_of_its_gpu() {
+        use nv_rs_core::rmapi::event::{Request, Source, CLASS_OS_EVENT};
+        let asked = crate::ga10x_gsp::test_event_passes_asked;
+        /// No profile and no action of the two GPUs outlives the test, also when an assertion fails.
+        struct Tidy(u32, u32);
+        impl Drop for Tidy {
+            fn drop(&mut self) {
+                nv_rs_core::profile::select(None);
+                clear_nonstall_actions(|a| a.gpu == self.0 || a.gpu == self.1);
+            }
+        }
+        let (gpu, other_gpu, client) = (0xd1d2, 0xd1d3, 0xc1d2_0001u32);
+        let index = NV2080_NOTIFIERS_GPU_UNAVAILABLE;
+        assert_eq!(index, 191);
+        // (subdevice, its GPU, file, event handle)
+        let (repeat, single) = ((0xceef_00d2u32, gpu, 0xbbbb_00d2u64, 0x6001_00d2), (0xceef_00d3, gpu, 0xbbbb_00d3, 0x6001_00d3));
+        let (late, elsewhere) = ((0xceef_00d4, gpu, 0xbbbb_00d4, 0x6001_00d4), (0xceef_00d5, other_gpu, 0xbbbb_00d5, 0x6001_00d5));
+        let of = |(_, _, file, handle): (u32, u32, u64, u32)| (file, handle, 191, 119, 0);
+        let (first, again, none) = (std::vec![of(repeat), of(single)], std::vec![of(repeat)], std::vec![]);
+        let all = std::vec![of(repeat), of(single), of(repeat), of(repeat)];
+        let r615 = nv_rs_core::profile::PROFILES.iter().position(|p| p.version == "615.71.09");
+        assert!(r615.is_some());
+        // per pass: the timeouts counted before it, the passes they ask for, what it posts
+        let one_by_one_580 = [(1, 1, &first), (1, 1, &again), (1, 1, &again), (1, 0, &none)];
+        let one_by_one_615 = [(1, 0, &none), (1, 0, &none), (1, 1, &first), (1, 0, &none)];
+        let batched_580 = [(3, 3, &all), (0, 0, &none)];
+        for (profile, passes) in [(None, &one_by_one_580[..]), (r615, &one_by_one_615[..]), (None, &batched_580[..])] {
+            let _tidy = Tidy(gpu, other_gpu);
+            let mut node = Node::new();
+            for (fd, (sub, on, file, handle)) in (20..).zip([repeat, single, late, elsewhere]) {
+                insert_test_entry(&mut node.classes, client, on, sub, nv_rs_core::rmapi::gpu::Kind::Subdevice, 0);
+                let mut esc = [0u8; 16];
+                (wr(&mut esc, 0, client), wr(&mut esc, 4, 0x0080_0001), wr(&mut esc, 8, fd));
+                node.classes.events.alloc_os_event(file, &mut esc).unwrap();
+                let mut p = [0u8; 24];
+                let _ = [(0, client), (4, sub), (8, CLASS_OS_EVENT), (12, index), (16, fd)].map(|(at, v)| wr(&mut p, at, v));
+                let params = &mut p;
+                let mut req = Request { client, handle, class: CLASS_OS_EVENT, kernel: false, kernel_cb_ex: None, params };
+                assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, on))).0, 0);
+            }
+            assert_eq!(record_notify_action(gpu, client, repeat.0, index, 2, true), 0);
+            assert_eq!(record_notify_action(gpu, client, single.0, index, NOTIFY_ACTION_SINGLE, true), 0);
+            assert_eq!(record_notify_action(other_gpu, client, elsewhere.0, index, 2, true), 0);
+            let _ = take_posted_event_data();
+            nv_rs_core::profile::select(profile);
+            crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+                for (pass, &(timeouts, asks, want)) in passes.iter().enumerate() {
+                    let before = asked();
+                    (0..timeouts).for_each(|_| gsp.rpc_timed_out());
+                    assert_eq!(asked() - before, asks, "profile {profile:?} pass {pass}");
+                    if gsp.rpc_timeouts() == 3 && timeouts != 0 {
+                        assert_eq!(record_notify_action(gpu, client, late.0, index, 2, true), 0);
+                    }
+                    ga10x::with_test_control_gpu(gpu, gsp, || later_pass(&mut node));
+                    assert_eq!(&take_posted_event_data(), want, "profile {profile:?} pass {pass}");
+                }
+            });
+        }
+    }
+
     /// A lost GPU: every channel with a notifier in system memory gets "fallen off the bus", the display module's too,
     /// and the GPU is not touched: the kernel-unit adapter aborts on a register access through a real handle.
     #[test]
@@ -18534,6 +18869,8 @@ mod tests {
 
     #[test]
     fn cuda_limit_teardown_wire_order_device_client_and_sync_gpu_free() {
+        let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        let _none_left = NoMemMappers::new();
         let gpu = 0xd03;
         let owner = 0x7779;
         let client = 0xc1d0_0020;
@@ -18550,6 +18887,22 @@ mod tests {
         let mut free_fail = [0u8; 16];
         wr(&mut free_fail, 12, nv_rs_core::rmapi::status::BUSY_RETRY.0);
 
+        // Mappers with a queued op each: one on the device that is detached, one of another client on a device of
+        // the same handle, one of the same client on another device.
+        let three_mappers = || {
+            for (idx, client, h_device) in [(0, client, dev), (1, other_client, dev), (2, client, dev2)] {
+                let object = 0xfe00_0001;
+                mem_mapper_set(idx, MemMapper { used: true, gpu, owner, client, h_device, object, ..EMPTY_MEM_MAPPER });
+                assert_eq!(mm_resize_ring(idx, 2), 0);
+                assert!(mm_push(idx, MemMapperNode { virt_off: 10 + idx as u64, ..MemMapperNode::EMPTY }));
+            }
+        };
+        let only_the_detached_is_gone = || {
+            let head = |i: usize| mem_mappers()[i].queue.peek(mm_ring(i)).map(|op| op.virt_off);
+            let left = [0, 1, 2].map(|i| (mem_mappers()[i].used, mm_ring(i).len(), mm_ring_state(i).pending, head(i)));
+            assert_eq!(left, [(false, 0, 0, None), (true, 2, 1, Some(11)), (true, 2, 1, Some(12))]);
+            clear_mem_mappers_for_test();
+        };
         let setup_client_devices = |g: &mut Ga10xGpu, cli: u32, devs: &[(u32, u32, bool)]| {
             g.mem.info.client = ic;
             g.mem.info.device = id;
@@ -18664,7 +19017,9 @@ mod tests {
             |gsp| {
                 ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 1, false)]);
+                    three_mappers();
                     sync_gpu(&mut node, gpu);
+                    only_the_detached_is_gone();
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                 });
@@ -18852,7 +19207,9 @@ mod tests {
             |gsp| {
                 let cr = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, true)]);
+                    three_mappers();
                     sync_gpu(&mut node, gpu);
+                    only_the_detached_is_gone();
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
                     let cr = free_client(&mut node.gpu_nice, client, owner);
@@ -23551,6 +23908,70 @@ mod tests {
         })
     }
 
+    #[test]
+    fn display_bind_refuses_lent_pages_and_accepts_real_system_memory() {
+        use nv_rs_core::rmapi::memory::{Backing, Object};
+        let (gpu, client) = (0xd09, 0xc1d0_0090);
+        let (lent_mem, lent_ctx, real_mem, real_ctx) = (0x4001, 0x5001, 0x4002, 0x5002);
+        // one page and several, with no page kind and with the generic kind a Turing+ grant gets; then with the
+        // layout named by the context DMA (1 block-linear, 2 pitch) and with the layout value that is refused
+        let cases = [(0x1000, 0, 0), (0x1000, 6, 0), (0x1_0000, 6, 0), (0x1_0000, 6, 1), (0x1_0000, 6, 2), (0x1_0000, 6, 3)];
+        for (size, pte_kind, layout) in cases {
+            let mut node = Node::new();
+            for (handle, ctx, spilled) in [(lent_mem, lent_ctx, true), (real_mem, real_ctx, false)] {
+                let backing = Backing::System {
+                    pages: 0x3000_0000,
+                    contiguous: false,
+                    cache: 0,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind,
+                    spilled,
+                };
+                let object = Object { client, handle, gpu, size, backing, p2p: 0, device_read_only: false, duped: false };
+                node.classes.memory.insert(object).unwrap();
+                insert_test_entry(&mut node.classes, client, gpu, ctx, nv_rs_core::rmapi::gpu::Kind::ContextDma, handle);
+                let entry = node.classes.remove_entry(client, ctx).unwrap();
+                let entry = nv_rs_core::rmapi::gpu::Entry { ctxdma_flags: layout << 16, ..entry };
+                node.classes.insert_entry(entry).unwrap();
+                node.classes.rebind_copied_context_dma(client, ctx);
+            }
+            objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+                let _regs = objs::tests::TestGspRegsGuard::enable();
+                let g = ga10x::get(gpu).unwrap();
+                g.disp_instmem_pa = 0x940_0000;
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, lent_ctx, 0), ST_INVALID_ARGUMENT);
+                assert_eq!(g.disp_binds_hi, 0);
+                assert!(g.disp_hash_used.iter().all(|bits| *bits == 0));
+                assert!(g.disp_inst_used.iter().all(|bits| *bits == 0));
+                for off in (0..0x1_0000u64).step_by(4) {
+                    assert_eq!(g.mem.rd32(g.disp_instmem_pa + off), 0, "write at {off:#x}");
+                }
+
+                if layout == 3 {
+                    assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), ST_INVALID_STATE);
+                    return;
+                }
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), 0);
+                assert_eq!(g.disp_binds_hi, 1);
+                let desc_pa = g.disp_instmem_pa + (u64::from(g.disp_binds[0].inst_32b_idx) << 5);
+                assert_eq!(g.mem.rd32(desc_pa) & 0xf, 0x7);
+                // The same memory, now lent: a repeat of its bind is answered, a new bind is not made.
+                let Backing::System { spilled, .. } = &mut node.classes.memory.find_mut(client, real_mem).unwrap().backing
+                else {
+                    unreachable!()
+                };
+                *spilled = true;
+                assert_eq!(node.classes.context_dma_memory(client, real_ctx), Some(real_mem));
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), 0);
+                clear_disp_bind_slot(g, 0);
+                assert_eq!(disp_instmem_bind(g, &node, gpu, client, real_ctx, 0), ST_INVALID_ARGUMENT);
+                disp_bind_track_remove_gpu(gpu);
+            });
+        }
+    }
+
     /// A free of memory, or of a context DMA, unbinds that context DMA from the display before the native free, which
     /// gives the memory back. Not one of other memory, and none for a free that the native path refuses: of another
     /// owner, on a device node, or from the heap of a guest.
@@ -28146,21 +28567,6 @@ mod tests {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
         }
-        struct CurrentTaskGuard;
-        impl CurrentTaskGuard {
-            fn enter(tgid: u32, nice: i32) -> Self {
-                // SAFETY: sets thread-local host test stub state for the current test thread only.
-                unsafe { nv_rs_test_set_current_task(true, tgid, u64::from(tgid), 1000, nice, false) };
-                Self
-            }
-        }
-        impl Drop for CurrentTaskGuard {
-            fn drop(&mut self) {
-                // SAFETY: clears thread-local host test stub state on exit/unwind.
-                unsafe { nv_rs_test_set_current_task(false, 0, 0, 0, 0, false) };
-            }
-        }
-
         let gpu = 0x0007_009au32;
         let mut ce_size_ok = std::vec![0u8; CH + 4];
         wr(&mut ce_size_ok, 8, 0x2080_2a08);
@@ -28300,13 +28706,20 @@ mod tests {
     #[test]
     fn mem_mapper_table_scales_past_128_per_uid_with_bounded_bss() {
         let _engine_lock = crate::rmapi_node::lock_test_engine_pool();
+        unsafe extern "C" {
+            fn nv_rs_test_uvm_mmap_reset(insert_rc: i32, budget_bytes: u64);
+        }
         struct MemMapperCleanup;
         impl Drop for MemMapperCleanup {
             fn drop(&mut self) {
                 clear_mem_mappers_for_test();
+                // SAFETY: process-wide fixture state; a test process runs one test at a time (`test_kernel_unit.sh`).
+                unsafe { nv_rs_test_uvm_mmap_reset(0, 16 << 20) };
             }
         }
         clear_mem_mappers_for_test();
+        // SAFETY: as in `MemMapperCleanup`, which puts the 16 MiB default back.
+        unsafe { nv_rs_test_uvm_mmap_reset(0, 1 << 30) };
         let _cleanup = MemMapperCleanup;
         assert!(
             core::mem::size_of::<MemMapper>() <= 128,
@@ -28315,13 +28728,9 @@ mod tests {
         );
         let uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MEM_MAPPERS);
         let shared_slot_cap = nv_rs_core::rmapi::memory::mem_mapper_non_kernel_cap(MAX_MEM_MAPPERS);
-        let q_uid_quota = nv_rs_core::rmapi::memory::mem_mapper_owner_cap(MAX_MM_PENDING);
-        let q_shared_cap = nv_rs_core::rmapi::memory::mem_mapper_non_kernel_cap(MAX_MM_PENDING);
         assert_eq!(MAX_MEM_MAPPERS, 2048);
         assert_eq!(uid_quota, 512);
         assert_eq!(shared_slot_cap, 1984);
-        assert_eq!(q_uid_quota, 8192);
-        assert_eq!(q_shared_cap, 32_704);
 
         // 1. Single non-kernel UID scales past 128 mappers (up to 512, 16x old 32 cap).
         for n in 0..uid_quota {
@@ -28334,7 +28743,7 @@ mod tests {
                     uid: 1000,
                     owner: 0x1000 + n as u64,
                     client: 0xc1d0_0000 + n as u32,
-                    queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                    queue: MemMapperQueue::with_max_size(0x2000),
                     ..EMPTY_MEM_MAPPER
                 },
             );
@@ -28358,7 +28767,7 @@ mod tests {
                         uid,
                         owner: 0x2000 + total_non_kernel as u64,
                         client: 0xc1d1_0000 + total_non_kernel as u32,
-                        queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                        queue: MemMapperQueue::with_max_size(0x2000),
                         ..EMPTY_MEM_MAPPER
                     },
                 );
@@ -28381,33 +28790,72 @@ mod tests {
                 uid: 0,
                 owner: KERNEL_MODESET_OWNER,
                 client: 0xc1df_0001,
-                queue: MemMapperQueue::with_max_size(MAX_MM_PENDING as u32),
+                queue: MemMapperQueue::with_max_size(0x2000),
                 ..EMPTY_MEM_MAPPER
             },
         );
 
-        // 3. Pending queue admission independently preserves 64 kernel-reserved nodes even when
-        //    multiple non-kernel UIDs fill the collective non-kernel queue cap (32704/32768).
-        let uid_slots = [0usize, uid_quota, uid_quota * 2, uid_quota * 3];
-        let mut pushed_non_kernel = 0usize;
-        for &slot in &uid_slots {
-            while pushed_non_kernel < q_shared_cap && mm_push(slot, MemMapperNode::EMPTY) {
-                pushed_non_kernel += 1;
-            }
+        // 3. Each mapper queues up to its own maxQueueSize ring, past the old 32768-node pool;
+        //    resizing keeps the queued ops in order and refuses a ring they do not fit.
+        assert_eq!(mm_resize_ring(0, 0x9000), 0);
+        for n in 0..0x8fff_u64 {
+            assert!(mm_push(0, MemMapperNode { op_type: 4, virt_off: n, ..MemMapperNode::EMPTY }));
         }
-        assert_eq!(pushed_non_kernel, q_shared_cap);
-        assert!(
-            !mm_push(uid_slots[3], MemMapperNode::EMPTY),
-            "non-kernel UID must not consume kernel-reserved queue nodes"
-        );
-        assert!(
-            mm_push(kern_idx, MemMapperNode::EMPTY),
-            "kernel-owned mapper retains its 64 reserved queue nodes"
-        );
+        assert!(!mm_push(0, MemMapperNode::EMPTY), "the ring keeps one slot open");
+        assert_eq!(mm_resize_ring(0, 0x8fff), ST_INVALID_ARGUMENT);
+        assert_eq!(mm_resize_ring(0, 0xa000), 0);
+        assert!(mm_push(0, MemMapperNode { op_type: 4, virt_off: 0x8fff, ..MemMapperNode::EMPTY }));
+        for n in 0..=0x8fff_u64 {
+            assert_eq!(mem_mappers()[0].queue.pop(mm_ring(0), mm_ring_state(0)).map(|op| op.virt_off), Some(n));
+        }
+        let over_int_max = (i32::MAX as u64 / core::mem::size_of::<MemMapperNode>() as u64) as u32 + 1;
+        let attempts = crate::kernel_vec::test_oom::attempts();
+        assert_eq!(mm_resize_ring(kern_idx, over_int_max), ST_NO_MEMORY, "over INT_MAX bytes");
+        assert_eq!(crate::kernel_vec::test_oom::attempts(), attempts, "refused before the allocator is asked");
+        assert!(mm_ring(kern_idx).is_empty());
+
+        // 4. The RAM budget of the rings, at a size that can be counted: 16 nodes for all rings (a quarter of an
+        //    eager budget of 64), of which users together get 64 bytes less and one uid a quarter.
+        let node = core::mem::size_of::<MemMapperNode>() as u64;
+        assert!(node > 64);
+        // SAFETY: as in `MemMapperCleanup`, which puts the 16 MiB default back.
+        unsafe { nv_rs_test_uvm_mmap_reset(0, 64 * node) };
+        // one mapper of each of four uids, the last in the highest user slot
+        let [a, b, c, d] = [0, uid_quota, 2 * uid_quota, shared_slot_cap - 1];
+        let uid_of = |i: usize| mem_mappers()[i].uid;
+        assert_eq!([uid_of(a), uid_of(b), uid_of(c), uid_of(d)], [1000, 1001, 1002, 1003]);
+        assert_eq!(mm_resize_ring(kern_idx, 64), 0, "kernel modeset is exempt");
+        for i in [a, b, d] {
+            assert_eq!(mm_resize_ring(i, 5), ST_NO_MEMORY, "over the uid's 4 nodes");
+            assert_eq!(mm_resize_ring(i, 4), 0, "the kernel's ring is not charged to users");
+        }
+        assert_eq!(mm_resize_ring(a + 1, 2), ST_NO_MEMORY, "uid 1000 has used its share");
+        assert_eq!(mm_resize_ring(c, 4), ST_NO_MEMORY, "16 nodes are over what users get together");
+        mm_clear_queue(kern_idx);
+        mem_mapper_clear(kern_idx);
+        assert_eq!(mem_mappers_hi(), d + 1);
+        assert_eq!(mm_resize_ring(c, 4), ST_NO_MEMORY, "the highest slot's ring counts");
+        assert_eq!(mm_resize_ring(c, 3), 0);
+        assert_eq!(mm_resize_ring(c, 3), 0, "the ring being replaced is not counted");
+        assert_eq!(mm_resize_ring(a, 4), 0, "nor against its uid");
+        mm_clear_queue(b);
+        mem_mapper_clear(b);
+        assert_eq!(mm_resize_ring(c, 4), 0, "a freed ring gives its bytes back");
+        assert_eq!([a, c, d].map(|i| mm_ring(i).len()), [4, 4, 4]);
+
+        // 5. The limit for users together is inclusive: of a 1,024-byte budget they get 960, four uids' rings of 3.
+        assert_eq!(node, 80);
+        // SAFETY: as above.
+        unsafe { nv_rs_test_uvm_mmap_reset(0, 4096) };
+        for i in [a, c, d, b + 1] {
+            assert_eq!(mm_resize_ring(i, 3), 0);
+        }
+        assert_eq!(mm_resize_ring(b + 2, 2), ST_NO_MEMORY);
 
         drop(_cleanup);
         assert_eq!(mem_mappers_hi(), 0);
-        assert_eq!(mm_pool_state().pending, 0);
+        assert!((0..MAX_MEM_MAPPERS).all(|i| *mm_ring_state(i) == MemMapperPoolState::default()));
+        assert!((0..MAX_MEM_MAPPERS).all(|i| mm_ring(i).is_empty()));
     }
 
     #[test]

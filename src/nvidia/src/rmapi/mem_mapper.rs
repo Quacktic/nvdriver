@@ -58,7 +58,7 @@ impl<A: RmAlloc> ObjectIdentities<A> {
 pub struct MemMapperNode {
     pub used: bool,
     pub op_type: u8,
-    pub next: u16,
+    pub next: u32,
     pub h_virt: u32,
     pub h_phys: u32,
     pub dma_flags: u32,
@@ -100,7 +100,7 @@ impl MemMapperNode {
     };
 }
 
-/// The shared node pool's bookkeeping: the nodes in use, and where a search for a free one starts.
+/// A ring's bookkeeping: the nodes in use, and where a search for a free one starts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemMapperPoolState {
     pub pending: u32,
@@ -118,8 +118,8 @@ pub struct MemMapperQueue {
     /// Latched asynchronous failure status from a queued operation (0 = ok).
     pub failed_status: u32,
     /// Pending FIFO queue head/tail (`0` = empty, else `pool_index + 1`).
-    pub q_head: u16,
-    pub q_tail: u16,
+    pub q_head: u32,
+    pub q_tail: u32,
     /// Number of consecutive `Ok(false)` deferrals observed for the current head `MAP` op.
     pub head_retries: u16,
 }
@@ -156,10 +156,10 @@ impl MemMapperQueue {
         let Some(pi) = (start..len).find(|&i| !pool[i].used) else {
             return false;
         };
-        let Ok(handle) = u16::try_from(pi + 1) else {
+        let Ok(handle) = u32::try_from(pi + 1) else {
             return false;
         };
-        state.first_free = u32::from(handle);
+        state.first_free = handle;
         pool[pi] = MemMapperNode {
             used: true,
             next: 0,
@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(state.first_free, 0);
 
         // Each push takes the lowest free slot and leaves the search past it.
-        for (slot, first_free) in [(1u16, 1u32), (2, 2), (6, 6), (7, 7)] {
+        for (slot, first_free) in [(1u32, 1u32), (2, 2), (6, 6), (7, 7)] {
             assert!(high.push(&mut pool, &mut state, MemMapperNode::EMPTY));
             assert_eq!((high.q_tail, state.first_free), (slot, first_free));
         }
@@ -408,7 +408,8 @@ mod tests {
     }
 
     #[test]
-    fn queue_rejects_unrepresentable_pool_index() {
+    fn queue_links_pool_slots_past_u16() {
+        // Sparse binds queue tens of thousands of ops behind one semaphore wait.
         let limit = usize::from(u16::MAX);
         extern crate alloc;
         let mut pool = alloc::vec![
@@ -424,12 +425,10 @@ mod tests {
         let mut pending = MemMapperPoolState::default();
 
         assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
-        assert_eq!(queue.q_tail, u16::MAX);
-        let before = queue;
-        assert!(!queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
-        assert_eq!(queue, before);
-        assert_eq!(pending.pending, 1);
-        assert_eq!(pool[limit], MemMapperNode::EMPTY);
+        assert!(queue.push(&mut pool, &mut pending, MemMapperNode::EMPTY));
+        assert_eq!(queue.q_tail, u32::from(u16::MAX) + 1);
+        assert_eq!(pending.pending, 2);
+        assert!(queue.pop(&mut pool, &mut pending).is_some());
         assert!(queue.pop(&mut pool, &mut pending).is_some());
         assert_eq!(pending.pending, 0);
     }

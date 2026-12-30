@@ -82,29 +82,43 @@ REQUIRE_VAAPI="${REQUIRE_VAAPI:-0}"
 REQUIRE_AUDIO_ELD="${REQUIRE_AUDIO_ELD:-0}"
 
 find_nvidia_drm_card() {
-    if [ -n "${EXPECTED_DRM_CARD:-}" ]; then
-        printf '%s\n' "${EXPECTED_DRM_CARD}"
-        return 0
+    find_nvidia_drm_device card
+}
+
+find_nvidia_drm_device() {
+    local want="$1" card base vendor first="" rnode requested=""
+    if [ -n "${EXPECTED_RENDER_NODE:-}" ]; then
+        # Match the character device number, including through /dev/dri/by-path links.
+        [ -c "$EXPECTED_RENDER_NODE" ] || return 1
+        # Older GNU stat supports the hexadecimal device fields but not %Hr and %Lr.
+        requested="$(stat -Lc '%t:%T' -- "$EXPECTED_RENDER_NODE")" || return 1
+        [[ "$requested" =~ ^([0-9a-fA-F]{1,8}):([0-9a-fA-F]{1,8})$ ]] || return 1
+        requested="$((16#${BASH_REMATCH[1]})):$((16#${BASH_REMATCH[2]}))"
     fi
-    # one card for the mode check AND the render probes: the first NVIDIA card with a render node, else the first NVIDIA card
-    local card base vendor first=""
     for card in "${DRM_SYSFS_ROOT}"/card[0-9]*; do
         [ -e "$card" ] || continue
-        base="$(basename -- "$card")"
-        case "$base" in
-            card*-*) continue ;;
-        esac
-        vendor="$(cat "$card/device/vendor" 2>/dev/null || true)"
-        if [ "${vendor,,}" = "0x10de" ]; then
-            [ -n "${first}" ] || first="${base}"
-            if compgen -G "${card}/device/drm/renderD*" >/dev/null; then
-                printf '%s\n' "$base"
-                return 0
+        base="${card##*/}"
+        [[ "$base" =~ ^card[0-9]+$ ]] || continue
+        [ -z "${EXPECTED_DRM_CARD:-}" ] || [ "$base" = "$EXPECTED_DRM_CARD" ] || continue
+        vendor="$(cat "$card/device/vendor" 2>/dev/null)" || continue
+        [ "${vendor,,}" = "0x10de" ] || continue
+        [ -n "$first" ] || first="$base"
+        for rnode in "$card/device/drm"/renderD*; do
+            [ -e "$rnode" ] || continue
+            if [ -n "$requested" ]; then
+                grep -qxF -- "$requested" "$rnode/dev" 2>/dev/null || continue
             fi
-        fi
+            if [ "$want" = card ]; then
+                printf '%s\n' "$base"
+            else
+                printf '%s\n' "${EXPECTED_RENDER_NODE:-/dev/dri/${rnode##*/}}"
+            fi
+            return 0
+        done
     done
-    [ -n "${first}" ] || return 1
-    printf '%s\n' "${first}"
+    # A display-only card still supports mode checks unless a render node was requested.
+    [[ "$want" == card && -z "$requested" && -n "$first" ]] || return 1
+    printf '%s\n' "$first"
 }
 
 nvidia_card_count() {
@@ -215,18 +229,7 @@ has_nvidia_vaapi_backend() {
 }
 
 find_nvidia_render_node() {
-    if [ -n "${EXPECTED_RENDER_NODE:-}" ]; then
-        printf '%s\n' "${EXPECTED_RENDER_NODE}"
-        return 0
-    fi
-    local card rnode
-    card="$(find_nvidia_drm_card)" || return 1
-    for rnode in "${DRM_SYSFS_ROOT}/${card}/device/drm"/renderD*; do
-        [ -e "$rnode" ] || continue
-        printf '/dev/dri/%s\n' "$(basename -- "$rnode")"
-        return 0
-    done
-    return 1
+    find_nvidia_drm_device render
 }
 
 driver_health_ok() {
@@ -296,6 +299,8 @@ check "nvidia_rs_loaded" bash -c "lsmod | grep -q '^nvidia_rs '"
 echo "=== 2. Physical DRM connectors ==="
 NV_DRM_CARD="$(find_nvidia_drm_card || true)"
 if [ -n "${NV_DRM_CARD}" ]; then
+    # Keep later render lookups on the card selected for connector and audio checks.
+    EXPECTED_DRM_CARD="$NV_DRM_CARD"
     for c in "${DRM_SYSFS_ROOT}/${NV_DRM_CARD}"-*/status; do
         [ -e "$c" ] || continue
         d="$(dirname "$c")"

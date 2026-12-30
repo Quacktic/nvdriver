@@ -534,8 +534,14 @@ int main(int argc, char **argv) {
     CHECK_CU(cuMemcpyDtoH(h3_inv, d_fft3, F3_BYTES));
 
     cufft3d_ok = 1;
+    /* With zero frequency on the first two axes the forward factors at
+     * +/- NZ/4 are powers of -i and i. The imaginary sums are 0.25 and
+     * -2.75 for this input. Swapping both directions reverses their order. */
+    const int q3 = NZ / 4;
+    int fwd3_ok = h3_fwd[2 * q3 + 1] > h3_fwd[2 * (NZ - q3) + 1];
     const float inv_scale = 1.0f / (float)N3;
     for (size_t i = 0; i < N3 * 2; i++) {
+        if (!isfinite(h3_fwd[i])) fwd3_ok = 0;
         float diff = fabsf(h3_inv[i] * inv_scale - h3_in[i]);
         if (!(diff < 1e-3f)) {
             if (cufft3d_ok) {
@@ -544,6 +550,11 @@ int main(int argc, char **argv) {
             }
             cufft3d_ok = 0;
         }
+    }
+
+    if (!fwd3_ok) {
+        fprintf(stderr, "cuFFT forward mismatch: nonfinite output or wrong quarter-frequency order\n");
+        cufft3d_ok = 0;
     }
 
     record_first_rc(&rc_teardown, cufftDestroy(plan3), "cufftDestroy");

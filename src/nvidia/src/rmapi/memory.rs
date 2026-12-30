@@ -2093,6 +2093,11 @@ impl Params {
     }
 }
 
+/// False for a grant that answers as video memory from lent system pages (`gtt`): refused for a new display image.
+pub fn display_readable(object: &Object) -> bool {
+    !matches!(object.backing, Backing::System { spilled: true, .. })
+}
+
 /// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
 /// is smaller than the heap (see [`Table::set_bar1_mappable_end`]): CUDA context buffers, channel
 /// USERDs and other RAM objects it CPU-maps through `RM_MAP_MEMORY` are a few MiB; larger
@@ -10134,18 +10139,15 @@ pub fn usable_on_gpu(obj: &Object, gpu: u32) -> bool {
     obj.gpu == gpu
 }
 
-/// Per-UID share divisor for `NV_MEMORY_MAPPER` tables (`1/4` of `total`): preserves strict
-/// multi-tenant isolation (two non-kernel UIDs can hold at most `50%` of the table, matching the
-/// original quota on both the 2,048-slot mapper table -> 512 mappers/UID and the 4,096-node
-/// pending queue -> 1,024 queued ops/UID).
+/// Per-UID share divisor for `NV_MEMORY_MAPPER` (`1/4` of `total`): two non-kernel UIDs hold at most half of the
+/// 2,048-slot mapper table (512 mappers/UID) and of the RAM budget of the mappers' rings.
 pub const MEM_MAPPER_OWNER_SHARE: usize = 4;
 /// Kernel-modeset headroom strictly reserved at shared-table admission (`total / 16`, clamped to
-/// `[1, 64]`), so even 4+ concurrent non-kernel UIDs cannot exhaust the last `64` mapper slots or
-/// `64` pending queue nodes needed by kernel modeset.
+/// `[1, 64]`), so even 4+ concurrent non-kernel UIDs cannot exhaust the last `64` mapper slots.
 pub const MEM_MAPPER_KERNEL_RESERVE_DIV: usize = 16;
 pub const MEM_MAPPER_KERNEL_RESERVE_MAX: usize = 64;
 
-/// Entries strictly reserved for kernel modeset in a shared mapper or queue table of size `total`.
+/// Units strictly reserved for kernel modeset in a shared mapper table or ring budget of size `total`.
 pub fn mem_mapper_kernel_reserve(total: usize) -> usize {
     if total == 0 {
         return 0;
@@ -10163,15 +10165,14 @@ pub fn mem_mapper_non_kernel_cap(total: usize) -> usize {
     total.saturating_sub(mem_mapper_kernel_reserve(total))
 }
 
-/// Maximum entries (mapper slots or queued ops) one non-kernel UID may hold in a table of size `total`.
+/// Maximum units (mapper slots or ring bytes) one non-kernel UID may hold of `total`.
 pub fn mem_mapper_owner_cap(total: usize) -> usize {
     (total / MEM_MAPPER_OWNER_SHARE).min(mem_mapper_non_kernel_cap(total))
 }
 
-/// Whether a caller holding `owner_used` entries may take one more entry in a shared table of
-/// `total` entries where all non-kernel tenants together currently hold `non_kernel_used` entries.
-/// The kernel's own owner (`kernel`) is not limited; non-kernel callers must stay within both
-/// their per-UID share (`total / 4`) and the collective non-kernel cap (`total - kernel_reserve`).
+/// Whether a caller holding `owner_used` units of a shared `total` (mapper slots, or bytes of rings), of which all
+/// non-kernel callers hold `non_kernel_used`, may take one more: within its share (`total / 4`) and the non-kernel
+/// cap (`total - kernel_reserve`). The kernel's own owner (`kernel`) is not limited.
 pub fn mem_mapper_owner_may_take(
     owner_used: usize,
     non_kernel_used: usize,
@@ -11454,6 +11455,22 @@ mod tests {
         put_quad(&mut block, 64, size);
         put_quad(&mut block, 72, align);
         block
+    }
+
+    #[test]
+    fn a_display_reads_video_and_real_system_memory_but_no_lent_pages() {
+        let video = video_object(7, 10, 0x4000, 0x4000, 0);
+        let system = |pte_kind, spilled| Object {
+            backing: System::gtt(0x4000).backing(1, pte_kind, spilled),
+            ..video
+        };
+        assert!(display_readable(&video));
+        for pte_kind in [0, 6] {
+            assert!(
+                display_readable(&system(pte_kind, false))
+                    && !display_readable(&system(pte_kind, true))
+            );
+        }
     }
 
     fn eviction_video(offset: u64, bytes: u64) -> Backing {

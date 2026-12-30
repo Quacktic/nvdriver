@@ -7144,8 +7144,13 @@ fn eager_pages_admit_now(request: u64) -> bool {
     for r in ranges.iter().filter(|r| r.active || r.pending_free) {
         in_use = in_use.saturating_add(u64::from(r.pages) * PAGE_4K);
     }
-    let budget = unsafe { nv_rs_uvm_eager_budget_bytes() };
-    nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, budget)
+    nv_rs_core::uvm::va_space::eager_pages_admit(in_use, request, eager_budget_bytes())
+}
+
+/// The RAM budget for eagerly allocated kernel pages (`nv_rs_uvm_eager_budget_bytes`, uvm_node.c).
+pub(crate) fn eager_budget_bytes() -> u64 {
+    // SAFETY: the C function takes no arguments and only reads the RAM size.
+    unsafe { nv_rs_uvm_eager_budget_bytes() }
 }
 /// How many page trees have lost their video memory tables so far ([`lose_vid_area`]). Read and written under
 /// `nv_rs_uvm_lock`.

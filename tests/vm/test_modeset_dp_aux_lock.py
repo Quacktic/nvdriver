@@ -64,7 +64,7 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
-    u32 gpu_id, h_client, dp_dpy_mask;
+    u32 gpu_id, h_client, dp_dpy_mask, hdmi_dpy_mask;
     bool rm_disp_ready, has_physical_connectors;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
@@ -110,6 +110,21 @@ static void kms_dp_refresh_sink_caps_locked(struct nv_rs_kms_device *d, u32 dpy,
     (void)d; assert(connected && gen == dpy + 1U); in_sequence(dpy);
 }
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *d, u32 dpy, bool connected, u32 gen);
+static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *d, u32 dpy, bool connected, u32 gen) {
+    (void)d; assert(connected && gen == dpy + 1U);
+    mutex_lock(&dev.dp_aux_lock[__ffs(dpy)]);
+    in_sequence(dpy);
+    mutex_unlock(&dev.dp_aux_lock[__ffs(dpy)]);
+}
+static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *d, u32 dpy, u32 req) {
+    (void)d; (void)req;
+    assert(dev.dp_aux_lock[__ffs(dpy)].held);
+    return 0U;
+}
+static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *d, u32 dpy, const u8 *buf, u32 len, u32 req, u32 gen) {
+    (void)d; (void)buf; (void)len; (void)req; (void)gen;
+    assert(dev.dp_aux_lock[__ffs(dpy)].held);
+}
 static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *d, u32 dpy) { (void)d; return dpy + 1U; }
 
 static u32 broadcasts, drm_events, event_mask;

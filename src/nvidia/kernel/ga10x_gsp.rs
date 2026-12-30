@@ -1201,6 +1201,9 @@ pub(crate) struct Ga10xGsp {
     ecc_ack_tries: u8,
     /// `OBJRPC::timeoutCount`: unanswered requests since this GSP-RM was booted.
     rpc_timeouts: u8,
+    /// When each timeout that still owes its `GPU_UNAVAILABLE` event was counted ([`next_event_order`]), oldest
+    /// first; 0 for none.
+    timeout_events: [u64; RPC_TIMEOUT_RESET_THRESHOLD as usize],
     /// `KernelGsp::bFatalError` (`PMU_HALTED`, `FORCED_DRIVER_SHUTDOWN`, too many RPC timeouts): no RPC is sent any more
     /// (`_kgspRpcSanityCheck` returns `NV_ERR_RESET_REQUIRED`).
     pub fatal: bool,
@@ -3518,8 +3521,19 @@ impl Ga10xGsp {
         self.rpc_timeouts = n;
     }
 
-    fn rpc_timed_out(&mut self) {
+    pub(crate) fn rpc_timed_out(&mut self) {
         self.rpc_timeouts = self.rpc_timeouts.saturating_add(1);
+        // 580.178.04 posts `GPU_UNAVAILABLE` at each of them (`_kgspLogXid119`), 615.71.09 and later only at the
+        // one that gives GSP-RM up (`_kgspHandleFatalTimeout`).
+        let owes = if gmc_active() {
+            self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD
+        } else {
+            self.rpc_timeouts <= RPC_TIMEOUT_RESET_THRESHOLD
+        };
+        if owes && let Some(free) = self.timeout_events.iter_mut().find(|at| **at == 0) {
+            *free = next_event_order();
+            self.ask_timeout_events();
+        }
         if self.rpc_timeouts == RPC_TIMEOUT_RESET_THRESHOLD {
             self.error(
                 b"GSP-RM left too many requests unanswered (count); no further RPC is sent, GPU marked for reset\0",
@@ -3530,6 +3544,25 @@ impl Ga10xGsp {
             );
             self.fatal_for_reset();
         }
+    }
+
+    /// Asks for an event pass while a timeout owes its event: a GSP-RM that stopped answering raises no interrupt.
+    pub(crate) fn ask_timeout_events(&self) {
+        if self.timeout_events[0] != 0 {
+            // SAFETY: `nv_rs_rmapi_engine_events_later` takes no arguments and only queues the RM API node's delayed
+            // event work (`schedule_delayed_work`, rmapi_node.c); it takes no RM API mutex.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+    }
+
+    /// The oldest timeout that still owes its event ([`Self::rpc_timed_out`]): when it was counted. It owes none after.
+    pub(crate) fn take_timeout_event(&mut self) -> Option<u64> {
+        let at = self.timeout_events[0];
+        for i in 1..self.timeout_events.len() {
+            self.timeout_events[i - 1] = self.timeout_events[i];
+        }
+        self.timeout_events[self.timeout_events.len() - 1] = 0;
+        (at != 0).then_some(at)
     }
 
     /// Requests owed to GSP-RM that were raised while one of its messages was being read: sent now, without waiting
@@ -7834,6 +7867,18 @@ pub(crate) fn with_test_enodev_transport<T>(published: bool, run: impl FnOnce(&m
         false,
         run,
     )
+}
+
+/// Deferred event passes asked for so far (`nv_rs_rmapi_engine_events_later` of the host fixture).
+#[cfg(test)]
+pub(crate) fn test_event_passes_asked() -> u32 {
+    unsafe extern "C" {
+        fn fixture_gp102_engine_events_counts(posts: *mut u32, last_mask: *mut u32, later: *mut u32);
+    }
+    let (mut posts, mut mask, mut later) = (0, 0, 0);
+    // SAFETY: the fixture writes its three counters through the pointers.
+    unsafe { fixture_gp102_engine_events_counts(&mut posts, &mut mask, &mut later) };
+    later
 }
 
 #[cfg(test)]

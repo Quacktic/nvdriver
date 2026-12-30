@@ -4,10 +4,14 @@ import importlib.util
 import os
 from pathlib import Path
 import platform
-import shlex
 import subprocess
 import tempfile
 import unittest
+
+try:
+    from ._compiler import cc_cmd as _c_compiler
+except ImportError:
+    from _compiler import cc_cmd as _c_compiler
 
 ROOT = Path(__file__).resolve().parents[2]
 C_HARNESS = Path(__file__).with_suffix(".c")
@@ -37,10 +41,6 @@ def section(source: str, start: str, end: str = "\n}\n") -> str:
         raise AssertionError(f"expected unique anchor {start!r}, found {count}")
     first = source.index(start)
     return source[first : source.index(end, first) + len(end)]
-
-
-def _c_compiler() -> list[str]:
-    return shlex.split(os.environ.get("CC", "cc")) or ["cc"]
 
 
 def _extract_worker() -> str:

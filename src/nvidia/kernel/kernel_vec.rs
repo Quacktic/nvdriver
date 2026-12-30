@@ -529,22 +529,31 @@ impl<T, H: Heap> Drop for AutoKernelVec<T, H> {
     }
 }
 
-impl KernelVec<usize> {
-    /// Allocates a zero-initialized slab of `count` `usize` elements (for which the all-zero
-    /// bit pattern is always valid). Returns `None` on zero length, overflow, or OOM.
+/// Types for which the all-zero bit pattern is a valid value.
+///
+/// # Safety
+/// Every field must accept zero bytes (integers, `bool`, nullable pointers).
+pub unsafe trait Zeroable {}
+// SAFETY: every bit pattern is a valid `usize`.
+unsafe impl Zeroable for usize {}
+
+impl<T: Zeroable> KernelVec<T> {
+    /// Allocates `count` zeroed elements. Returns `None` on zero length, overflow, or OOM.
     #[inline(never)]
     pub fn new_zeroed(count: usize) -> Option<Self> {
         if count == 0 {
             return None;
         }
-        let bytes = count.checked_mul(mem::size_of::<usize>())?;
-        // Zeroed memory or NULL on OOM, and `0usize` is valid.
+        // `kvzalloc` aligns to at least 8 bytes.
+        const { assert!(mem::align_of::<T>() <= 8) };
+        let bytes = count.checked_mul(mem::size_of::<T>())?;
+        // Zeroed memory or NULL on OOM, and zero is a valid `T`.
         let raw = UvmHeap::alloc(bytes);
         if raw.is_null() {
             return None;
         }
         Some(Self {
-            ptr: raw.cast::<usize>(),
+            ptr: raw.cast::<T>(),
             len: count,
             cap: count,
             heap: PhantomData,
@@ -656,6 +665,18 @@ mod tests {
             let layout = Layout::from_size_align_unchecked(total, 16);
             dealloc(base, layout);
         }
+    }
+
+    #[test]
+    fn new_zeroed_gives_zeroes_or_nothing() {
+        let mut v = KernelVec::<usize>::new_zeroed(5).unwrap();
+        assert_eq!((v.as_slice(), v.cap()), (&[0usize; 5][..], 5));
+        v.clear_and_free();
+        assert!(KernelVec::<usize>::new_zeroed(0).is_none());
+        // the byte count does not fit
+        assert!(KernelVec::<usize>::new_zeroed(usize::MAX / mem::size_of::<usize>() + 2).is_none());
+        let _oom = test_oom::FailAfterGuard::fail_after(0);
+        assert!(KernelVec::<usize>::new_zeroed(5).is_none());
     }
 
     #[test]

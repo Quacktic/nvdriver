@@ -46948,3 +46948,298 @@ fn vbios_fan_policy_1_0_matches_stock_0x20808532() {
         assert!(!parse_pol(rd_f, true, &mut dst) && dst == VbiosFanPolicies::EMPTY);
     }
 }
+
+#[test]
+fn vbios_fan_test_get_info_decodes_and_validates_fan_chain() {
+    use super::ctrl_ext4::CMD_THERM_853E;
+    use super::nvml_ctrl as nc;
+    use crate::le::idx::{put_u32 as p32, u32 as w32};
+    let build = |sz: u16, c: &[u8], p: &[u8], t: &[u8], exp: bool| {
+        let (mut r, d) = (std::vec![0u8; 0x3000], usize::from(exp) * 0x1000);
+        for &(b, ct, last) in &[(0usize, 0u8, 0u8), (0x1000, 3, 0x80)][..usize::from(exp) * 2] {
+            r[b..b + 2].copy_from_slice(&[0x55, 0xaa]);
+            r[b + 0x20..b + 0x24].copy_from_slice(b"PCIR");
+            (r[b + 0x18], r[b + 0x30], r[b + 0x34], r[b + 0x35]) = (0x20, 8, ct, last);
+        }
+        r[0x80..0x8c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 1, 0x56]);
+        r[0x8c..0x92].copy_from_slice(&[b'P', 2, sz as u8, (sz >> 8) as u8, 0, 1]);
+        for (slot, off, bytes) in [(0x58usize, 0x200, c), (0x5c, 0x300, p), (0x64, 0x400, t)] {
+            if usize::from(sz) >= slot + 4 && !bytes.is_empty() {
+                p32(&mut r, 0x100 + slot, (off + d) as u32);
+                r[off + 2 * d..off + 2 * d + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        r
+    };
+    let rd = |r: &[u8], a: u64| {
+        let o = a.checked_sub(0x30_0000)? as usize;
+        r.get(o..o + 4).map(|s| w32(s, 0))
+    };
+    let dec_r =
+        |r: &[u8], m, o: &mut _| nc::try_read_prom_vbios_fan_tests_into(true, m, |a| rd(r, a), o);
+    let run =
+        |sz, c: &[u8], p: &[u8], t: &[u8], m, o: &mut _| dec_r(&build(sz, c, p, t, false), m, o);
+    let mk_tbl = |ver: u8, esz: u8, types: &[u8], rpm: bool| {
+        let mut t = std::vec![0u8; 4 + types.len() * usize::from(esz)];
+        t[..4].copy_from_slice(&[ver, 4, esz, types.len() as u8]);
+        for (i, &ty) in types.iter().enumerate() {
+            let b = 4 + i * usize::from(esz);
+            t[b] = ty;
+            let _ = rpm.then(|| p32(&mut t, b + 14, (5000 << 16) | 1000));
+        }
+        t
+    };
+    let mk_test = |rows: &[(u8, u8, u8, u16)]| {
+        let mut t = std::vec![0u8; 4 + rows.len() * 5];
+        t[..4].copy_from_slice(&[0x10, 4, 5, rows.len() as u8]);
+        for (i, &(ty, cidx, tol, ms)) in rows.iter().enumerate() {
+            t[4 + i * 5..9 + i * 5].copy_from_slice(&[ty, cidx, tol, ms as u8, (ms >> 8) as u8]);
+        }
+        t
+    };
+    // 1. Real Tesla P4 passive tables + `Gp100Subdevice::control(CMD_THERM_853E)` fallback.
+    let (p4_c, mut p4_p) = (mk_tbl(0x10, 0x1a, &[0], false), std::vec![0u8; 0x3a]);
+    p4_p[..6].copy_from_slice(&[0x10, 5, 0x35, 1, 0xff, 0]);
+    let z = nc::VbiosFanTests::EMPTY;
+    let p4_t = [0x10, 4, 5, 1, 0, 0, 10, 0x10, 0x27];
+    let (mut dec, mut out) = (z, std::vec![0xaau8; nc::LEN_FAN_TEST_GET_INFO]);
+    dec.test_mask = 0xdead;
+    assert!(run(0x9c, &p4_c, &p4_p, &p4_t, false, &mut dec) && dec == z);
+    let mut dev = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let set_tbl = |d: &mut Gp100Subdevice, v: nc::VbiosFanTests| {
+        let p: &'static nc::VbiosFanTests = std::boxed::Box::leak(std::boxed::Box::new(v));
+        let f = d.node.gpus.facts_mut(d.gpu_id).unwrap();
+        f.vbios_fan_tests = Some(nc::VbiosTableRef::Static(p));
+    };
+    for v in [None, Some(dec)] {
+        let _ = v.map(|t| set_tbl(&mut dev, t));
+        out.fill(0xaa);
+        assert_eq!(dev.control(CMD_THERM_853E, &mut out), status::OK.0);
+        assert!(w32(&out, 0) == 0 && out[4..].iter().all(|&b| b == 0xaa));
+    }
+    out.fill(0xaa);
+    assert!(nc::fan_test_get_info(None, &mut out) == status::OK && w32(&out, 0) == 0);
+    assert!(out[4..].iter().all(|&b| b == 0xaa));
+    // 2. Active-fan multi-entry (Policy 1.0 + expansion ROM), RM dispatch, padding & short buf.
+    let cool = mk_tbl(0x10, 0x16, &[0, 2, 1], true);
+    let pol1 = mk_tbl(0x10, 0x21, &[0, 1], false);
+    let pol2 = mk_tbl(0x20, 0x33, &[1], false);
+    let (r0, r1) = ((0, 0, 10, 1), (1, 1, 15, 5000));
+    let (tests, mut act, mut cp) = (mk_test(&[r0, r1, (2, 1, 10, 1), (1, 2, 100, 1)]), z, z);
+    let exp = build(0x9c, &cool, &pol1, &tests, true);
+    assert!(dec_r(&exp, false, &mut act) && act.test_mask == 0b1010);
+    nc::copy_vbios_fan_tests(&mut cp, &act);
+    set_tbl(&mut dev, cp);
+    out.fill(0x55);
+    assert_eq!(dev.control(CMD_THERM_853E, &mut out), status::OK.0);
+    assert!(w32(&out, 0) == 0b1010 && out[10..16] == [1, 0x55, 1, 15, 0x88, 0x13]);
+    assert_eq!(&out[22..28], &[1, 0x55, 2, 100, 1, 0]);
+    let mut rest = out[4..10].iter().chain(&out[16..22]).chain(&out[28..]);
+    assert!(rest.all(|&b| b == 0x55));
+    let mut short = std::vec![0x77u8; nc::LEN_FAN_TEST_GET_INFO - 1];
+    let st = dev.control(CMD_THERM_853E, &mut short);
+    assert!(st == status::INVALID_ARGUMENT.0 && short.iter().all(|&b| b == 0x77));
+    let s2 = nc::fan_test_get_info(Some(&act), &mut short);
+    assert!(s2 == status::INVALID_PARAM_STRUCT && short.iter().all(|&b| b == 0x77));
+    // 3. Policy 2.0, multi-policy OBJPMU+0x92b gate, trailing skipped >=32, duplicate 'P' token.
+    let mut r33 = std::vec![(0u8, 0u8, 10u8, 1000u16); 33];
+    r33[0] = (1, 1, 0, 250);
+    let mut p2_rom = build(0x9c, &cool, &pol2, &mk_test(&r33), false);
+    assert!(dec_r(&p2_rom, false, &mut dec) && dec.test_mask == 1);
+    (p2_rom[0x8a], p2_rom[0x8b]) = (2, p2_rom[0x8b].wrapping_sub(1));
+    p2_rom[0x92..0x98].copy_from_slice(&[b'P', 2, 0x64, 0, 0, 1]);
+    assert!(dec_r(&p2_rom, false, &mut dec) && dec.test_mask == 1);
+    let chk = |sz, c: &[u8], p: &[u8], t: &[u8], m, ok, mask| {
+        let mut d = act;
+        assert!(run(sz, c, p, t, m, &mut d) == ok && d.test_mask == mask && (mask != 0 || d == z));
+    };
+    let mp1 = mk_tbl(0x10, 0x21, &[1, 1], false);
+    let mp2 = mk_tbl(0x20, 0x33, &[1, 0, 1], false);
+    for mp in [&mp1, &mp2] {
+        chk(0x9c, &cool, mp, &tests, false, false, 0);
+        chk(0x9c, &cool, mp, &tests, true, true, 0b1010);
+    }
+    let (bc, e): (&[u8], &[u8]) = (&[0x20, 4, 0x16, 1, 1], &[]);
+    let (c, p, t) = (&cool[..], &pol1[..], &tests[..]);
+    for sz in [0x58u16, 0x5c, 0x60, 0x64] {
+        chk(sz, bc, p, t, false, true, 0);
+    }
+    for (c, p, t) in [(e, p, t), (c, e, t), (c, p, e)] {
+        chk(0x9c, c, p, t, false, true, 0);
+    }
+    // 4. Rejections (`_nv013324rm`, bad ver/esz, active idx >= 32, mid-table PRI fault rollback).
+    r33[32] = (1, 1, 10, 1000);
+    let (mut bv, mut be) = (tests.clone(), tests.clone());
+    (bv[0], be[2]) = (0x20, 4);
+    let (b0, b1) = ((1, 0, 10, 1), (1, 0xff, 10, 1));
+    for row in [b0, b1, (1, 1, 101, 1), (1, 1, 10, 0)] {
+        chk(0x9c, c, p, &mk_test(&[row]), false, false, 0);
+    }
+    for t in [mk_test(&r33), bv, be] {
+        chk(0x9c, c, p, &t, false, false, 0);
+    }
+    let flat = build(0x9c, &cool, &pol1, &tests, false);
+    for fault in [None, Some(0xbadf_0100)] {
+        dec = act;
+        // Cutoff `0x30_0414` lets row 1 commit to `dec.entries` before row 3 faults, testing rollback.
+        let rd_f = |a| rd(&flat, a).filter(|_| a < 0x30_0414).or(fault);
+        assert!(!nc::try_read_prom_vbios_fan_tests_into(true, false, rd_f, &mut dec) && dec == z);
+    }
+}
+
+#[test]
+fn thermal_hwfs_event_settings_0x20808540_matches_stock() {
+    use super::ctrl_ext2::CMD_THERM_8540;
+    use super::gpu::CMD_THERMAL_EVENT_TEMP;
+    use super::maxwell_therm::MaxwellThermalLimits;
+    use super::nvml_ctrl::{self, ThermalEventRegs, VbiosTableRef, VbiosThermalPolicy};
+
+    // 1. Tesla P4 (GP104): uncaptured regs -> NOT_SUPPORTED (buffer untouched); live regs decode
+    //    0x0a/0x0c/0x0d/0x16 with SW offset (params[8]) and preserve all padding bytes.
+    let mut p4 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    let mut buf = std::vec![0xaau8; 24];
+    let expect_ns = |dev: &mut Gp100Subdevice, ev: u8, off: u8, st: u8| {
+        let mut b = std::vec![0xaau8; 24];
+        (b[0], b[8], b[0x14]) = (ev, off, st);
+        let before = b.clone();
+        assert_eq!(dev.control(CMD_THERM_8540, &mut b), status::NOT_SUPPORTED.0);
+        assert_eq!(b, before, "ev={ev:#x} off={off} st={st}");
+    };
+    for (ev, off) in [(0x00, 0), (0xaa, 0xaa), (0x0d, 0), (0x16, 1)] {
+        expect_ns(&mut p4, ev, off, 0xaa);
+    }
+    let p4_regs = ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00, // 94 C dedicated shutdown
+        offset_204a0: 0x0000_0b00,   // +11 C TSENSE SW offset
+        offset_206f8: 0,
+        evt_ext_overt_2070c: 0x0e10_6900, // 105 C raw, flags=1, factor_a=0x20
+        evt_thermal0_20714: 0x0e10_6800,  // 104 C raw, flags=1, factor_a=0x20
+        evt_thermal1_20718: 0x0210_6600,  // 102 C raw, flags=1, factor_a=0x80
+    };
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .thermal_event_regs = Some(p4_regs);
+    for (ev, off, exp_t, exp_a, exp_b, exp_f) in [
+        (0x0au8, 0u8, 94u32 << 8, 0x20u32, 0x100u32, 0u8),
+        (0x0c, 0, 93 << 8, 0x20, 0x100, 0),
+        (0x0d, 0, 91 << 8, 0x80, 0x100, 0),
+        (0x0d, 1, 102 << 8, 0x80, 0x100, 1),
+        (0x16, 0, 94 << 8, 1, 1, 0),
+        (0x16, 1, 105 << 8, 1, 1, 1),
+    ] {
+        buf.fill(0xaa);
+        (buf[0], buf[8]) = (ev, off);
+        assert_eq!(p4.control(CMD_THERM_8540, &mut buf), status::OK.0);
+        assert_eq!(
+            (word(&buf, 4), word(&buf, 0x0c), word(&buf, 0x10), buf[0x14]),
+            (exp_t, exp_a, exp_b, exp_f),
+            "P4 0x20808540 ev={ev:#x} off={off}"
+        );
+        let mut pad = buf[1..4].iter().chain(&buf[9..12]).chain(&buf[21..24]);
+        assert!(pad.all(|&b| b == 0xaa) && (buf[0], buf[8]) == (ev, off));
+    }
+    // Unsupported events (including 0x15, which is R610-only on 0x20808546) stay NOT_SUPPORTED.
+    for ev in [0x00u8, 0x12, 0x13, 0x15, 0xaa] {
+        expect_ns(&mut p4, ev, 0xaa, 0xaa);
+    }
+    // Unprogrammed / PRI-faulted slots and unreadable 0x204a0 return NOT_SUPPORTED (no fallback).
+    p4.node
+        .gpus
+        .facts_mut(p4.gpu_id)
+        .unwrap()
+        .thermal_event_regs = Some(ThermalEventRegs {
+        shutdown_20054: 0x0000_5e00,
+        offset_204a0: 0xbadf_5040,
+        offset_206f8: 0,
+        evt_ext_overt_2070c: 0,
+        evt_thermal0_20714: u32::MAX,
+        evt_thermal1_20718: 0x0210_6600,
+    });
+    for (ev, off) in [(0x0au8, 0u8), (0x0c, 0), (0x0d, 0), (0x16, 1)] {
+        expect_ns(&mut p4, ev, off, 0xaa);
+    }
+    // Events not needing 0x204a0 still succeed even when 0x204a0 faulted.
+    buf.fill(0xaa);
+    (buf[0], buf[8]) = (0x0d, 1);
+    assert_eq!(p4.control(CMD_THERM_8540, &mut buf), status::OK.0);
+    assert_eq!((word(&buf, 4), buf[0x14]), (102 << 8, 1));
+    let mut short = std::vec![0x77u8; 23];
+    assert_eq!(
+        p4.control(CMD_THERM_8540, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+    let p4_facts = *p4.facts();
+    assert_eq!(
+        nvml_ctrl::thermal_event_settings_for_gpu(&p4_facts, &mut short),
+        status::INVALID_PARAM_STRUCT
+    );
+    assert!(short.iter().all(|&b| b == 0x77));
+
+    // 2. GV100: 0x20808540 skips `_nv058647rm`'s OBJTHERM+0x7320 hotspot (4,6) <-> avg (5,7) shift.
+    static GV_POLICY: VbiosThermalPolicy = VbiosThermalPolicy {
+        hotspot_offset_fxp: 0xf40,
+        ..VbiosThermalPolicy::EMPTY
+    };
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de);
+    for (t1_reg, off, want_8540, want_8546) in [
+        (0x0260_6680u32, 0u8, (0x6680u32, 6u8), (0x5740u32, 7u8)),
+        (0x0270_5740, 1, (0x5740, 7), (0x6680, 6)),
+        (0x0240_6600, 0, (0x6600, 4), (0x56c0, 5)),
+        (0x0250_5700, 1, (0x5700, 5), (0x6640, 4)),
+    ] {
+        let f = v100.node.gpus.facts_mut(v100.gpu_id).unwrap();
+        f.vbios_thermal_policy = Some(VbiosTableRef::Static(&GV_POLICY));
+        f.thermal_event_regs = Some(ThermalEventRegs {
+            shutdown_20054: 0x0864_6900,
+            offset_204a0: 0x1600,
+            offset_206f8: 0,
+            evt_ext_overt_2070c: 0x0e60_6900,
+            evt_thermal0_20714: 0x0e60_6800,
+            evt_thermal1_20718: t1_reg,
+        });
+        for (cmd, want) in [
+            (CMD_THERM_8540, want_8540),
+            (CMD_THERMAL_EVENT_TEMP, want_8546),
+        ] {
+            buf.fill(0);
+            (buf[0], buf[8]) = (0x0d, off);
+            assert_eq!(v100.control(cmd, &mut buf), status::OK.0);
+            assert_eq!((word(&buf, 4), buf[0x14]), want, "cmd={cmd:#x} off={off}");
+        }
+    }
+
+    // 3. Maxwell (GM107, SD-147) and GSP-RM Ampere (GA102) architecture boundaries.
+    let mut gm = Gp100Subdevice::with_chip(0x1170_00a2, 0x1380_10de);
+    expect_ns(&mut gm, 6, 0, 0);
+    const MAXWELL_WORDS: [u32; 6] = [0x1e65, 0xf7, 0x0e63, 0x0260, 0x5d, 0x58];
+    gm.node
+        .gpus
+        .facts_mut(gm.gpu_id)
+        .unwrap()
+        .maxwell_thermal_limits = MaxwellThermalLimits::read(0x110, |off| match off {
+        0x2_0798 => Some(0x7c),
+        0x2_070c..=0x2_0720 => Some(MAXWELL_WORDS[(off as usize - 0x2_070c) / 4]),
+        _ => None,
+    });
+    buf.fill(0xaa);
+    (buf[0], buf[8], buf[0x14]) = (6, 0, 0);
+    assert_eq!(gm.control(CMD_THERM_8540, &mut buf), status::OK.0);
+    assert_eq!(
+        (word(&buf, 4), word(&buf, 0x0c), word(&buf, 0x10)),
+        (0x60 << 8, 0x80, 0x100)
+    );
+    let mut pad = buf[1..4].iter().chain(&buf[9..12]).chain(&buf[21..24]);
+    assert!(pad.all(|&b| b == 0xaa));
+    for (ev, off, st) in [(0x0du8, 0u8, 0u8), (6, 1, 0), (6, 0, 1)] {
+        expect_ns(&mut gm, ev, off, st);
+    }
+    let mut ga = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
+    ga.node
+        .gpus
+        .facts_mut(ga.gpu_id)
+        .unwrap()
+        .thermal_event_regs = Some(p4_regs);
+    expect_ns(&mut ga, 0x0d, 0, 0xaa);
+}
