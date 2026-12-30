@@ -6905,6 +6905,36 @@ fn gp100_compute_object_after_the_registration_of_its_channel_is_refused() {
     }
 }
 
+/// The context that UVM has installed stays when the last compute object goes, so the next one is as
+/// good as the first. After an unbind the channel's next registration counts.
+#[test]
+fn gp100_compute_object_of_a_registered_channel_can_be_freed_and_made_again() {
+    let mut world = World::bare();
+    world.engine.gr_ctx_needs_gr_object = true;
+    let client = world.client;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let compute = |world: &mut World| world.alloc(CH0, CH0 + 1, channel::CLASS_COMPUTE, &[]).0;
+    let bind = |world: &mut World, bound| {
+        let channels = &mut world.node.classes.channels;
+        assert!(channels.set_context_bound(client, CH0, bound));
+    };
+    assert_eq!(compute(&mut world), 0);
+    bind(&mut world, true);
+    for _ in 0..2 {
+        assert_eq!(world.free(CH0 + 1), 0);
+        assert_eq!(compute(&mut world), 0);
+    }
+    assert_eq!(world.free(CH0 + 1), 0);
+    bind(&mut world, false);
+    bind(&mut world, true);
+    assert_eq!(compute(&mut world), status::INVALID_STATE.0);
+    bind(&mut world, false);
+    assert_eq!(compute(&mut world), 0);
+}
+
 #[test]
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
     for boot0 in [0x1300_00a1, 0x1340_00a1, 0x1360_00a1] {
