@@ -1007,6 +1007,13 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// Pascal: follows the units in [`PFIFO_INTR_MMU_FAULT_ID`]; a write does not clear it.
+pub const PFIFO_INTR_0_MMU_FAULT: u32 = 0x1000_0000;
+pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
+/// Pascal's MMU fault record of unit `n` (`+ n * 0x10`): the instance block (bits 27:0, 4 KiB
+/// units), the address (low, high) and the fault information word.
+pub const PFIFO_INTR_MMU_FAULT_RECORD: u32 = 0x0000_2800;
+const PFIFO_INTR_MMU_FAULT_STRIDE: u32 = 0x10;
 /// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
 pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
@@ -1789,12 +1796,58 @@ fn update_word(io: &mut impl RegisterIo, reg: u32, mask: u32, bits: u32) -> Resu
     Ok(true)
 }
 
+/// Forwards the MMU fault record of every unit set in `units` (`PFIFO_INTR_MMU_FAULT_ID`) as
+/// Xid 31, the address as `exception:gpc_detail` and the information word as `warp_esr` (the
+/// runtime's polled route queues them the same way), and clears each unit once its record is
+/// with the sink. False when the sink had no room: that unit and the rest stay pending. A unit
+/// whose instance word does not read stays pending too, for the storm breaker; one that names
+/// no instance block has no channel to recover and is only cleared.
+fn forward_pascal_mmu_faults(
+    io: &mut impl RegisterIo,
+    units: u32,
+    sink: &mut impl FatalFaultSink,
+) -> Result<bool, NvStatus> {
+    if is_pri_fault_word(units) {
+        return Ok(true);
+    }
+    for unit in 0..32 {
+        if units & (1 << unit) == 0 {
+            continue;
+        }
+        let record = PFIFO_INTR_MMU_FAULT_RECORD + unit * PFIFO_INTR_MMU_FAULT_STRIDE;
+        let inst = io.read32(record)?;
+        if is_pri_fault_word(inst) {
+            continue;
+        }
+        if inst & 0x0fff_ffff != 0 {
+            if !sink.can_accept() {
+                return Ok(false);
+            }
+            // An address may look like a PRI error; it is data.
+            let summary = PgraphExceptionSummary {
+                gpc_detail: io.read32(record + 4)?,
+                exception: io.read32(record + 8)?,
+                warp_esr: io.read32(record + 0xc)?,
+                current_ctx: 0x8000_0000 | inst & 0x0fff_ffff,
+                ..PgraphExceptionSummary::default()
+            };
+            sink.record(summary, crate::gpu::rc_recovery::xid::FIFO_MMU_FAULT);
+        }
+        io.write32(PFIFO_INTR_MMU_FAULT_ID, 1 << unit)?;
+    }
+    Ok(true)
+}
+
 /// Stateful storm-guarded GV100 stall interrupt servicer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StormGuardedServicer {
     pub active_mask: u32,
     pub stuck_mask: u32,
     pub total_serviced: u32,
+    /// MMU faults come as on Pascal: `PFIFO_INTR_0_MMU_FAULT` follows one bit per unit in
+    /// `PFIFO_INTR_MMU_FAULT_ID`, with a record per unit. Off (Volta has fault buffers), that
+    /// interrupt bit is acknowledged like the others.
+    pub pascal_mmu_records: bool,
     /// Bits of [`PFIFO_INTR_0`] that this service leaves alone, because another interrupt acknowledges them.
     pub pfifo_left: u32,
     /// True when `PGRAPH_INTR` was acknowledged but restoring `NV_PGRAPH_FIFO` (`0x400500`)
@@ -1819,10 +1872,18 @@ impl StormGuardedServicer {
             active_mask: initial_mask,
             stuck_mask: 0,
             total_serviced: 0,
+            pascal_mmu_records: false,
             pfifo_left: 0,
             pgraph_fifo_restore_pending: false,
             hub_paused_for_capacity: false,
             quarantined_hub_fault: None,
+        }
+    }
+
+    pub const fn with_pascal_mmu_records(self, on: bool) -> Self {
+        Self {
+            pascal_mmu_records: on,
+            ..self
         }
     }
 
@@ -2140,6 +2201,15 @@ impl StormGuardedServicer {
                     unserviced_fifo |= PFIFO_INTR_0_PBDMA_INTR;
                 }
             }
+            let mut defer_mmu = false;
+            if self.pascal_mmu_records && (fifo & PFIFO_INTR_0_MMU_FAULT) != 0 {
+                let units = io.read32(PFIFO_INTR_MMU_FAULT_ID)?;
+                if !forward_pascal_mmu_faults(io, units, sink)? {
+                    defer_mmu = true;
+                    unserviced_fifo |= PFIFO_INTR_0_MMU_FAULT;
+                    deferred_for_batch = true;
+                }
+            }
             if (fifo & 0x0000_0001) != 0
                 && read_pfifo_detail(io, PFIFO_INTR_BIND_ERROR, &mut outcome.pfifo_bind_error)?
             {
@@ -2180,8 +2250,11 @@ impl StormGuardedServicer {
             {
                 unserviced_fifo |= 0x0100_0000;
             }
-            let other_fifo =
+            let mut other_fifo =
                 fifo & !(PFIFO_INTR_0_RUNLIST_EVENT | PFIFO_INTR_0_PBDMA_INTR | unserviced_fifo);
+            if self.pascal_mmu_records {
+                other_fifo &= !PFIFO_INTR_0_MMU_FAULT;
+            }
             if other_fifo != 0 {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
@@ -2196,7 +2269,7 @@ impl StormGuardedServicer {
                 // enclosing servicer still continues independent PGRAPH work.
                 return Err(NvStatus(0x40));
             }
-            if defer_sched_bit || defer_pbdma || unserviced_fifo != 0 {
+            if defer_sched_bit || defer_pbdma || defer_mmu || unserviced_fifo != 0 {
                 break;
             }
         }
@@ -6631,5 +6704,137 @@ mod tests {
         assert_eq!(svc2.quarantined_hub_fault, None);
         assert_eq!(sink2.faults.len(), 4);
         assert_eq!(sink2.faults[3], (f2, XID_MMU_FAULT));
+    }
+
+    /// GP100 with an MMU fault record of units 1 and 17; the interrupt follows `units`.
+    struct PascalFaults {
+        units: u32,
+        records: [[u32; 4]; 32],
+    }
+
+    impl RegisterIo for PascalFaults {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(match offset {
+                PMC_INTR_0 if self.units != 0 => PMC_BIT_PFIFO,
+                PFIFO_INTR_0 if self.units != 0 => PFIFO_INTR_0_MMU_FAULT,
+                PFIFO_INTR_MMU_FAULT_ID => self.units,
+                0x2800..=0x29ff => {
+                    self.records[(offset as usize - 0x2800) / 16][offset as usize / 4 % 4]
+                }
+                _ => 0,
+            })
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == PFIFO_INTR_MMU_FAULT_ID {
+                self.units &= !value;
+            }
+            Ok(())
+        }
+    }
+
+    /// Takes `room` faults: `(xid, instance, address high, low, information)`.
+    struct Faults {
+        room: usize,
+        seen: std::vec::Vec<(u32, u64, u32, u32, u32)>,
+    }
+
+    impl FatalFaultSink for Faults {
+        fn can_accept(&mut self) -> bool {
+            self.seen.len() < self.room
+        }
+        fn record(&mut self, summary: PgraphExceptionSummary, xid: u32) {
+            let inst = summary.faulting_inst_ptr().unwrap_or(0);
+            let (hi, lo) = (summary.exception, summary.gpc_detail);
+            self.seen.push((xid, inst, hi, lo, summary.warp_esr));
+        }
+    }
+
+    /// One service of a servicer that arms PFIFO; returns it.
+    fn service_faults(gpu: &mut PascalFaults, sink: &mut Faults, on: bool) -> StormGuardedServicer {
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(on);
+        svc.thread_service_into_with_sink(gpu, &mut ServiceOutcome::default(), sink)
+            .unwrap();
+        svc
+    }
+
+    #[test]
+    fn pascal_mmu_faults_reach_the_sink_before_they_are_cleared() {
+        let mut records = [[0; 4]; 32];
+        records[1] = [0x0012_3456, 0xbad0_0000, 0x1, 0x8000_0102];
+        records[17] = [0x4000_0abc, 0x0000_2000, 0x0, 0x0000_1f03];
+        let units = 1 << 1 | 1 << 17;
+        let mut gpu = PascalFaults { units, records };
+        let mut sink = Faults {
+            room: 1,
+            seen: std::vec::Vec::new(),
+        };
+        // Room for one: the second stays pending, and the interrupt stays armed for it.
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.active_mask), (1 << 17, PMC_BIT_PFIFO));
+        sink.room = 2;
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.active_mask), (0, PMC_BIT_PFIFO));
+        assert_eq!(
+            sink.seen,
+            [
+                (31, 0x1_2345_6000, 0x1, 0xbad0_0000, 0x8000_0102),
+                (31, 0xabc_000, 0x0, 0x0000_2000, 0x0000_1f03),
+            ]
+        );
+        // No instance block: nothing to recover, cleared.
+        gpu.units = 1 << 2;
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (0, 0));
+        // The record does not read: left alone, and PFIFO goes out of the armed set.
+        gpu.units = 1 << 1;
+        gpu.records[1][0] = 0xbadf_1100;
+        let svc = service_faults(&mut gpu, &mut sink, true);
+        assert_eq!((gpu.units, svc.stuck_mask), (1 << 1, PMC_BIT_PFIFO));
+        // Other chips do not touch the units.
+        gpu.units = units;
+        let svc = service_faults(&mut gpu, &mut sink, false);
+        assert_eq!((gpu.units, svc.stuck_mask), (units, PMC_BIT_PFIFO));
+        assert_eq!(sink.seen.len(), 2);
+    }
+
+    /// A read error inside the record is reported as a PFIFO source error; the unit stays pending.
+    #[test]
+    fn pascal_mmu_record_read_error_keeps_the_unit_pending() {
+        struct FailingRecord {
+            inner: PascalFaults,
+        }
+        impl RegisterIo for FailingRecord {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PFIFO_INTR_MMU_FAULT_RECORD + 2 * PFIFO_INTR_MMU_FAULT_STRIDE + 4 {
+                    return Err(NvStatus(0x65));
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut records = [[0; 4]; 32];
+        records[2] = [0x0001_0000, 0x0000_1000, 0, 0x100];
+        let mut gpu = FailingRecord {
+            inner: PascalFaults {
+                units: 1 << 2,
+                records,
+            },
+        };
+        let mut sink = Faults {
+            room: 1,
+            seen: std::vec::Vec::new(),
+        };
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO).with_pascal_mmu_records(true);
+        let mut out = ServiceOutcome::default();
+        assert_eq!(
+            svc.thread_service_into_with_sink(&mut gpu, &mut out, &mut sink),
+            Err(NvStatus(0x65))
+        );
+        assert_eq!(gpu.inner.units, 1 << 2);
+        assert_eq!(out.error_source_mask, PMC_BIT_PFIFO);
+        assert!(sink.seen.is_empty());
     }
 }
