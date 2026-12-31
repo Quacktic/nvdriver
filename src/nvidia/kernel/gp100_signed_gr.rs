@@ -1075,13 +1075,15 @@ fn volt_params(
                 stage(guard, 7);
                 return None;
             }
-            let boot_uv = uv as u32;
-            // Diagnostic: also read the VID0 PWM period so the PWM entry
-            // fallback in volt_load stages a plausible period.
             let period = guard
                 .read(nv_rs_core::gpu::gp100_voltage::VID_PWM_PERIOD_BASE)
                 .map(|word| word & 0x0fff)
                 .unwrap_or(0);
+            let max_code = ((i64::from(device.base_uv) - i64::from(device.min_uv))
+                / (-i64::from(device.scale_uv)))
+            .clamp(0, 127);
+            let code = ((i64::from(device.base_uv) - uv) / (-i64::from(device.scale_uv))).clamp(0, max_code);
+            let boot_uv = (i64::from(device.base_uv) + code * i64::from(device.scale_uv)) as u32;
             (period, boot_uv, Some((gpio.vid_mask, pin)))
         }
         // PWM rail: read the live period/duty registers.
@@ -1114,18 +1116,66 @@ fn volt_params(
     };
     unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, boot_uv) };
     unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, (device.settle_time_us as u32) << 16 | u32::from(device.frequency_hz as u8)) };
-    let sram = tables
-        .device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_SRAM)
-        .and_then(|sram| {
-            sram.pwm_period().map(|raw_period| {
-                secure_boot::firmware::SramDeviceParams {
-                    raw_period,
-                    base_uv: sram.base_uv as i32,
-                    scale_uv: sram.scale_uv,
-                    bounds: (sram.min_uv, sram.max_uv),
+    // Diagnostic: dump the two u32 words past the 24-byte volt-device
+    // record. Stock's kind-1 record build feeds super +0x08 from a
+    // header word past the parsed record (rbp - 0x18 << 6); these
+    // notes pin which word that is. Note 0x2000|idx, value = word,
+    // 0x2fff if the record is not found.
+    let mut raw_word7: Option<u32> = None;
+    {
+        let mut want = [0u8; 24];
+        want[0] = device.kind;
+        want[1] = device.volt_domain;
+        idx::put_u16(&mut want, 2, device.settle_time_us);
+        idx::put_u32(&mut want, 4, device.frequency_hz & 0x00ff_ffff);
+        want[7] = 0xff;
+        idx::put_u32(&mut want, 8, device.min_uv & 0x00ff_ffff);
+        idx::put_u32(&mut want, 12, device.max_uv & 0x00ff_ffff);
+        idx::put_u32(&mut want, 16, device.base_uv & 0x00ff_ffff);
+        want[19] = device.steps;
+        idx::put_u32(&mut want, 20, device.scale_uv as u32 & 0x00ff_ffff);
+        let mut found = None;
+        if rom_bytes.len() >= 32 {
+            for off in 0..=rom_bytes.len() - 32 {
+                if idx::eq(&rom_bytes[off..off + 24], &want) {
+                    found = Some(off);
+                    break;
                 }
-            })
-        });
+            }
+        }
+        match found {
+            Some(off) => {
+                for word_idx in 6..10u32 {
+                    let word = idx::u32(&rom_bytes, off + (word_idx as usize * 4));
+                    if word_idx == 7 {
+                        raw_word7 = Some(word);
+                    }
+                    unsafe {
+                        nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, 0x2000 | word_idx)
+                    };
+                    unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, word) };
+                }
+            }
+            None => unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, 0x2fff) },
+        }
+    }
+    let sram_dev = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_SRAM);
+    // Stock's kind-1 record build feeds super +0x08 from the u32 word
+    // 8 bytes past the 24-byte volt-device record (rbp - 0x18 << 6),
+    // i.e. the next entry's frequency word. Use the SRAM entry's
+    // frequency word the same way.
+    let _ = raw_word7;
+    let super_08 = u32::from(device.settle_time_us) << 6;
+    let sram = sram_dev.and_then(|sram| {
+        sram.pwm_period().map(|raw_period| {
+            secure_boot::firmware::SramDeviceParams {
+                raw_period,
+                base_uv: sram.base_uv as i32,
+                scale_uv: sram.scale_uv,
+                bounds: (sram.min_uv, sram.max_uv),
+            }
+        })
+    });
     let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
     let vfe = &tables.rails()[0].vfe_equations;
     Some(secure_boot::firmware::VoltLoadParams {
@@ -1135,7 +1185,7 @@ fn volt_params(
         scale_uv: device.scale_uv,
         bounds: (device.min_uv, device.max_uv),
         sram,
-        settle_time_us: u32::from(device.settle_time_us),
+        super_08,
         equations: nv_rs_core::gpu::pmu_volt::VoltRailEquations {
             reliability: map_eq(vfe[0]),
             alt_reliability: map_eq(vfe[1]),

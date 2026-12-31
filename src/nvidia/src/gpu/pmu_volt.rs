@@ -1385,14 +1385,14 @@ pub fn write_volt_device_pwm_entry(
 pub fn write_volt_device_gpio_entry(
     buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
     vid_mask: u8,
-    settle_time_us: u32,
+    super_08: u32,
     volt_base_uv: i32,
     volt_offset_scale_uv: i32,
     (volt_min_uv, volt_max_uv): (u32, u32),
 ) {
     le::idx::zero(buf);
     buf[0x00] = 0x01; // super.type = VOLT_DEVICE_TYPE_GPIO
-    le::set::u32(buf, 0x08, settle_time_us); // super +0x08 <- template 0x5c
+    le::idx::put_u32(buf, 0x08, super_08); // super +0x08 <- template 0x5c
     le::set::u32(buf, 0x0c, volt_min_uv);
     le::set::u32(buf, 0x10, volt_max_uv);
     le::set::u32(buf, 0x14, 0x00); // super +0x14 <- template 0x87c (never written)
