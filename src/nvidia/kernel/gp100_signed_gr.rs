@@ -72,6 +72,8 @@ const NOTE_PREPARE_STEP: u32 = 0x4c47_0301;
 const NOTE_VOLT_PROBE_FAILED: u32 = 0x4c47_038b;
 const NOTE_VOLT_PARAMS_FAILED: u32 = 0x4c47_038e;
 const NOTE_VOLT_STAGE: u32 = 0x4c47_038f;
+const NOTE_VOLT_VID_CODE: u32 = 0x4c47_0390;
+const NOTE_VOLT_VID_UV: u32 = 0x4c47_0391;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -926,8 +928,30 @@ pub(super) fn start(
     })
 }
 
-/// Builds the `volt_load` inputs from the card's ROM: the LOGIC rail's PSV device
-/// and first rail. `None` on any parse, domain, or PWM-register problem.
+/// Decodes the live LOGIC-rail VID code from the DCB GPIO lines (bit `n`
+/// of the code rides line VIDn, `log == [0, 1]` so the OUT bit is the
+/// logical level, inverted when OUT_NEG is set) and converts it with the
+/// device's `base + code * scale`. Read-only.
+fn vid_decode(
+    guard: &LockedGpuRegisters,
+    rom: &nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom<'_>,
+    tables: &nv_rs_core::gpu::gp100_voltage::VoltageTables,
+) -> Option<(u8, i64)> {
+    let device = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
+    let mut code = 0u8;
+    for n in 0..rom.gpio.vid_lines() as usize {
+        let register = rom.gpio.vid_register(n)?;
+        let word = guard.read(register).ok()?;
+        let level = ((word >> 12) & 1) ^ ((word >> 15) & 1);
+        code |= (level as u8) << n;
+    }
+    let uv = device.gpio_vid_uv(code)?;
+    Some((code, uv))
+}
+
+/// Builds the VOLT_LOAD parameters from the card's ROM tables and the live
+/// VID PWM registers for the LOGIC domain and first rail. `None` on any
+/// parse, domain, or PWM-register problem.
 #[inline(never)]
 fn volt_params(
     guard: &mut LockedGpuRegisters,
@@ -1021,6 +1045,28 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
     if read_bytes < 0x10000 {
         fail(Error::Memory);
         return;
+    }
+    // GPIO-VID rail (type 1, as on both P100 images): decode the live VID
+    // code from the DCB lines instead of staging a PWM VOLT_DEVICE entry.
+    if let Ok(parsed) =
+        nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(&rom.as_slice()[..read_bytes])
+    {
+        let mut tables = nv_rs_core::gpu::gp100_voltage::VoltageTables::default();
+        if nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom_into(&parsed, &mut tables)
+            .is_ok()
+            && tables
+                .device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)
+                .is_some_and(|device| {
+                    device.kind == nv_rs_core::gpu::gp100_voltage::DEVICE_TYPE_1
+                })
+            && let Some((code, uv)) = vid_decode(guard, &parsed, &tables)
+        {
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_VOLT_VID_CODE, code as u32);
+                nv_rs_bringup_note(pci, NOTE_VOLT_VID_UV, uv as u32);
+            }
+            return;
+        }
     }
     let Some(params) = volt_params(guard, &rom.as_slice()[..read_bytes]) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PARAMS_FAILED, read_bytes as u32) };
