@@ -1157,7 +1157,7 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
                             }
                         } else {
                             unsafe {
-                                nv_rs_bringup_note(pci, NOTE_VOLT_VID_SET_FAILED, -22)
+                                nv_rs_bringup_note(pci, NOTE_VOLT_VID_SET_FAILED, (-22i32) as u32)
                             }
                         }
                     }
