@@ -409,6 +409,10 @@ static unsigned int p100_volt_probe = 0;
 module_param(p100_volt_probe, uint, 0644);
 MODULE_PARM_DESC(p100_volt_probe, "Diagnostic only: after a signed-GR start, read the GP100 LOGIC rail voltage through the PMU firmware and log it (default 0=off)");
 u32 nv_rs_p100_volt_probe(void) { return READ_ONCE(p100_volt_probe); }
+static unsigned int p100_vid_code = 0;
+module_param(p100_vid_code, uint, 0644);
+MODULE_PARM_DESC(p100_vid_code, "Opt-in GP100 (Tesla P100) LOGIC rail VID code to drive via DCB GPIO lines after a signed-GR start, with readback verification (default 0=off; valid 1..67 keeps the rail within the VBIOS min/max)");
+u32 nv_rs_p100_vid_code(void) { return READ_ONCE(p100_vid_code); }
 static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");

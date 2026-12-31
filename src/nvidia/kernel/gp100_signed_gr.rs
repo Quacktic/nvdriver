@@ -48,6 +48,7 @@ use nv_rs_core::le::idx;
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
     fn nv_rs_p100_volt_probe() -> u32;
+    fn nv_rs_p100_vid_code() -> u32;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -78,6 +79,9 @@ const NOTE_VOLT_DEV_MIN: u32 = 0x4c47_0393;
 const NOTE_VOLT_DEV_MAX: u32 = 0x4c47_0394;
 const NOTE_VOLT_DEV_BASE: u32 = 0x4c47_0395;
 const NOTE_VOLT_DEV_SCALE: u32 = 0x4c47_0396;
+const NOTE_VOLT_VID_SET: u32 = 0x4c47_0397;
+const NOTE_VOLT_VID_SET_UV: u32 = 0x4c47_0398;
+const NOTE_VOLT_VID_SET_FAILED: u32 = 0x4c47_0399;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -953,6 +957,58 @@ fn vid_decode(
     Some((code, uv))
 }
 
+/// Drives the DCB VID lines to `code` (OE set, OUT per bit `n`, other bits
+/// preserved), settles for the device's settle time, and re-decodes. On a
+/// readback mismatch the original code is restored and `Err` returned.
+fn vid_set(
+    guard: &mut LockedGpuRegisters,
+    gpio: &nv_rs_core::gpu::gp100_voltage::GpioVoltage,
+    tables: &nv_rs_core::gpu::gp100_voltage::VoltageTables,
+    code: u8,
+) -> Result<u8, Error> {
+    let device = tables
+        .device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)
+        .ok_or(Error::Memory)?;
+    let original = vid_decode(guard, gpio, tables).map(|(code, _)| code);
+    for n in 0..gpio.vid_lines() as usize {
+        let register = gpio.vid_register(n).ok_or(Error::Memory)?;
+        let word = guard.read(register).map_err(|_| Error::Register(register))?;
+        let mut next = word | (1 << 13); // OE
+        if (code >> n) & 1 != 0 {
+            next |= 1 << 12; // OUT high for logical 1
+        } else {
+            next &= !(1 << 12);
+        }
+        guard
+            .write(register, next)
+            .map_err(|_| Error::Register(register))?;
+    }
+    // SAFETY: a bounded busy wait without arguments that could be invalid.
+    unsafe { nv_rs_os_busy_us(u32::from(device.settle_time_us).min(1_000)) };
+    let readback = vid_decode(guard, gpio, tables).map(|(code, _)| code);
+    if readback == Some(code) {
+        return Ok(code);
+    }
+    if let Some(original) = original {
+        for n in 0..gpio.vid_lines() as usize {
+            if let Some(register) = gpio.vid_register(n) {
+                if let Ok(word) = guard.read(register) {
+                    let mut next = word | (1 << 13);
+                    if (original >> n) & 1 != 0 {
+                        next |= 1 << 12;
+                    } else {
+                        next &= !(1 << 12);
+                    }
+                    let _ = guard.write(register, next);
+                }
+            }
+        }
+        // SAFETY: a bounded busy wait without arguments that could be invalid.
+        unsafe { nv_rs_os_busy_us(u32::from(device.settle_time_us).min(1_000)) };
+    }
+    Err(Error::Register(0))
+}
+
 /// Builds the VOLT_LOAD parameters from the card's ROM tables and the live
 /// VID PWM registers for the LOGIC domain and first rail. `None` on any
 /// parse, domain, or PWM-register problem.
@@ -1076,6 +1132,35 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
                     nv_rs_bringup_note(pci, NOTE_VOLT_DEV_MAX, device.max_uv);
                     nv_rs_bringup_note(pci, NOTE_VOLT_DEV_BASE, device.base_uv);
                     nv_rs_bringup_note(pci, NOTE_VOLT_DEV_SCALE, device.scale_uv as u32);
+                    // Opt-in only: drive a new VID code, then verify by
+                    // re-decoding. The voltage only moves when readback
+                    // confirms the code; a mismatch restores the boot code.
+                    let target = unsafe { nv_rs_p100_vid_code() };
+                    if (1..=127).contains(&target) {
+                        let target = target as u8;
+                        let in_bounds = device
+                            .gpio_vid_uv(target)
+                            .is_some_and(|uv| uv >= i64::from(device.min_uv) && uv <= i64::from(device.max_uv));
+                        if in_bounds {
+                            match vid_set(guard, &gpio, &tables, target) {
+                                Ok(code) => {
+                                    unsafe {
+                                        nv_rs_bringup_note(pci, NOTE_VOLT_VID_SET, code as u32);
+                                        if let Some(uv) = device.gpio_vid_uv(code) {
+                                            nv_rs_bringup_note(pci, NOTE_VOLT_VID_SET_UV, uv as u32);
+                                        }
+                                    }
+                                }
+                                Err(error) => unsafe {
+                                    nv_rs_bringup_note(pci, NOTE_VOLT_VID_SET_FAILED, error.errno() as u32)
+                                },
+                            }
+                        } else {
+                            unsafe {
+                                nv_rs_bringup_note(pci, NOTE_VOLT_VID_SET_FAILED, -22)
+                            }
+                        }
+                    }
                 }
             }
             return;

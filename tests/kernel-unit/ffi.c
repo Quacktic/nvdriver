@@ -2518,6 +2518,7 @@ static bool fixture_gp100_signed_gr;
 void fixture_gp100_signed_gr_set(bool on) { fixture_gp100_signed_gr = on; }
 bool nv_rs_gp100_signed_gr(void) { return fixture_gp100_signed_gr; }
 u32 nv_rs_p100_volt_probe(void) { return 0; }
+u32 nv_rs_p100_vid_code(void) { return 0; }
 u32 nv_rs_gp100_stop_reason(void *);
 int nv_rs_gp100_check_stopped(void *pci) { return nv_rs_gp100_stop_reason(pci) ? -5 : 0; }
 void nv_rs_gp100_signed_gr_log(void *, u32, u32, u32) { abort(); }
