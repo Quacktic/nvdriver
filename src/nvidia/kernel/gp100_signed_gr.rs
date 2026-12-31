@@ -932,7 +932,10 @@ fn volt_params(
     rom_bytes: &[u8],
 ) -> Option<secure_boot::firmware::VoltLoadParams> {
     let rom = nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(rom_bytes).ok()?;
-    let tables = nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom(&rom).ok()?;
+    let mut tables = core::mem::MaybeUninit::<nv_rs_core::gpu::gp100_voltage::VoltageTables>::uninit();
+    nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom_into(&rom, &mut tables).ok()?;
+    // SAFETY: `from_rom_into` wrote a complete value on `Ok`.
+    let tables = unsafe { tables.assume_init() };
     let device = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
     if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
         return None;

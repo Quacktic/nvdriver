@@ -334,7 +334,9 @@ pub struct VoltageTables {
 }
 
 impl VoltageTables {
-    pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+    /// Parses the tables into `out` (the kernel object must not call `memcpy`,
+    /// so the large struct is written in place rather than returned by value).
+    pub fn from_rom_into(rom: &Gp100Rom<'_>, out: &mut core::mem::MaybeUninit<Self>) -> Result<()> {
         let devices = Self::devices(rom)?;
         let device_count = devices.iter().flatten().count() as u8;
 
@@ -398,7 +400,7 @@ impl VoltageTables {
         {
             return Err(Error::Record(Table::VoltPolicy, 0));
         }
-        Ok(Self {
+        out.write(Self {
             devices,
             device_count,
             rails,
@@ -412,7 +414,15 @@ impl VoltageTables {
                 settle_time_intermediate_us: u16_at(record, 5),
             },
             perf_core_policy: header[4],
-        })
+        });
+        Ok(())
+    }
+
+    pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        Self::from_rom_into(rom, &mut out)?;
+        // SAFETY: `from_rom_into` wrote a complete value on `Ok`.
+        Ok(unsafe { out.assume_init() })
     }
 
     fn devices(rom: &Gp100Rom<'_>) -> Result<[Option<VoltageDevice>; MAX_DEVICES]> {
