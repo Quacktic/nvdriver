@@ -64,6 +64,8 @@ const GPIO_VID_PWM: u8 = 0x81;
 /// `dcb_gpio_parse` (ver 0x41) and `gf119_gpio_reset` do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpioVid {
+    /// Row index in the DCB GPIO table.
+    pub row: u8,
     /// DCB function code (nouveau `DCB_GPIO_VIDn`).
     pub func: u8,
     /// GPIO line: bits 5:0 of byte 0. Its control register is
@@ -129,6 +131,7 @@ pub fn gpio_voltage(rom: &Gp100Rom<'_>) -> Result<GpioVoltage> {
             continue;
         };
         let entry = GpioVid {
+            row: index as u8,
             func: row[1],
             line: row[0] & 0x3f,
             default_high: row[0] & 0x80 != 0,

@@ -1373,6 +1373,39 @@ pub fn write_volt_device_pwm_entry(
     buf[0x38] = 0x00; // bTrigger = false
 }
 
+/// Serializes the GP100 `VOLT_DEVICE` GPIO-VID entry (`0x40` bytes,
+/// `_nv060674rm` + `_nv016577rm` `pmuDataInit`): for a rail driven by DCB
+/// GPIO VID lines instead of a PWM channel. After the shared super fields,
+/// +0x1c = template 0x908 (base uV), +0x20 = template 0x90c (scale uV),
+/// +0x24/+0x28 = template 0x928/0x92c (never written by the ROM parser,
+/// stay 0), +0x2c = template 0x900 (VID-line mask byte); +0x30.. stay
+/// zeroed, unlike the PWM entry. The PMU derives the physical GPIO lines
+/// from the mask, so no pin field exists. `vid_mask` is the device's
+/// VID-line mask (bit `n` = VIDn line present).
+pub fn write_volt_device_gpio_entry(
+    buf: &mut [u8; VOLT_DEVICE_ENTRY_BYTES],
+    vid_mask: u8,
+    settle_time_us: u32,
+    volt_base_uv: i32,
+    volt_offset_scale_uv: i32,
+    (volt_min_uv, volt_max_uv): (u32, u32),
+) {
+    le::idx::zero(buf);
+    buf[0x00] = 0x01; // super.type = VOLT_DEVICE_TYPE_GPIO
+    le::set::u32(buf, 0x08, settle_time_us); // super +0x08 <- template 0x5c
+    le::set::u32(buf, 0x0c, volt_min_uv);
+    le::set::u32(buf, 0x10, volt_max_uv);
+    le::set::u32(buf, 0x14, 0x00); // super +0x14 <- template 0x87c (never written)
+    // _nv016577rm: +0x1c <- template 0x908 (base), +0x20 <- 0x90c
+    // (scale), +0x24..+0x2b <- 0x928 (never written by the ROM
+    // parser, stays 0), +0x2c <- template 0x900 (vid_mask byte).
+    le::set::u32(buf, 0x1c, volt_base_uv as u32);
+    le::set::u32(buf, 0x20, volt_offset_scale_uv as u32);
+    le::set::u32(buf, 0x24, 0x00); // template 0x928 (never written)
+    le::set::u32(buf, 0x28, 0x00); // template 0x92c (never written)
+    buf[0x2c] = vid_mask; // template 0x900 (VID-line mask byte)
+}
+
 /// Serializes the GV100 `VOLT_RAIL` BOARDOBJGRP header (`0x20` bytes, `_nv060777rm` `0x6b3c750`).
 pub fn write_volt_rail_grp_hdr(
     buf: &mut [u8; VOLT_RAIL_HDR_BYTES],

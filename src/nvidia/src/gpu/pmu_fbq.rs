@@ -1106,12 +1106,26 @@ impl Transport {
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
     pub fn receive_init<S: Io>(&mut self, io: &mut S) -> Result<NvStatus, NvStatus> {
+        self.init_inner(io, true)
+    }
+
+    /// Re-initialises after a `shut_down` that left the PMU running: the
+    /// init message is still in the receive queue and its tail was already
+    /// consumed, so the message is re-read without touching the tail.
+    pub fn reinit<S: Io>(&mut self, io: &mut S) -> Result<NvStatus, NvStatus> {
+        self.init_inner(io, false)
+    }
+
+    fn init_inner<S: Io>(&mut self, io: &mut S, consume_init: bool) -> Result<NvStatus, NvStatus> {
         if self.ready || self.failed {
             return Err(INVALID_STATE);
         }
-        let tail = io.read32(MSGQ_TAIL)?;
-        if tail != 0 {
-            return Ok(INVALID_STATE);
+        let mut tail = 0;
+        if consume_init {
+            tail = io.read32(MSGQ_TAIL)?;
+            if tail != 0 {
+                return Ok(INVALID_STATE);
+            }
         }
         let mut bytes = [0u8; INIT_MESSAGE_BYTES];
         io.surface_read(MSGQ_OFFSET, &mut bytes)?;
@@ -1119,7 +1133,9 @@ impl Transport {
         let Some(message) = InitMessage::parse(&bytes) else {
             return Ok(INVALID_STATE);
         };
-        io.write32(MSGQ_TAIL, tail + 1)?;
+        if consume_init {
+            io.write32(MSGQ_TAIL, tail + 1)?;
+        }
         let status = firmware_status(message.status);
         if status != NvStatus::OK {
             self.failed = true;

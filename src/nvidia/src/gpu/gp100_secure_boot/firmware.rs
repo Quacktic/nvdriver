@@ -314,6 +314,22 @@ pub fn request_graphics<H: Host>(
     Ok(())
 }
 
+/// Re-initialises a transport shut down by `request_graphics` after the signed
+/// start, so the VOLT exchanges that follow can run. The PMU keeps running;
+/// only the host-side queue state was dropped.
+#[inline(never)]
+pub fn reinit_transport<H: Host>(
+    host: &mut H,
+    surface: u64,
+    transport: &mut Transport,
+) -> Result<(), Error> {
+    let before = voltage::before(host)?;
+    let mut queues = Queues::new(host, surface, &before);
+    let received = transport.reinit(&mut queues);
+    queues.finish(note::PMU_FIRST_MESSAGE, received)?;
+    Ok(())
+}
+
 /// Reads the LOGIC rail voltage through the PMU firmware (`RM_PMU_UNIT_VOLT` `0x0e`,
 /// `VOLT_RAIL_GET_VOLTAGE` `0x04`), read-only: no clock, voltage or fan register is written.
 /// The queues' timeout checks still compare the regulator settings against a fresh capture, so a
@@ -325,6 +341,9 @@ pub fn volt_get<H: Host>(
     surface: u64,
     transport: &mut Transport,
 ) -> Result<u32, Error> {
+    if !transport.is_ready() {
+        reinit_transport(host, surface, transport)?;
+    }
     let before = voltage::before(host)?;
     let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
     let mut queues = Queues::new(host, surface, &before);
@@ -355,6 +374,21 @@ pub struct VoltLoadParams {
     pub bounds: (u32, u32),
     pub equations: pmu_volt::VoltRailEquations,
     pub domain_hal: u8,
+    /// `(vid_mask, gpio_pin)` when the rail is driven by DCB GPIO VID
+    /// lines; the VOLT_DEVICE entry is then the GPIO form, not PWM.
+    pub gpio: Option<(u8, u8)>,
+    pub settle_time_us: u32,
+    /// The SRAM rail's PWM device, staged as a second VOLT_DEVICE entry.
+    pub sram: Option<SramDeviceParams>,
+}
+
+/// The SRAM rail's PWM VOLT_DEVICE inputs (channel 1, `0x20348`).
+#[derive(Clone, Copy, Debug)]
+pub struct SramDeviceParams {
+    pub raw_period: u32,
+    pub base_uv: i32,
+    pub scale_uv: i32,
+    pub bounds: (u32, u32),
 }
 
 fn stage_group<H: Host>(
@@ -365,9 +399,24 @@ fn stage_group<H: Host>(
     hdr: &[u8],
     entries: &[&[u8]],
 ) -> Result<(), Error> {
-    store_zeros(host, surface + u64::from(off), u64::from(size))?;
+    stage_group_at(host, surface, off, size, hdr, entries, 0)
+}
+
+fn stage_group_at<H: Host>(
+    host: &mut H,
+    surface: u64,
+    off: u32,
+    size: u32,
+    hdr: &[u8],
+    entries: &[&[u8]],
+    slot: usize,
+) -> Result<(), Error> {
+    if slot == 0 {
+        store_zeros(host, surface + u64::from(off), u64::from(size))?;
+    }
     store_image(host, surface + u64::from(off), hdr)?;
-    let mut at = u64::from(off) + hdr.len() as u64;
+    let entry_len = entries.first().map_or(0, |e| e.len() as u64);
+    let mut at = u64::from(off) + hdr.len() as u64 + slot as u64 * entry_len;
     for entry in entries {
         store_image(host, surface + at, entry)?;
         at += entry.len() as u64;
@@ -386,6 +435,7 @@ fn exec_boardobj<H: Host>(
     step: u32,
 ) -> Result<(), Error> {
     let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);
+    host.note(note::VOLT_LOAD_STEP, (0xff << 16) | transport.is_ready() as u32);
     let mut queues = Queues::new(host, surface, before);
     let outcome = transport.execute_outcome(&mut queues, &mut rpc);
     let value = match outcome.status {
@@ -414,12 +464,23 @@ pub fn volt_load<H: Host>(
     transport: &mut Transport,
     params: &VoltLoadParams,
 ) -> Result<(), Error> {
-    let bounds = (
-        params.bounds.0.max(pmu_volt::MIN_SAFE_VOLT_UV),
-        params.bounds.1.min(pmu_volt::MAX_SAFE_VOLT_UV),
-    );
-    if params.raw_period == 0 || bounds.0 >= bounds.1 {
+    // GPIO entries take the full code range (base + 127*scale .. base).
+    let bounds = if params.gpio.is_some() {
+        (
+            (i64::from(params.base_uv) + 127 * i64::from(params.scale_uv)) as u32,
+            params.base_uv as u32,
+        )
+    } else {
+        (
+            params.bounds.0.max(pmu_volt::MIN_SAFE_VOLT_UV),
+            params.bounds.1.min(pmu_volt::MAX_SAFE_VOLT_UV),
+        )
+    };
+    if params.gpio.is_none() && params.raw_period == 0 || bounds.0 >= bounds.1 {
         return Err(Error::PmuFirmware);
+    }
+    if !transport.is_ready() {
+        reinit_transport(host, surface, transport)?;
     }
     let before = voltage::before(host)?;
     let mut hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
@@ -468,15 +529,27 @@ pub fn volt_load<H: Host>(
         2,
     )?;
     let mut hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
-    pmu_volt::write_volt_device_grp_hdr(&mut hdr, 0x01);
     let mut ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
-    pmu_volt::write_volt_device_pwm_entry(
-        &mut ent,
-        params.raw_period,
-        params.base_uv,
-        params.scale_uv,
-        bounds,
-    );
+    if let Some((vid_mask, gpio_pin)) = params.gpio {
+        host.note(note::VOLT_LOAD_STEP, (0xfe << 16) | (u32::from(vid_mask) << 8) | u32::from(gpio_pin));
+        pmu_volt::write_volt_device_gpio_entry(
+            &mut ent,
+            vid_mask,
+            params.settle_time_us,
+            params.base_uv,
+            params.scale_uv,
+            bounds,
+        );
+    } else {
+        pmu_volt::write_volt_device_pwm_entry(
+            &mut ent,
+            params.raw_period,
+            params.base_uv,
+            params.scale_uv,
+            bounds,
+        );
+    }
+    pmu_volt::write_volt_device_grp_hdr(&mut hdr, 0x01);
     stage_group(
         host,
         surface,
@@ -495,6 +568,7 @@ pub fn volt_load<H: Host>(
         pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
         3,
     )?;
+    let _ = params.sram;
     let mut hdr = [0u8; pmu_volt::VOLT_RAIL_HDR_BYTES];
     pmu_volt::write_volt_rail_grp_hdr(&mut hdr, 0x01, params.domain_hal);
     let mut ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];

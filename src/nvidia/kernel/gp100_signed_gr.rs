@@ -925,8 +925,9 @@ pub(super) fn start(
     if started.is_ok() && unsafe { nv_rs_p100_volt_probe() } != 0 {
         // Diagnostic only: initialize the PMU's VOLT unit from this card's VBIOS
         // and read the LOGIC rail voltage. A failure is noted and the engine
-        // still starts.
-        volt_probe(guard, layout);
+        // still starts. The transport is the one `start` already ran
+        // `receive_init` on; a fresh one would report NOT_READY forever.
+        volt_probe(guard, layout, transport.get());
     }
     let unload = images.unload;
     let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
@@ -1041,36 +1042,100 @@ fn volt_params(
         stage(guard, 3);
         return None;
     };
-    if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
-        stage(guard, 0x400 | u32::from(device.kind));
-        return None;
-    }
-    let Some((period_reg, duty_reg)) = device.pwm_registers() else {
-        stage(guard, 5);
-        return None;
-    };
-    let (Ok(period_word), Ok(duty_word)) = (guard.read(period_reg), guard.read(duty_reg)) else {
-        stage(guard, 6);
-        return None;
-    };
-    let (period, duty) = (period_word & 0x0fff, duty_word & 0x0fff);
-    let Some(boot_uv) = device
-        .pwm_uv(duty, period)
-        .filter(|uv| (500_000..=1_200_000).contains(uv))
-        .map(|uv| uv as u32)
-    else {
-        stage(guard, 7);
-        return None;
+    let (raw_period, boot_uv, gpio) = match device.kind {
+        // GPIO-VID rail: decode the live code from the DCB VID lines.
+        nv_rs_core::gpu::gp100_voltage::DEVICE_TYPE_1 => {
+            let Ok(gpio) = nv_rs_core::gpu::gp100_voltage::gpio_voltage(&rom) else {
+                stage(guard, 5);
+                return None;
+            };
+            let Some(pin) = gpio.vids.first().and_then(|vid| vid.as_ref()).map(|vid| vid.line)
+            else {
+                stage(guard, 5);
+                return None;
+            };
+            // Diagnostic: note each VID entry as stage 0x900 + n, value
+            // (row << 8) | line.
+            for (n, vid) in gpio.vids.iter().enumerate().take(7) {
+                if let Some(vid) = vid {
+                    unsafe {
+                        nv_rs_bringup_note(
+                            guard.pci_token(),
+                            NOTE_VOLT_STAGE,
+                            0x900 + n as u32 * 0x100 + (u32::from(vid.row) << 8) | u32::from(vid.line),
+                        )
+                    };
+                }
+            }
+            let Some((_, uv)) = vid_decode(guard, &gpio, &tables) else {
+                stage(guard, 6);
+                return None;
+            };
+            if uv < 500_000 || uv > 1_200_000 {
+                stage(guard, 7);
+                return None;
+            }
+            let boot_uv = uv as u32;
+            // Diagnostic: also read the VID0 PWM period so the PWM entry
+            // fallback in volt_load stages a plausible period.
+            let period = guard
+                .read(nv_rs_core::gpu::gp100_voltage::VID_PWM_PERIOD_BASE)
+                .map(|word| word & 0x0fff)
+                .unwrap_or(0);
+            (period, boot_uv, Some((gpio.vid_mask, pin)))
+        }
+        // PWM rail: read the live period/duty registers.
+        nv_rs_core::gpu::gp100_voltage::DEVICE_PSV => {
+            let Some((period_reg, duty_reg)) = device.pwm_registers() else {
+                stage(guard, 5);
+                return None;
+            };
+            let (Ok(period_word), Ok(duty_word)) =
+                (guard.read(period_reg), guard.read(duty_reg))
+            else {
+                stage(guard, 6);
+                return None;
+            };
+            let (period, duty) = (period_word & 0x0fff, duty_word & 0x0fff);
+            let Some(boot_uv) = device
+                .pwm_uv(duty, period)
+                .filter(|uv| (500_000..=1_200_000).contains(uv))
+                .map(|uv| uv as u32)
+            else {
+                stage(guard, 7);
+                return None;
+            };
+            (period, boot_uv, None)
+        }
+        kind => {
+            stage(guard, 0x400 | u32::from(kind));
+            return None;
+        }
     };
     unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, boot_uv) };
+    unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, (device.settle_time_us as u32) << 16 | u32::from(device.frequency_hz as u8)) };
+    let sram = tables
+        .device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_SRAM)
+        .and_then(|sram| {
+            sram.pwm_period().map(|raw_period| {
+                secure_boot::firmware::SramDeviceParams {
+                    raw_period,
+                    base_uv: sram.base_uv as i32,
+                    scale_uv: sram.scale_uv,
+                    bounds: (sram.min_uv, sram.max_uv),
+                }
+            })
+        });
     let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
     let vfe = &tables.rails()[0].vfe_equations;
     Some(secure_boot::firmware::VoltLoadParams {
-        raw_period: period,
+        raw_period,
         boot_uv,
         base_uv: device.base_uv as i32,
         scale_uv: device.scale_uv,
         bounds: (device.min_uv, device.max_uv),
+        sram,
+        settle_time_us: u32::from(device.settle_time_us),
         equations: nv_rs_core::gpu::pmu_volt::VoltRailEquations {
             reliability: map_eq(vfe[0]),
             alt_reliability: map_eq(vfe[1]),
@@ -1081,6 +1146,7 @@ fn volt_params(
             dynamic: 0xff,
         },
         domain_hal: tables.domain_hal,
+        gpio,
     })
 }
 
@@ -1129,7 +1195,11 @@ pub fn voltage_raised(guard: &mut LockedGpuRegisters) -> bool {
 /// the PMU firmware and log it. Any failure is noted and the engine still
 /// starts; nothing here moves a clock or a voltage.
 #[inline(never)]
-fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
+fn volt_probe(
+    guard: &mut LockedGpuRegisters,
+    layout: Layout,
+    transport: &mut nv_rs_core::gpu::pmu_fbq::Transport,
+) {
     let pci = guard.pci_token();
     let fail = |error: Error| unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PROBE_FAILED, error.errno() as u32) };
     let Some((rom, read_bytes)) = read_rom(guard) else {
@@ -1197,28 +1267,20 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
                     }
                 }
             }
-            return;
+            // Fall through: the GPIO VOLT_LOAD below stages the rail the
+            // same way, then volt_get reads it back through the PMU.
         }
     }
     let Some(params) = volt_params(guard, &rom.as_slice()[..read_bytes]) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PARAMS_FAILED, read_bytes as u32) };
         return;
     };
-    let Some(mut probe) = on_heap::<Transport>() else {
-        fail(Error::Memory);
-        return;
-    };
-    probe.get().set_pascal_command_heads();
-    if let Err(error) = secure_boot::firmware::volt_load(
-        guard,
-        layout.surface(),
-        probe.get(),
-        &params,
-    ) {
+    if let Err(error) = secure_boot::firmware::volt_load(guard, layout.surface(), transport, &params)
+    {
         fail(error);
         return;
     }
-    if let Err(error) = secure_boot::firmware::volt_get(guard, layout.surface(), probe.get()) {
+    if let Err(error) = secure_boot::firmware::volt_get(guard, layout.surface(), transport) {
         fail(error);
     }
 }
