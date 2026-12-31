@@ -603,14 +603,14 @@ mod tests {
         }
         // Words a previous settle left, in the VBIOS shape, are taken over:
         // the signed start keeps the NDIV it found.
-        for word in [
-            0x0020_050c, // left at NDIV 80
-            0x0020_024c, // left after one step
-            0x0020_0c2c, // left well above boot
-            0xf002_0400, // the firmware's own shape of the first request
+        for (request, word) in [
+            (CLOCKS[0].request, 0x0020_050c), // left at NDIV 80
+            (CLOCKS[0].request, 0x0020_024c), // left after one step
+            (CLOCKS[0].request, 0xf002_0400), // the firmware's own shape
+            (CLOCKS[3].request, 0x0020_0c2c), // SYS left well above boot
         ] {
             let mut card = Card::new();
-            card.words.insert(CLOCKS[0].request, word);
+            card.words.insert(request, word);
             assert!(OpenLoop::find(&mut card, 80).is_ok(), "{word:#010x}");
         }
     }
