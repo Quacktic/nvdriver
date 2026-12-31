@@ -4196,12 +4196,15 @@ fn start_signed_slot(
     let main = started.ctx_size;
     // GP100 open-loop core clock (stock divergence SD-5140): the VBIOS leaves GP100
     // at 405 MHz and the signed GR start does not move it. Raise the four NAFLL
-    // requests to 1012.5 MHz at boot voltage once, here; `settle` falls back to
-    // the VBIOS clocks when hot. No periodic tick exists on this path, so the
-    // clocks stay at the settled value until the engine is retired or reset.
-    // This is the only settle, so a transient read failure (sensor still in
-    // transition right after the signed start) must not leave the card at boot
-    // clock: retry the find and the settle, and note the outcome for dmesg.
+    // requests once, here, to NDIV 92 (1328 MHz) when the rail reads raised
+    // (950 mV via `p100_vid_code`), else NDIV 85 (1075.8 MHz, the highest clock
+    // at boot voltage); `settle` falls back to the VBIOS clocks when hot. No
+    // periodic tick exists on this path, so the requests stay at the settled
+    // value until the engine is retired or reset. The note reports the request
+    // written, not a clock lock: host `SW_FREQ_REQ` writes do not move the PLL
+    // (SD-5140 second correction), so the note must not be read as proof of
+    // speed. Retry the find and the settle against transient read failures
+    // (sensor still in transition right after the signed start).
     {
         let boot0 = nv_rs_core::gpu::registers::RegisterIo::read32(guard, 0).unwrap_or(0);
         if boot0 >> 20 == 0x130 {
