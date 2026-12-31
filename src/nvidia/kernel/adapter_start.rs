@@ -4199,30 +4199,54 @@ fn start_signed_slot(
     // requests to 1012.5 MHz at boot voltage once, here; `settle` falls back to
     // the VBIOS clocks when hot. No periodic tick exists on this path, so the
     // clocks stay at the settled value until the engine is retired or reset.
+    // This is the only settle, so a transient read failure (sensor still in
+    // transition right after the signed start) must not leave the card at boot
+    // clock: retry the find and the settle, and note the outcome for dmesg.
     {
         let boot0 = nv_rs_core::gpu::registers::RegisterIo::read32(guard, 0).unwrap_or(0);
         if boot0 >> 20 == 0x130 {
-            let temp_c = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(boot0)
-                .and_then(|sensor| {
-                    let reg = nv_rs_core::gpu::thermal_power::temperature_register(Some(sensor));
-                    nv_rs_core::gpu::registers::RegisterIo::read32(guard, reg).ok().and_then(|raw| {
-                        nv_rs_core::gpu::thermal_power::die_temperature_celsius(Some(sensor), |_| raw)
-                    })
-                });
             // The VID raise (if any) already ran inside the signed start. Only
             // ask above the boot-voltage cap when the rail reads raised.
-            let raised = crate::gp100_signed_gr::voltage_raised(guard);
+            let raised = crate::gp100_signed_gr::voltage_raised(&mut *guard);
             let wanted = if raised {
                 nv_rs_core::gpu::gp100_open_loop::MAX_NDIV_RAISED
             } else {
                 nv_rs_core::gpu::gp100_open_loop::MAX_NDIV
             };
-            if let Ok(mut clock) = nv_rs_core::gpu::gp100_open_loop::OpenLoop::find(guard, wanted) {
-                let _ = clock.settle(guard, temp_c, |_, us| {
-                    // SAFETY: busy-wait only; no shared state.
-                    unsafe { nv_rs_os_busy_us(us) }
-                });
+            let mut found = None;
+            for _ in 0..3 {
+                if let Ok(clock) = nv_rs_core::gpu::gp100_open_loop::OpenLoop::find(&mut *guard, wanted) {
+                    found = Some(clock);
+                    break;
+                }
+                busy_delay(&mut *guard, 1000);
             }
+            let mut final_ndiv: u32 = 0xff;
+            let mut flags: u32 = if raised { 0x20 } else { 0 };
+            let mut temp_code: u32 = 0xff;
+            let mut succeeded = 0xffu32;
+            if let Some(mut clock) = found {
+                for attempt in 0..3 {
+                    let temp_c = gp100_temperature_c(&mut *guard, boot0);
+                    temp_code = temp_c.map_or(0xff, |c| (c + 40).clamp(0, 255) as u32);
+                    match clock.settle(&mut *guard, temp_c, busy_delay) {
+                        Ok(()) => {
+                            final_ndiv = u32::from(clock.ndiv());
+                            succeeded = attempt;
+                            break;
+                        }
+                        Err(_) => {
+                            flags |= 0x80;
+                            busy_delay(&mut *guard, 1000);
+                        }
+                    }
+                }
+            } else {
+                flags |= 0x40;
+            }
+            let note = (final_ndiv << 24) | (u32::from(wanted) << 16) | (temp_code << 8) | flags | succeeded;
+            // SAFETY: the guard's token names this adapter.
+            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_039d, note) };
         }
     }
     // SAFETY: `raw` is the same live allocation, uninitialized since `raw.read`.
@@ -4230,6 +4254,25 @@ fn start_signed_slot(
     // SAFETY: `raw` came from `Heap::into_raw` and holds a `SignedState` again.
     *signed = unsafe { crate::ga10x_gsp::Heap::from_raw(raw) };
     Ok(main)
+}
+
+/// The delay `OpenLoop::settle` waits after each clock move.
+/// SAFETY: busy-wait only; no shared state.
+fn busy_delay(_guard: &mut LockedGpuRegisters, us: u32) {
+    // SAFETY: busy-wait only; no shared state.
+    unsafe { nv_rs_os_busy_us(us) }
+}
+
+/// Reads the GP100 die temperature in Celsius, or `None` when the sensor or
+/// its register cannot be read. A one-shot caller may retry: the sensor can
+/// still be in transition right after the signed start.
+fn gp100_temperature_c(guard: &mut LockedGpuRegisters, boot0: u32) -> Option<i32> {
+    nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(boot0).and_then(|sensor| {
+        let reg = nv_rs_core::gpu::thermal_power::temperature_register(Some(sensor));
+        nv_rs_core::gpu::registers::RegisterIo::read32(guard, reg).ok().and_then(|raw| {
+            nv_rs_core::gpu::thermal_power::die_temperature_celsius(Some(sensor), |_| raw)
+        })
+    })
 }
 
 /// Takes the running engine out of its slot and releases it.
