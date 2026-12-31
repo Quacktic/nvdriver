@@ -4194,6 +4194,32 @@ fn start_signed_slot(
         }
     };
     let main = started.ctx_size;
+    // GP100 open-loop core clock (stock divergence SD-5140): the VBIOS leaves GP100
+    // at 405 MHz and the signed GR start does not move it. Raise the four NAFLL
+    // requests to 1012.5 MHz at boot voltage once, here; `settle` falls back to
+    // the VBIOS clocks when hot. No periodic tick exists on this path, so the
+    // clocks stay at the settled value until the engine is retired or reset.
+    {
+        let boot0 = nv_rs_core::gpu::registers::RegisterIo::read32(guard, 0).unwrap_or(0);
+        if boot0 >> 20 == 0x130 {
+            let temp_c = nv_rs_core::gpu::thermal_power::DieSensor::for_pmc_boot0(boot0)
+                .and_then(|sensor| {
+                    let reg = nv_rs_core::gpu::thermal_power::temperature_register(Some(sensor));
+                    nv_rs_core::gpu::registers::RegisterIo::read32(guard, reg).ok().and_then(|raw| {
+                        nv_rs_core::gpu::thermal_power::die_temperature_celsius(Some(sensor), |_| raw)
+                    })
+                });
+            if let Ok(mut clock) = nv_rs_core::gpu::gp100_open_loop::OpenLoop::find(
+                guard,
+                nv_rs_core::gpu::gp100_open_loop::MAX_NDIV,
+            ) {
+                let _ = clock.settle(guard, temp_c, |_, us| {
+                    // SAFETY: busy-wait only; no shared state.
+                    unsafe { nv_rs_os_busy_us(us) }
+                });
+            }
+        }
+    }
     // SAFETY: `raw` is the same live allocation, uninitialized since `raw.read`.
     unsafe { raw.write(SignedState::Running(started)) };
     // SAFETY: `raw` came from `Heap::into_raw` and holds a `SignedState` again.

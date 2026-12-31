@@ -6034,3 +6034,13 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a kernel client on Tesla P4 gets `NOT_SUPPORTED` when registering a `FLAG_NONSTALL_INTR` callback or an unrouted engine index.
 - **Code:** `src/nvidia/src/rmapi/event.rs` (`Source::SubdeviceOsNonstall`, `Table::construct`), `src/nvidia/src/rmapi/gpu.rs` (`event`).
 - **Status:** open.
+
+### SD-5140: GP100 core clock is settled once at signed-GR start, not governed
+
+- **Stock**: 580.178.04's PMU governor moves GP100 GPC NDIV with activity, temperature and power, up to 1328 MHz at higher voltages.
+- **nvdriver**: At signed-GR start (`start_signed_slot`), the four `SW_FREQ_REQ` loops are raised once by `gp100_open_loop::OpenLoop::find`/`settle` to NDIV 80 (1012.5 MHz) at boot voltage, or left at the firmware boot words when hot. There is no periodic tick on the signed-GR path, so the clocks stay at the settled value until the engine is retired or the GPU is reset; no voltage ladder is used.
+- **Why**: The GP100 signed path has no runtime tick loop, and the PMU governor/V-F ladder is not implemented. A one-shot open-loop settle at boot voltage is safe (no voltage change) and recovers most of the 405 MHz boot-clock penalty.
+- **Stock's likely reason**: Closed-loop PMU control is needed for thermal/power safety at higher voltages.
+- **Suspect it when**: A P100 workload runs at a fixed 1012.5 MHz regardless of load or temperature, decode throughput stays ~60% of stock, or clocks do not fall back on idle.
+- **Code**: `src/nvidia/kernel/adapter_start.rs` (`start_signed_slot`, comment `stock divergence SD-5140`), `src/nvidia/src/gpu/gp100_open_loop.rs` (`find` accepts NDIV within one step of the VBIOS word: the signed firmware programs its own non-NDIV bits and rounds one share up).
+- **Status**: Open.

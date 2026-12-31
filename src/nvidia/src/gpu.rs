@@ -100,6 +100,7 @@ pub mod gp100_board_ids;
 pub mod gp100_clock_domains;
 pub mod gp100_clock_plan;
 pub mod gp100_clock_tables;
+pub mod gp100_open_loop;
 pub mod gp100_cold_devinit;
 pub mod gp100_cold_devinit_pio;
 pub mod gp100_cold_fb;
