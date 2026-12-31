@@ -528,7 +528,7 @@ mod tests {
         for wanted in [86, 105, u16::MAX] {
             let mut clocks = OpenLoop::find(&mut card, wanted).unwrap();
             clocks.settle(&mut card, Some(40), nap).unwrap();
-            assert_eq!(clocks.ndiv(), MAX_NDIV_RAISED);
+            assert_eq!(clocks.ndiv(), wanted.min(MAX_NDIV_RAISED));
             clocks.stop(&mut card, nap).unwrap();
         }
         // Nor one below the VBIOS's.
