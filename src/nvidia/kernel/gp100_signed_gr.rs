@@ -1012,7 +1012,7 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
         guard,
         layout.surface(),
         probe.get(),
-        params,
+        &params,
     ) {
         fail(error);
         return;

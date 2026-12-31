@@ -412,7 +412,7 @@ pub fn volt_load<H: Host>(
     host: &mut H,
     surface: u64,
     transport: &mut Transport,
-    params: VoltLoadParams,
+    params: &VoltLoadParams,
 ) -> Result<(), Error> {
     let bounds = (
         params.bounds.0.max(pmu_volt::MIN_SAFE_VOLT_UV),
