@@ -940,7 +940,7 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
     for offset in (0..0x20000).step_by(4) {
         match guard.read(gp100_inforom::PROM_BASE as u32 + offset as u32) {
             Ok(word) => {
-                idx::set::u32(rom.as_mut_slice(), offset, word);
+                idx::put_u32(rom.as_mut_slice(), offset, word);
                 read_bytes = offset + 4;
             }
             Err(_) => break,
