@@ -4219,10 +4219,17 @@ fn start_signed_slot(
                 nv_rs_core::gpu::gp100_open_loop::MAX_NDIV
             };
             if let Ok(mut clock) = nv_rs_core::gpu::gp100_open_loop::OpenLoop::find(guard, wanted) {
-                let _ = clock.settle(guard, temp_c, |_, us| {
+                let result = clock.settle(guard, temp_c, |_, us| {
                     // SAFETY: busy-wait only; no shared state.
                     unsafe { nv_rs_os_busy_us(us) }
                 });
+                unsafe {
+                    nv_rs_bringup_note(
+                        guard.pci_token(),
+                        0x4c47_039b,
+                        u32::from(clock.ndiv()) | u32::from(result.is_ok()) << 16,
+                    )
+                };
             }
         }
     }
