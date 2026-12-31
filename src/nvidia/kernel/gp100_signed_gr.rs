@@ -934,13 +934,13 @@ pub(super) fn start(
 /// device's `base + code * scale`. Read-only.
 fn vid_decode(
     guard: &LockedGpuRegisters,
-    rom: &nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom<'_>,
+    gpio: &nv_rs_core::gpu::gp100_voltage::GpioVoltage,
     tables: &nv_rs_core::gpu::gp100_voltage::VoltageTables,
 ) -> Option<(u8, i64)> {
     let device = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
     let mut code = 0u8;
-    for n in 0..rom.gpio.vid_lines() as usize {
-        let register = rom.gpio.vid_register(n)?;
+    for n in 0..gpio.vid_lines() as usize {
+        let register = gpio.vid_register(n)?;
         let word = guard.read(register).ok()?;
         let level = ((word >> 12) & 1) ^ ((word >> 15) & 1);
         code |= (level as u8) << n;
@@ -1059,7 +1059,8 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
                 .is_some_and(|device| {
                     device.kind == nv_rs_core::gpu::gp100_voltage::DEVICE_TYPE_1
                 })
-            && let Some((code, uv)) = vid_decode(guard, &parsed, &tables)
+            && let Ok(gpio) = nv_rs_core::gpu::gp100_voltage::gpio_voltage(&parsed)
+            && let Some((code, uv)) = vid_decode(guard, &gpio, &tables)
         {
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_VOLT_VID_CODE, code as u32);
