@@ -933,7 +933,7 @@ pub(super) fn start(
 /// logical level, inverted when OUT_NEG is set) and converts it with the
 /// device's `base + code * scale`. Read-only.
 fn vid_decode(
-    guard: &LockedGpuRegisters,
+    guard: &mut LockedGpuRegisters,
     gpio: &nv_rs_core::gpu::gp100_voltage::GpioVoltage,
     tables: &nv_rs_core::gpu::gp100_voltage::VoltageTables,
 ) -> Option<(u8, i64)> {
