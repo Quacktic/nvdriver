@@ -20,6 +20,11 @@ use nv_rs_abi::NvStatus;
 /// the voltage these cards boot with. The five multipliers below that are the margin for a card that
 /// needs more.
 pub const MAX_NDIV: u16 = 85;
+/// 1328 MHz, the stock driver's sustained core clock. Only for a rail raised
+/// above boot voltage by the host (`p100_vid_code`): asking for more than
+/// [`MAX_NDIV`] clamps here instead of there, and the caller owns the
+/// voltage check that makes it safe.
+pub const MAX_NDIV_RAISED: u16 = 92;
 /// At this temperature of the chip the clocks go back to those of the VBIOS.
 pub const HOT_C: i32 = 80;
 /// At this one they rise again.
@@ -135,7 +140,8 @@ fn restore<I: RegisterIo>(
 
 impl OpenLoop {
     /// Reads what the VBIOS left and refuses any other word. Writes nothing. `wanted` is limited to
-    /// [`MAX_NDIV`].
+    /// [`MAX_NDIV`], or to [`MAX_NDIV_RAISED`] when it asks above that cap: the caller has
+    /// raised the rail and owns proving it.
     pub fn find<I: RegisterIo>(io: &mut I, wanted: u16) -> Result<Self, Error> {
         let chip = io.read32(BOOT_0)?;
         if chip >> 20 != GP100 {
@@ -159,7 +165,13 @@ impl OpenLoop {
             boot,
             now,
             target: now,
-            wanted: wanted.min(MAX_NDIV).max(now),
+            wanted: wanted
+                .min(if wanted > MAX_NDIV {
+                    MAX_NDIV_RAISED
+                } else {
+                    MAX_NDIV
+                })
+                .max(now),
             restoring: None,
             hot: false,
         })
@@ -516,7 +528,7 @@ mod tests {
         for wanted in [86, 105, u16::MAX] {
             let mut clocks = OpenLoop::find(&mut card, wanted).unwrap();
             clocks.settle(&mut card, Some(40), nap).unwrap();
-            assert_eq!(clocks.ndiv(), MAX_NDIV);
+            assert_eq!(clocks.ndiv(), MAX_NDIV_RAISED);
             clocks.stop(&mut card, nap).unwrap();
         }
         // Nor one below the VBIOS's.

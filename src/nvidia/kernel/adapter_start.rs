@@ -4209,10 +4209,14 @@ fn start_signed_slot(
                         nv_rs_core::gpu::thermal_power::die_temperature_celsius(Some(sensor), |_| raw)
                     })
                 });
-            if let Ok(mut clock) = nv_rs_core::gpu::gp100_open_loop::OpenLoop::find(
-                guard,
-                nv_rs_core::gpu::gp100_open_loop::MAX_NDIV,
-            ) {
+            // The VID raise (if any) already ran inside the signed start. Only
+            // ask above the boot-voltage cap when the rail reads raised.
+            let wanted = if crate::gp100_signed_gr::voltage_raised(guard) {
+                nv_rs_core::gpu::gp100_open_loop::MAX_NDIV_RAISED
+            } else {
+                nv_rs_core::gpu::gp100_open_loop::MAX_NDIV
+            };
+            if let Ok(mut clock) = nv_rs_core::gpu::gp100_open_loop::OpenLoop::find(guard, wanted) {
                 let _ = clock.settle(guard, temp_c, |_, us| {
                     // SAFETY: busy-wait only; no shared state.
                     unsafe { nv_rs_os_busy_us(us) }

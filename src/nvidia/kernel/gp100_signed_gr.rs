@@ -1084,18 +1084,10 @@ fn volt_params(
     })
 }
 
-/// Diagnostic (`p100_volt_probe`): initialize the PMU's VOLT unit from this card's
-/// own VBIOS and read the LOGIC rail voltage. Every failure is noted and the
-/// engine still starts; nothing here moves a clock or a voltage.
-#[inline(never)]
-fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
-    let pci = guard.pci_token();
-    let fail = |error: Error| unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PROBE_FAILED, error.errno() as u32) };
-    // The ROM image, read word by word through the PROM window.
-    let Some(mut rom) = HeapBuf::alloc(0x20000) else {
-        fail(Error::Memory);
-        return;
-    };
+/// The ROM image, read word by word through the PROM window, with the number
+/// of bytes read. `None` on allocation failure.
+fn read_rom(guard: &mut LockedGpuRegisters) -> Option<(HeapBuf, usize)> {
+    let mut rom = HeapBuf::alloc(0x20000)?;
     let mut read_bytes = 0usize;
     for offset in (0..0x20000).step_by(4) {
         match guard.read(gp100_inforom::PROM_BASE as u32 + offset as u32) {
@@ -1106,6 +1098,44 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
             Err(_) => break,
         }
     }
+    Some((rom, read_bytes))
+}
+
+/// Whether the LOGIC rail reads at or above 950 mV, i.e. the host raised it
+/// via DCB GPIO lines after the signed start. `false` on any parse or read
+/// problem, so the caller keeps the boot-voltage clock cap.
+pub fn voltage_raised(guard: &mut LockedGpuRegisters) -> bool {
+    let Some((rom, read_bytes)) = read_rom(guard) else {
+        return false;
+    };
+    if read_bytes < 0x10000 {
+        return false;
+    }
+    let Ok(parsed) = nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(&rom.as_slice()[..read_bytes])
+    else {
+        return false;
+    };
+    let mut tables = nv_rs_core::gpu::gp100_voltage::VoltageTables::default();
+    if nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom_into(&parsed, &mut tables).is_err() {
+        return false;
+    }
+    let Ok(gpio) = nv_rs_core::gpu::gp100_voltage::gpio_voltage(&parsed) else {
+        return false;
+    };
+    vid_decode(guard, &gpio, &tables).is_some_and(|(_, uv)| uv >= 950_000)
+}
+
+/// Diagnostic only: after a signed start, read the GP100 LOGIC rail through
+/// the PMU firmware and log it. Any failure is noted and the engine still
+/// starts; nothing here moves a clock or a voltage.
+#[inline(never)]
+fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
+    let pci = guard.pci_token();
+    let fail = |error: Error| unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PROBE_FAILED, error.errno() as u32) };
+    let Some((rom, read_bytes)) = read_rom(guard) else {
+        fail(Error::Memory);
+        return;
+    };
     if read_bytes < 0x10000 {
         fail(Error::Memory);
         return;
