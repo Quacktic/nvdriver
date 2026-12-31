@@ -4211,7 +4211,9 @@ fn start_signed_slot(
                 });
             // The VID raise (if any) already ran inside the signed start. Only
             // ask above the boot-voltage cap when the rail reads raised.
-            let wanted = if crate::gp100_signed_gr::voltage_raised(guard) {
+            let raised = crate::gp100_signed_gr::voltage_raised(guard);
+            unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_039a, raised as u32) };
+            let wanted = if raised {
                 nv_rs_core::gpu::gp100_open_loop::MAX_NDIV_RAISED
             } else {
                 nv_rs_core::gpu::gp100_open_loop::MAX_NDIV
