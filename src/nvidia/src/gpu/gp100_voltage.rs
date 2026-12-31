@@ -378,8 +378,8 @@ impl VoltageTables {
     /// Parses the tables into `out` (the kernel object must not call `memcpy`,
     /// so the large struct is written in place rather than returned by value).
     pub fn from_rom_into(rom: &Gp100Rom<'_>, out: &mut Self) -> Result<()> {
-        let devices = Self::devices(rom)?;
-        let device_count = devices.iter().flatten().count() as u8;
+        Self::devices_into(rom, &mut out.devices)?;
+        out.device_count = out.devices.iter().flatten().count() as u8;
 
         let data = rom.perf_table(Table::VoltRail, RAIL_POINTER)?;
         let (header, body, _) = table_v10(Table::VoltRail, data, 5, &[RAIL_BYTES as u8], 2)?;
@@ -387,17 +387,12 @@ impl VoltageTables {
         if header[4] != DOMAIN_HAL_SPLIT_RAIL || body.len() != 2 * RAIL_BYTES {
             return Err(Error::Header(Table::VoltRail));
         }
-        let mut rails = [VoltageRail {
-            index: 0,
-            boot_uv: 0,
-            vfe_equations: [0; 6],
-            power_equation: 0,
-        }; 2];
+        out.rails = [VoltageRail::default(); 2];
         for (index, (record, rail)) in body
             .as_chunks::<RAIL_BYTES>()
             .0
             .iter()
-            .zip(&mut rails)
+            .zip(&mut out.rails)
             .enumerate()
         {
             let boot_uv = u32_at(record, 0);
@@ -422,7 +417,7 @@ impl VoltageTables {
         }
         // One device per domain, and each rail has its device.
         for domain in [DOMAIN_LOGIC, DOMAIN_SRAM] {
-            let mut matching = devices.iter().flatten().filter(|d| d.volt_domain == domain);
+            let mut matching = out.devices.iter().flatten().filter(|d| d.volt_domain == domain);
             if matching.next().is_none() || matching.next().is_some() {
                 return Err(Error::Reference(Table::VoltDevice, domain));
             }
@@ -441,21 +436,16 @@ impl VoltageTables {
         {
             return Err(Error::Record(Table::VoltPolicy, 0));
         }
-        *out = Self {
-            devices,
-            device_count,
-            rails,
-            domain_hal: DOMAIN_HAL_SPLIT_RAIL,
-            policy: VoltagePolicy {
-                kind: record[0],
-                master_domain: record[1],
-                slave_domain: record[2],
-                delta_min_equation: record[3],
-                delta_max_equation: record[4],
-                settle_time_intermediate_us: u16_at(record, 5),
-            },
-            perf_core_policy: header[4],
+        out.domain_hal = DOMAIN_HAL_SPLIT_RAIL;
+        out.policy = VoltagePolicy {
+            kind: record[0],
+            master_domain: record[1],
+            slave_domain: record[2],
+            delta_min_equation: record[3],
+            delta_max_equation: record[4],
+            settle_time_intermediate_us: u16_at(record, 5),
         };
+        out.perf_core_policy = header[4];
         Ok(())
     }
 
@@ -465,7 +455,10 @@ impl VoltageTables {
         Ok(out)
     }
 
-    fn devices(rom: &Gp100Rom<'_>) -> Result<[Option<VoltageDevice>; MAX_DEVICES]> {
+    fn devices_into(
+        rom: &Gp100Rom<'_>,
+        devices: &mut [Option<VoltageDevice>; MAX_DEVICES],
+    ) -> Result<()> {
         let data = rom.perf_table(Table::VoltDevice, DEVICE_POINTER)?;
         let (_, body, _) = table_v10(
             Table::VoltDevice,
@@ -474,11 +467,13 @@ impl VoltageTables {
             &[DEVICE_BYTES as u8],
             MAX_DEVICES as u8,
         )?;
-        let mut devices = [None; MAX_DEVICES];
+        for slot in devices.iter_mut() {
+            *slot = None;
+        }
         for (index, record) in body.as_chunks::<DEVICE_BYTES>().0.iter().enumerate() {
             devices[index] = device(index, record)?;
         }
-        Ok(devices)
+        Ok(())
     }
 
     pub fn devices_iter(&self) -> impl Iterator<Item = &VoltageDevice> {
