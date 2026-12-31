@@ -71,6 +71,7 @@ unsafe extern "C" {
 const NOTE_PREPARE_STEP: u32 = 0x4c47_0301;
 const NOTE_VOLT_PROBE_FAILED: u32 = 0x4c47_038b;
 const NOTE_VOLT_PARAMS_FAILED: u32 = 0x4c47_038e;
+const NOTE_VOLT_STAGE: u32 = 0x4c47_038f;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -932,19 +933,48 @@ fn volt_params(
     guard: &mut LockedGpuRegisters,
     rom_bytes: &[u8],
 ) -> Option<secure_boot::firmware::VoltLoadParams> {
-    let rom = nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(rom_bytes).ok()?;
+    let stage = |guard: &LockedGpuRegisters, at: u32| {
+        unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, at) };
+    };
+    let rom = match nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(rom_bytes) {
+        Ok(rom) => rom,
+        Err(_) => {
+            stage(guard, 1);
+            return None;
+        }
+    };
     let mut tables = nv_rs_core::gpu::gp100_voltage::VoltageTables::default();
-    nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom_into(&rom, &mut tables).ok()?;
-    let device = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
-    if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
+    if nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom_into(&rom, &mut tables).is_err() {
+        stage(guard, 2);
         return None;
     }
-    let (period_reg, duty_reg) = device.pwm_registers()?;
-    let period = guard.read(period_reg).ok()? & 0x0fff;
-    let duty = guard.read(duty_reg).ok()? & 0x0fff;
-    let boot_uv = device
+    let Some(device) = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)
+    else {
+        stage(guard, 3);
+        return None;
+    };
+    if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
+        stage(guard, 4);
+        return None;
+    }
+    let Some((period_reg, duty_reg)) = device.pwm_registers() else {
+        stage(guard, 5);
+        return None;
+    };
+    let (Ok(period_word), Ok(duty_word)) = (guard.read(period_reg), guard.read(duty_reg)) else {
+        stage(guard, 6);
+        return None;
+    };
+    let (period, duty) = (period_word & 0x0fff, duty_word & 0x0fff);
+    let Some(boot_uv) = device
         .pwm_uv(duty, period)
-        .filter(|uv| (500_000..=1_200_000).contains(uv))? as u32;
+        .filter(|uv| (500_000..=1_200_000).contains(uv))
+        .map(|uv| uv as u32)
+    else {
+        stage(guard, 7);
+        return None;
+    };
+    unsafe { nv_rs_bringup_note(guard.pci_token(), NOTE_VOLT_STAGE, boot_uv) };
     let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
     let vfe = &tables.rails()[0].vfe_equations;
     Some(secure_boot::firmware::VoltLoadParams {
