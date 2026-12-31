@@ -590,9 +590,6 @@ mod tests {
             (CLOCKS[0].request, 0x00f0_06a4), // the stock driver's word under load
             (CLOCKS[2].request, 0xbadf_1100),
             (CLOCKS[1].request, 0x0020_000c),
-            (CLOCKS[0].request, 0x0020_050c), // left at NDIV 80
-            (CLOCKS[0].request, 0x0020_024c), // left after one step, below the other three
-            (CLOCKS[3].request, 0x0020_0c2c), // left well above boot, beyond the firmware rounding window
         ] {
             let mut card = Card::new();
             card.words.insert(register, word);
@@ -603,6 +600,18 @@ mod tests {
             };
             assert_eq!(OpenLoop::find(&mut card, 80), Err(error));
             assert!(card.writes.is_empty());
+        }
+        // Words a previous settle left, in the VBIOS shape, are taken over:
+        // the signed start keeps the NDIV it found.
+        for word in [
+            0x0020_050c, // left at NDIV 80
+            0x0020_024c, // left after one step
+            0x0020_0c2c, // left well above boot
+            0xf002_0400, // the firmware's own shape of the first request
+        ] {
+            let mut card = Card::new();
+            card.words.insert(CLOCKS[0].request, word);
+            assert!(OpenLoop::find(&mut card, 80).is_ok(), "{word:#010x}");
         }
     }
 
