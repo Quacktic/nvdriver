@@ -168,7 +168,8 @@ impl Host for LockedGpuRegisters {
         publish_voltage_change(self.pci_token());
     }
     fn vid_lines_host_driven(&self) -> bool {
-        unsafe { nv_rs_p100_vid_code() } != 0
+        // SAFETY: a module-parameter getter without arguments that could be invalid.
+        unsafe { return nv_rs_p100_vid_code() != 0; }
     }
 }
 
