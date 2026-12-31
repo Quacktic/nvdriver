@@ -70,6 +70,7 @@ unsafe extern "C" {
 /// What failed before the signed start wrote a register, a [`Prepare`] value, then the errno.
 const NOTE_PREPARE_STEP: u32 = 0x4c47_0301;
 const NOTE_VOLT_PROBE_FAILED: u32 = 0x4c47_038b;
+const NOTE_VOLT_PARAMS_FAILED: u32 = 0x4c47_038e;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -992,7 +993,7 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
         return;
     }
     let Some(params) = volt_params(guard, &rom.as_slice()[..read_bytes]) else {
-        fail(Error::Memory);
+        unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PARAMS_FAILED, read_bytes as u32) };
         return;
     };
     let Some(mut probe) = on_heap::<Transport>() else {
