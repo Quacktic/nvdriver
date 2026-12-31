@@ -924,6 +924,46 @@ pub(super) fn start(
     })
 }
 
+/// Builds the `volt_load` inputs from the card's ROM: the LOGIC rail's PSV device
+/// and first rail. `None` on any parse, domain, or PWM-register problem.
+fn volt_params(
+    guard: &mut LockedGpuRegisters,
+    rom_bytes: &[u8],
+) -> Option<secure_boot::firmware::VoltLoadParams> {
+    let rom = nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(rom_bytes).ok()?;
+    let tables = nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom(&rom).ok()?;
+    let device = *tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
+    if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
+        return None;
+    }
+    let (period_reg, duty_reg) = device.pwm_registers()?;
+    let period = guard.read(period_reg).ok()? & 0x0fff;
+    let duty = guard.read(duty_reg).ok()? & 0x0fff;
+    let boot_uv = device
+        .pwm_uv(duty, period)
+        .filter(|uv| (500_000..=1_200_000).contains(uv))? as u32;
+    let rail = tables.rails()[0];
+    let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
+    let vfe = rail.vfe_equations;
+    Some(secure_boot::firmware::VoltLoadParams {
+        raw_period: period,
+        boot_uv,
+        base_uv: device.base_uv as i32,
+        scale_uv: device.scale_uv,
+        bounds: (device.min_uv, device.max_uv),
+        equations: nv_rs_core::gpu::pmu_volt::VoltRailEquations {
+            reliability: map_eq(vfe[0]),
+            alt_reliability: map_eq(vfe[1]),
+            over_voltage: map_eq(vfe[2]),
+            minimum: map_eq(vfe[4]),
+            margin: map_eq(vfe[5]),
+            leakage: 0,
+            dynamic: 0xff,
+        },
+        domain_hal: tables.domain_hal,
+    })
+}
+
 /// Diagnostic (`p100_volt_probe`): initialize the PMU's VOLT unit from this card's
 /// own VBIOS and read the LOGIC rail voltage. Every failure is noted and the
 /// engine still starts; nothing here moves a clock or a voltage.
@@ -950,58 +990,9 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
         fail(Error::Memory);
         return;
     }
-    let tables = match nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(&rom.as_slice()[..read_bytes])
-        .map_err(|_| Error::Memory)
-        .and_then(|rom| nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom(&rom).map_err(|_| Error::Memory))
-    {
-        Ok(tables) => tables,
-        Err(error) => {
-            fail(error);
-            return;
-        }
-    };
-    let Some(device) = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC) else {
+    let Some(params) = volt_params(guard, &rom.as_slice()[..read_bytes]) else {
         fail(Error::Memory);
         return;
-    };
-    if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
-        fail(Error::Memory);
-        return;
-    }
-    let Some((period_reg, duty_reg)) = device.pwm_registers() else {
-        fail(Error::Memory);
-        return;
-    };
-    let (Ok(period_word), Ok(duty_word)) = (guard.read(period_reg), guard.read(duty_reg)) else {
-        fail(Error::Memory);
-        return;
-    };
-    let (period, duty) = (period_word & 0x0fff, duty_word & 0x0fff);
-    let Some(boot_uv) = device
-        .pwm_uv(duty, period)
-        .and_then(|uv| (500_000..=1_200_000).contains(&uv).then_some(uv as u32))
-    else {
-        fail(Error::Memory);
-        return;
-    };
-    let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
-    let vfe = tables.rails()[0].vfe_equations;
-    let params = secure_boot::firmware::VoltLoadParams {
-        raw_period: period,
-        boot_uv,
-        base_uv: device.base_uv as i32,
-        scale_uv: device.scale_uv,
-        bounds: (device.min_uv, device.max_uv),
-        equations: nv_rs_core::gpu::pmu_volt::VoltRailEquations {
-            reliability: map_eq(vfe[0]),
-            alt_reliability: map_eq(vfe[1]),
-            over_voltage: map_eq(vfe[2]),
-            minimum: map_eq(vfe[4]),
-            margin: map_eq(vfe[5]),
-            leakage: 0,
-            dynamic: 0xff,
-        },
-        domain_hal: tables.domain_hal,
     };
     let Some(mut probe) = on_heap::<Transport>() else {
         fail(Error::Memory);
