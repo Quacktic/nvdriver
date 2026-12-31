@@ -1079,12 +1079,21 @@ fn volt_params(
                 .read(nv_rs_core::gpu::gp100_voltage::VID_PWM_PERIOD_BASE)
                 .map(|word| word & 0x0fff)
                 .unwrap_or(0);
+            // Template 0x900 is indexed by GPIO *line* (sub-entries set
+            // `1 << line` for line <= 9), not by VID function as
+            // `gpio.vid_mask` is. Lines 0,1,2,6,7 -> 0xc7.
+            let line_mask = gpio
+                .vids
+                .iter()
+                .filter_map(|vid| vid.as_ref())
+                .filter(|vid| vid.line < 10)
+                .fold(0u8, |mask, vid| mask | (1u8 << vid.line));
             let max_code = ((i64::from(device.base_uv) - i64::from(device.min_uv))
                 / (-i64::from(device.scale_uv)))
             .clamp(0, 127);
             let code = ((i64::from(device.base_uv) - uv) / (-i64::from(device.scale_uv))).clamp(0, max_code);
             let boot_uv = (i64::from(device.base_uv) + code * i64::from(device.scale_uv)) as u32;
-            (period, boot_uv, Some((gpio.vid_mask, pin)))
+            (period, boot_uv, Some((line_mask, pin)))
         }
         // PWM rail: read the live period/duty registers.
         nv_rs_core::gpu::gp100_voltage::DEVICE_PSV => {
@@ -1160,12 +1169,24 @@ fn volt_params(
         }
     }
     let sram_dev = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_SRAM);
-    // Stock's kind-1 record build feeds super +0x08 from the u32 word
-    // 8 bytes past the 24-byte volt-device record (rbp - 0x18 << 6),
-    // i.e. the next entry's frequency word. Use the SRAM entry's
-    // frequency word the same way.
     let _ = raw_word7;
-    let super_08 = u32::from(device.settle_time_us) << 6;
+    // Stock's template 0x874/0x878 are `base + code * scale` by
+    // construction (compact-record bytes 7/11 are codes), so the
+    // super +0x0c/+0x10 bounds must sit on the voltage ladder: the
+    // raw perf-table min_uv (779,964) is not a reachable voltage.
+    // Round each bound to the nearest code.
+    let ladder = |uv: u32| -> u32 {
+        let den = -i64::from(device.scale_uv);
+        if den <= 0 {
+            return uv;
+        }
+        let code = (i64::from(device.base_uv) - i64::from(uv) + den / 2) / den;
+        (i64::from(device.base_uv) + code * i64::from(device.scale_uv)) as u32
+    };
+    let bounds = (ladder(device.min_uv), ladder(device.max_uv));
+    // Super +0x08 = compact-record byte 13 << 6; byte 13 = 2 gives
+    // 128, the same switch delay the PWM entry uses.
+    let super_08 = 128;
     let sram = sram_dev.and_then(|sram| {
         sram.pwm_period().map(|raw_period| {
             secure_boot::firmware::SramDeviceParams {
@@ -1183,7 +1204,7 @@ fn volt_params(
         boot_uv,
         base_uv: device.base_uv as i32,
         scale_uv: device.scale_uv,
-        bounds: (device.min_uv, device.max_uv),
+        bounds,
         sram,
         super_08,
         equations: nv_rs_core::gpu::pmu_volt::VoltRailEquations {
