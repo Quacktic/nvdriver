@@ -926,6 +926,7 @@ pub(super) fn start(
 
 /// Builds the `volt_load` inputs from the card's ROM: the LOGIC rail's PSV device
 /// and first rail. `None` on any parse, domain, or PWM-register problem.
+#[inline(never)]
 fn volt_params(
     guard: &mut LockedGpuRegisters,
     rom_bytes: &[u8],
