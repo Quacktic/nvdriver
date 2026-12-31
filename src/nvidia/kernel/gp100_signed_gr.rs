@@ -74,6 +74,10 @@ const NOTE_VOLT_PARAMS_FAILED: u32 = 0x4c47_038e;
 const NOTE_VOLT_STAGE: u32 = 0x4c47_038f;
 const NOTE_VOLT_VID_CODE: u32 = 0x4c47_0390;
 const NOTE_VOLT_VID_UV: u32 = 0x4c47_0391;
+const NOTE_VOLT_DEV_MIN: u32 = 0x4c47_0393;
+const NOTE_VOLT_DEV_MAX: u32 = 0x4c47_0394;
+const NOTE_VOLT_DEV_BASE: u32 = 0x4c47_0395;
+const NOTE_VOLT_DEV_SCALE: u32 = 0x4c47_0396;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -1065,6 +1069,14 @@ fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
             unsafe {
                 nv_rs_bringup_note(pci, NOTE_VOLT_VID_CODE, code as u32);
                 nv_rs_bringup_note(pci, NOTE_VOLT_VID_UV, uv as u32);
+                if let Some(device) = tables
+                    .device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)
+                {
+                    nv_rs_bringup_note(pci, NOTE_VOLT_DEV_MIN, device.min_uv);
+                    nv_rs_bringup_note(pci, NOTE_VOLT_DEV_MAX, device.max_uv);
+                    nv_rs_bringup_note(pci, NOTE_VOLT_DEV_BASE, device.base_uv);
+                    nv_rs_bringup_note(pci, NOTE_VOLT_DEV_SCALE, device.scale_uv as u32);
+                }
             }
             return;
         }
