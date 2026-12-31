@@ -1228,10 +1228,10 @@ impl LockedGpuRegisters {
         // SAFETY: `self.registers.gpu` keeps `KernelGpu` alive; only immutable/atomic fields are read.
         let gpu = unsafe { self.registers.gpu.raw.as_ref() };
         let Some(id) = gpu.pci_identity else { return false };
+        // DSN is optional: these P100s expose no DSN capability, so
+        // `pci_get_dsn` returns 0. The slot key still distinguishes cards by
+        // BDF, so a zero DSN must not block the reservation.
         let dsn = gpu.read_pci_dsn();
-        if dsn == 0 {
-            return false;
-        }
         gpu.pci_dsn.store(dsn, Ordering::Release);
         reserve_gp100_baseline_slot(id, dsn, gpu.boot.boot0)
     }

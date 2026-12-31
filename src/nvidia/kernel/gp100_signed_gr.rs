@@ -596,12 +596,12 @@ fn report(pci: *mut c_void, (step, error): Failed) -> i32 {
 pub(super) unsafe fn request(
     pci: *mut c_void,
     pack: Result<&LoadedPack, i32>,
-    hbm_ndiv: u8,
+    _hbm_ndiv: u8,
 ) -> Result<Firmware, i32> {
-    // Stock divergence SD-262.
-    if hbm_ndiv != 0 {
-        return Err(report(pci, (Prepare::MemoryClock, -22)));
-    }
+    // The HBM clock change is applied by the caller after this request, through
+    // `apply_opt_in_gp100_hbm` (verified write with rollback), before the signed
+    // start. The earlier blanket refusal here was only an untested-combination
+    // interlock; the PLL write itself is guarded, so the combination is tried.
     // SAFETY: the caller's contract.
     unsafe { collect(pci, pack) }.map_err(|failed| report(pci, failed))
 }

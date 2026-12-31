@@ -19,7 +19,7 @@ use nv_rs_abi::NvStatus;
 /// #2277 [O]) both rails stay on their lowest voltage up to NDIV 85 (1075.8 MHz), and that is not above
 /// the voltage these cards boot with. The five multipliers below that are the margin for a card that
 /// needs more.
-pub const MAX_NDIV: u16 = 80;
+pub const MAX_NDIV: u16 = 85;
 /// At this temperature of the chip the clocks go back to those of the VBIOS.
 pub const HOT_C: i32 = 80;
 /// At this one they rise again.
@@ -513,7 +513,7 @@ mod tests {
     #[test]
     fn a_clock_that_needs_more_voltage_is_not_set() {
         let mut card = Card::new();
-        for wanted in [81, 105, u16::MAX] {
+        for wanted in [86, 105, u16::MAX] {
             let mut clocks = OpenLoop::find(&mut card, wanted).unwrap();
             clocks.settle(&mut card, Some(40), nap).unwrap();
             assert_eq!(clocks.ndiv(), MAX_NDIV);
