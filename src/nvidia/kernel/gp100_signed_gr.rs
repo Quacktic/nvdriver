@@ -972,7 +972,7 @@ fn vid_set(
     let original = vid_decode(guard, gpio, tables).map(|(code, _)| code);
     for n in 0..gpio.vid_lines() as usize {
         let register = gpio.vid_register(n).ok_or(Error::Memory)?;
-        let word = guard.read(register).map_err(|_| Error::Register(register))?;
+        let word = guard.read(register).map_err(|_| Error::Fault)?;
         let mut next = word | (1 << 13); // OE
         if (code >> n) & 1 != 0 {
             next |= 1 << 12; // OUT high for logical 1
@@ -981,7 +981,7 @@ fn vid_set(
         }
         guard
             .write(register, next)
-            .map_err(|_| Error::Register(register))?;
+            .map_err(|_| Error::Fault)?;
     }
     // SAFETY: a bounded busy wait without arguments that could be invalid.
     unsafe { nv_rs_os_busy_us(u32::from(device.settle_time_us).min(1_000)) };
@@ -1006,7 +1006,7 @@ fn vid_set(
         // SAFETY: a bounded busy wait without arguments that could be invalid.
         unsafe { nv_rs_os_busy_us(u32::from(device.settle_time_us).min(1_000)) };
     }
-    Err(Error::Register(0))
+    Err(Error::Fault)
 }
 
 /// Builds the VOLT_LOAD parameters from the card's ROM tables and the live
