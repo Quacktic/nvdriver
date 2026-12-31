@@ -159,7 +159,7 @@ impl OpenLoop {
             // `word` preserves every bit but NDIV on write, and the word found
             // here is the one `stop()` restores.
             let shape_ok = *word & !NDIV == VBIOS[index] & !NDIV
-                || (index == 0 && *word & !NDIV == 0x00f0_0004);
+                || *word & !NDIV == 0x00f0_0004;
             if !shape_ok || !(ndiv(VBIOS[index])..=MAX_NDIV_RAISED).contains(&ndiv(*word)) {
                 return Err(Error::Request(request, *word));
             }
