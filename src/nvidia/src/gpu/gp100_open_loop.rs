@@ -590,6 +590,7 @@ mod tests {
             (CLOCKS[0].request, 0x00f0_06a4), // the stock driver's word under load
             (CLOCKS[2].request, 0xbadf_1100),
             (CLOCKS[1].request, 0x0020_000c),
+            (CLOCKS[3].request, 0x0020_0c2c), // NDIV 194: beyond any settle
         ] {
             let mut card = Card::new();
             card.words.insert(register, word);
@@ -607,7 +608,7 @@ mod tests {
             (CLOCKS[0].request, 0x0020_050c), // left at NDIV 80
             (CLOCKS[0].request, 0x0020_024c), // left after one step
             (CLOCKS[0].request, 0xf002_0400), // the firmware's own shape
-            (CLOCKS[3].request, 0x0020_0c2c), // SYS left well above boot
+            (CLOCKS[3].request, 0x0020_052c), // SYS left at 90% of NDIV 92
         ] {
             let mut card = Card::new();
             card.words.insert(request, word);
