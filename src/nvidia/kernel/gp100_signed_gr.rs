@@ -907,18 +907,10 @@ pub(super) fn start(
         }
     }
     if started.is_ok() && unsafe { nv_rs_p100_volt_probe() } != 0 {
-        // Diagnostic only: read the LOGIC rail voltage through the running PMU
-        // firmware. A failure is noted and the engine still starts.
-        if let Some(mut probe) = on_heap::<Transport>() {
-            probe.get().set_pascal_command_heads();
-            if let Err(error) = secure_boot::firmware::volt_get(
-                guard,
-                layout.surface(),
-                probe.get(),
-            ) {
-                unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PROBE_FAILED, error.errno() as u32) };
-            }
-        }
+        // Diagnostic only: initialize the PMU's VOLT unit from this card's VBIOS
+        // and read the LOGIC rail voltage. A failure is noted and the engine
+        // still starts.
+        volt_probe(guard, layout);
     }
     let unload = images.unload;
     let sizes = started.map_err(|error| start_failed(guard, session.get(), unload, error))?;
@@ -930,6 +922,104 @@ pub(super) fn start(
         unload_image: buffers.unload,
         session,
     })
+}
+
+/// Diagnostic (`p100_volt_probe`): initialize the PMU's VOLT unit from this card's
+/// own VBIOS and read the LOGIC rail voltage. Every failure is noted and the
+/// engine still starts; nothing here moves a clock or a voltage.
+#[inline(never)]
+fn volt_probe(guard: &mut LockedGpuRegisters, layout: Layout) {
+    let pci = guard.pci_token();
+    let fail = |error: Error| unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PROBE_FAILED, error.errno() as u32) };
+    // The ROM image, read word by word through the PROM window.
+    let Some(mut rom) = HeapBuf::alloc(0x20000) else {
+        fail(Error::Memory);
+        return;
+    };
+    let mut read_bytes = 0usize;
+    for offset in (0..0x20000).step_by(4) {
+        match guard.read(gp100_inforom::PROM_BASE as u32 + offset as u32) {
+            Ok(word) => {
+                idx::set::u32(rom.as_mut_slice(), offset, word);
+                read_bytes = offset + 4;
+            }
+            Err(_) => break,
+        }
+    }
+    if read_bytes < 0x10000 {
+        fail(Error::Memory);
+        return;
+    }
+    let tables = match nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(&rom.as_slice()[..read_bytes])
+        .map_err(|_| Error::Memory)
+        .and_then(|rom| nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom(&rom).map_err(|_| Error::Memory))
+    {
+        Ok(tables) => tables,
+        Err(error) => {
+            fail(error);
+            return;
+        }
+    };
+    let Some(device) = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC) else {
+        fail(Error::Memory);
+        return;
+    };
+    if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
+        fail(Error::Memory);
+        return;
+    }
+    let Some((period_reg, duty_reg)) = device.pwm_registers() else {
+        fail(Error::Memory);
+        return;
+    };
+    let (Ok(period_word), Ok(duty_word)) = (guard.read(period_reg), guard.read(duty_reg)) else {
+        fail(Error::Memory);
+        return;
+    };
+    let (period, duty) = (period_word & 0x0fff, duty_word & 0x0fff);
+    let Some(boot_uv) = device
+        .pwm_uv(duty, period)
+        .and_then(|uv| (500_000..=1_200_000).contains(&uv).then_some(uv as u32))
+    else {
+        fail(Error::Memory);
+        return;
+    };
+    let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
+    let vfe = tables.rails()[0].vfe_equations;
+    let params = secure_boot::firmware::VoltLoadParams {
+        raw_period: period,
+        boot_uv,
+        base_uv: device.base_uv as i32,
+        scale_uv: device.scale_uv,
+        bounds: (device.min_uv, device.max_uv),
+        equations: nv_rs_core::gpu::pmu_volt::VoltRailEquations {
+            reliability: map_eq(vfe[0]),
+            alt_reliability: map_eq(vfe[1]),
+            over_voltage: map_eq(vfe[2]),
+            minimum: map_eq(vfe[4]),
+            margin: map_eq(vfe[5]),
+            leakage: 0,
+            dynamic: 0xff,
+        },
+        domain_hal: tables.domain_hal,
+    };
+    let Some(mut probe) = on_heap::<Transport>() else {
+        fail(Error::Memory);
+        return;
+    };
+    probe.get().set_pascal_command_heads();
+    if let Err(error) = secure_boot::firmware::volt_load(
+        guard,
+        layout.surface(),
+        probe.get(),
+        params,
+    ) {
+        fail(error);
+        return;
+    }
+    if let Err(error) = secure_boot::firmware::volt_get(guard, layout.surface(), probe.get()) {
+        fail(error);
+    }
 }
 
 /// Logs why the library's start failed. It has undone by then what it could.

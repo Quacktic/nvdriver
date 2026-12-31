@@ -344,6 +344,220 @@ pub fn volt_get<H: Host>(
     Ok(uv)
 }
 
+/// The VBIOS-derived inputs of [`volt_load`]: the LOGIC rail's PWM period and boot
+/// voltage, the device's VID scale and bounds, and the rail's VFE equations.
+#[derive(Clone, Copy, Debug)]
+pub struct VoltLoadParams {
+    pub raw_period: u32,
+    pub boot_uv: u32,
+    pub base_uv: i32,
+    pub scale_uv: i32,
+    pub bounds: (u32, u32),
+    pub equations: pmu_volt::VoltRailEquations,
+    pub domain_hal: u8,
+}
+
+fn stage_group<H: Host>(
+    host: &mut H,
+    surface: u64,
+    off: u32,
+    size: u32,
+    hdr: &[u8],
+    entries: &[&[u8]],
+) -> Result<(), Error> {
+    store_zeros(host, surface + u64::from(off), u64::from(size))?;
+    store_image(host, surface + u64::from(off), hdr)?;
+    let mut at = u64::from(off) + hdr.len() as u64;
+    for entry in entries {
+        store_image(host, surface + at, entry)?;
+        at += entry.len() as u64;
+    }
+    Ok(())
+}
+
+fn exec_boardobj<H: Host>(
+    host: &mut H,
+    surface: u64,
+    before: &Voltage,
+    transport: &mut Transport,
+    unit: u8,
+    class: u8,
+    scratch: usize,
+    step: u32,
+) -> Result<(), Error> {
+    let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);
+    let mut queues = Queues::new(host, surface, before);
+    let outcome = transport.execute_outcome(&mut queues, &mut rpc);
+    let value = match outcome.status {
+        Ok(status) => status.0,
+        Err(status) => 1 << 16 | status.0,
+    };
+    let finished = queues.finish(note::VOLT_LOAD_STEP, outcome.status);
+    host.note(note::VOLT_LOAD_STEP, (step << 16) | value);
+    finished?;
+    if transport.irregular_messages != 0 || transport.rejected_messages != 0 {
+        return Err(Error::PmuFirmware);
+    }
+    Ok(())
+}
+
+/// Uploads the THERM and VOLT board-object groups the PMU's VOLT unit needs and
+/// sends `VOLT_LOAD`, mirroring the order GV100 uses (`VFE -> PMGR -> VOLT` minus
+/// the power groups, which stay unloaded). No clock, voltage or fan register is
+/// written: the rail entry names the measured boot voltage, so a loaded VOLT unit
+/// still runs at boot voltage. Diagnostic only (`p100_volt_probe`); the caller
+/// verifies with [`volt_get`] afterwards.
+#[inline(never)]
+pub fn volt_load<H: Host>(
+    host: &mut H,
+    surface: u64,
+    transport: &mut Transport,
+    params: VoltLoadParams,
+) -> Result<(), Error> {
+    let bounds = (
+        params.bounds.0.max(pmu_volt::MIN_SAFE_VOLT_UV),
+        params.bounds.1.min(pmu_volt::MAX_SAFE_VOLT_UV),
+    );
+    if params.raw_period == 0 || bounds.0 >= bounds.1 {
+        return Err(Error::PmuFirmware);
+    }
+    let before = voltage::before(host)?;
+    let mut hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
+    pmu_volt::write_therm_device_grp_hdr(&mut hdr, 0x01);
+    let mut ent = [0u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES];
+    pmu_volt::write_therm_device_gpu_entry(&mut ent);
+    stage_group(
+        host,
+        surface,
+        pmu_volt::SS_OFF_THERM_DEVICE_SET,
+        pmu_volt::SS_SIZE_THERM_DEVICE_SET,
+        &hdr,
+        &[&ent],
+    )?;
+    exec_boardobj(
+        host,
+        surface,
+        &before,
+        transport,
+        pmu_volt::UNIT_THERM,
+        pmu_volt::CLASS_THERM_DEVICE,
+        pmu_volt::THERM_DEVICE_ENTRY_BYTES,
+        1,
+    )?;
+    let mut hdr = [0u8; pmu_volt::THERM_CHANNEL_HDR_BYTES];
+    pmu_volt::write_therm_channel_grp_hdr(&mut hdr, (1u32 << pmu_volt::THERM_CHANNEL_SLOTS) - 1);
+    let mut row = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
+    pmu_volt::write_therm_channel_device_entry(&mut row, 0);
+    let entries: [&[u8]; pmu_volt::THERM_CHANNEL_SLOTS] = core::array::from_fn(|_| &row[..]);
+    stage_group(
+        host,
+        surface,
+        pmu_volt::SS_OFF_THERM_CHANNEL_SET,
+        pmu_volt::SS_SIZE_THERM_CHANNEL_SET,
+        &hdr,
+        &entries,
+    )?;
+    exec_boardobj(
+        host,
+        surface,
+        &before,
+        transport,
+        pmu_volt::UNIT_THERM,
+        pmu_volt::CLASS_THERM_CHANNEL,
+        pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
+        2,
+    )?;
+    let mut hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
+    pmu_volt::write_volt_device_grp_hdr(&mut hdr, 0x01);
+    let mut ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
+    pmu_volt::write_volt_device_pwm_entry(
+        &mut ent,
+        params.raw_period,
+        params.base_uv,
+        params.scale_uv,
+        bounds,
+    );
+    stage_group(
+        host,
+        surface,
+        pmu_volt::SS_OFF_VOLT_DEVICE_SET,
+        pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
+        &hdr,
+        &[&ent],
+    )?;
+    exec_boardobj(
+        host,
+        surface,
+        &before,
+        transport,
+        pmu_volt::UNIT_VOLT,
+        pmu_volt::CLASS_VOLT_DEVICE,
+        pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
+        3,
+    )?;
+    let mut hdr = [0u8; pmu_volt::VOLT_RAIL_HDR_BYTES];
+    pmu_volt::write_volt_rail_grp_hdr(&mut hdr, 0x01, params.domain_hal);
+    let mut ent = [0u8; pmu_volt::VOLT_RAIL_ENTRY_BYTES];
+    pmu_volt::write_volt_rail_logic_entry(&mut ent, params.boot_uv, &params.equations);
+    stage_group(
+        host,
+        surface,
+        pmu_volt::SS_OFF_VOLT_RAIL_SET,
+        pmu_volt::SS_SIZE_VOLT_RAIL_SET,
+        &hdr,
+        &[&ent],
+    )?;
+    for step in 4..6 {
+        exec_boardobj(
+            host,
+            surface,
+            &before,
+            transport,
+            pmu_volt::UNIT_VOLT,
+            pmu_volt::CLASS_VOLT_RAIL,
+            pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+            step,
+        )?;
+    }
+    let mut hdr = [0u8; pmu_volt::VOLT_POLICY_HDR_BYTES];
+    pmu_volt::write_volt_policy_grp_hdr(&mut hdr, 0x01, 0x00);
+    let mut ent = [0u8; pmu_volt::VOLT_POLICY_ENTRY_BYTES];
+    pmu_volt::write_volt_policy_single_rail_entry(&mut ent, 0x00);
+    stage_group(
+        host,
+        surface,
+        pmu_volt::SS_OFF_VOLT_POLICY_SET,
+        pmu_volt::SS_SIZE_VOLT_POLICY_SET,
+        &hdr,
+        &[&ent],
+    )?;
+    exec_boardobj(
+        host,
+        surface,
+        &before,
+        transport,
+        pmu_volt::UNIT_VOLT,
+        pmu_volt::CLASS_VOLT_POLICY,
+        pmu_volt::VOLT_POLICY_ENTRY_BYTES,
+        6,
+    )?;
+    let mut rpc = pmu_volt::build_volt_load_rpc();
+    let mut queues = Queues::new(host, surface, &before);
+    let outcome = transport.execute_outcome(&mut queues, &mut rpc);
+    let value = match outcome.status {
+        Ok(status) => status.0,
+        Err(status) => 1 << 16 | status.0,
+    };
+    let finished = queues.finish(note::VOLT_LOAD_STEP, outcome.status);
+    host.note(note::VOLT_LOAD_STEP, (7 << 16) | value);
+    finished?;
+    if transport.irregular_messages != 0 || transport.rejected_messages != 0 {
+        return Err(Error::PmuFirmware);
+    }
+    host.note(note::VOLT_LOAD_OK, 1);
+    Ok(())
+}
+
 /// What the queue has seen: messages with a number or checksum out of order, refused ones, and the
 /// PMU's pending interrupts.
 fn note_queue<H: Host>(host: &mut H, transport: &Transport) {

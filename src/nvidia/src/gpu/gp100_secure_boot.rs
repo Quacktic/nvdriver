@@ -141,6 +141,10 @@ pub mod note {
     pub const VOLT_GET_UV: u32 = 0x4c47_0389;
     /// The status of the `p100_volt_probe` diagnostic's `VOLT_RAIL_GET_VOLTAGE` exchange.
     pub const VOLT_GET_STATUS: u32 = 0x4c47_038a;
+    /// A `volt_load` step (`step << 16 | status`) of the `p100_volt_probe` diagnostic.
+    pub const VOLT_LOAD_STEP: u32 = 0x4c47_038c;
+    /// `volt_load` completed and `VOLT_LOAD` was accepted.
+    pub const VOLT_LOAD_OK: u32 = 0x4c47_038d;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of
