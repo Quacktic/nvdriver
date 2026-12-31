@@ -322,8 +322,49 @@ pub struct VoltagePolicy {
     pub settle_time_intermediate_us: u16,
 }
 
+impl Default for VoltageDevice {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            kind: 0,
+            volt_domain: 0,
+            settle_time_us: 0,
+            frequency_hz: 0,
+            min_uv: 0,
+            max_uv: 0,
+            base_uv: 0,
+            steps: 0,
+            scale_uv: 0,
+        }
+    }
+}
+
+impl Default for VoltageRail {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            boot_uv: 0,
+            vfe_equations: [0; 6],
+            power_equation: 0,
+        }
+    }
+}
+
+impl Default for VoltagePolicy {
+    fn default() -> Self {
+        Self {
+            kind: 0,
+            master_domain: 0,
+            slave_domain: 0,
+            delta_min_equation: 0,
+            delta_max_equation: 0,
+            settle_time_intermediate_us: 0,
+        }
+    }
+}
+
 /// The P100 voltage device, rail and policy tables.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct VoltageTables {
     devices: [Option<VoltageDevice>; MAX_DEVICES],
     device_count: u8,
@@ -336,7 +377,7 @@ pub struct VoltageTables {
 impl VoltageTables {
     /// Parses the tables into `out` (the kernel object must not call `memcpy`,
     /// so the large struct is written in place rather than returned by value).
-    pub fn from_rom_into(rom: &Gp100Rom<'_>, out: &mut core::mem::MaybeUninit<Self>) -> Result<()> {
+    pub fn from_rom_into(rom: &Gp100Rom<'_>, out: &mut Self) -> Result<()> {
         let devices = Self::devices(rom)?;
         let device_count = devices.iter().flatten().count() as u8;
 
@@ -400,7 +441,7 @@ impl VoltageTables {
         {
             return Err(Error::Record(Table::VoltPolicy, 0));
         }
-        out.write(Self {
+        *out = Self {
             devices,
             device_count,
             rails,
@@ -414,15 +455,14 @@ impl VoltageTables {
                 settle_time_intermediate_us: u16_at(record, 5),
             },
             perf_core_policy: header[4],
-        });
+        };
         Ok(())
     }
 
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
-        let mut out = core::mem::MaybeUninit::<Self>::uninit();
+        let mut out = Self::default();
         Self::from_rom_into(rom, &mut out)?;
-        // SAFETY: `from_rom_into` wrote a complete value on `Ok`.
-        Ok(unsafe { out.assume_init() })
+        Ok(out)
     }
 
     fn devices(rom: &Gp100Rom<'_>) -> Result<[Option<VoltageDevice>; MAX_DEVICES]> {
