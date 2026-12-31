@@ -933,7 +933,7 @@ fn volt_params(
 ) -> Option<secure_boot::firmware::VoltLoadParams> {
     let rom = nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(rom_bytes).ok()?;
     let tables = nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom(&rom).ok()?;
-    let device = *tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
+    let device = tables.device_for_domain(nv_rs_core::gpu::gp100_voltage::DOMAIN_LOGIC)?;
     if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
         return None;
     }
@@ -943,9 +943,8 @@ fn volt_params(
     let boot_uv = device
         .pwm_uv(duty, period)
         .filter(|uv| (500_000..=1_200_000).contains(uv))? as u32;
-    let rail = tables.rails()[0];
     let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
-    let vfe = rail.vfe_equations;
+    let vfe = &tables.rails()[0].vfe_equations;
     Some(secure_boot::firmware::VoltLoadParams {
         raw_period: period,
         boot_uv,
