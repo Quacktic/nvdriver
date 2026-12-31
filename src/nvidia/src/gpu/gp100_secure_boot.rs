@@ -137,6 +137,10 @@ pub mod note {
     pub const PMU_INTERRUPTS: u32 = 0x4c47_0387;
     /// After each request: 0 no reply, 1 a short one, which has no status, 2 a whole one.
     pub const REPLY_COPY: u32 = 0x4c47_0388;
+    /// The LOGIC rail voltage (uV) read by the `p100_volt_probe` diagnostic.
+    pub const VOLT_GET_UV: u32 = 0x4c47_0389;
+    /// The status of the `p100_volt_probe` diagnostic's `VOLT_RAIL_GET_VOLTAGE` exchange.
+    pub const VOLT_GET_STATUS: u32 = 0x4c47_038a;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of

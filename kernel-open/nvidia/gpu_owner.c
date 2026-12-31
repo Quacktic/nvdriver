@@ -405,6 +405,10 @@ void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us);
 }
+static unsigned int p100_volt_probe = 0;
+module_param(p100_volt_probe, uint, 0644);
+MODULE_PARM_DESC(p100_volt_probe, "Diagnostic only: after a signed-GR start, read the GP100 LOGIC rail voltage through the PMU firmware and log it (default 0=off)");
+u32 nv_rs_p100_volt_probe(void) { return READ_ONCE(p100_volt_probe); }
 static unsigned int p100_hbm_ndiv = 0;
 module_param(p100_hbm_ndiv, uint, 0644);
 MODULE_PARM_DESC(p100_hbm_ndiv, "Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 PLL NDIV target (default 0=stock 715.5MHz; range 45..66 at 13.5MHz/step; restored on teardown, #1 #170)");

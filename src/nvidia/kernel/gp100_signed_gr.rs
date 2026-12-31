@@ -47,6 +47,7 @@ use nv_rs_core::le::idx;
 
 unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
+    fn nv_rs_p100_volt_probe() -> u32;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -68,6 +69,7 @@ unsafe extern "C" {
 
 /// What failed before the signed start wrote a register, a [`Prepare`] value, then the errno.
 const NOTE_PREPARE_STEP: u32 = 0x4c47_0301;
+const NOTE_VOLT_PROBE_FAILED: u32 = 0x4c47_038b;
 const NOTE_PREPARE_ERROR: u32 = 0x4c47_0302;
 
 /// The numbers are those of the first code that started a Tesla P100 this way, so that logs stay
@@ -902,6 +904,20 @@ pub(super) fn start(
     if started.is_ok() {
         if let Err(error) = step_gate(pci) {
             started = Err(error);
+        }
+    }
+    if started.is_ok() && unsafe { nv_rs_p100_volt_probe() } != 0 {
+        // Diagnostic only: read the LOGIC rail voltage through the running PMU
+        // firmware. A failure is noted and the engine still starts.
+        if let Some(mut probe) = on_heap::<Transport>() {
+            probe.get().set_pascal_command_heads();
+            if let Err(error) = secure_boot::firmware::volt_get(
+                guard,
+                layout.surface(),
+                probe.get(),
+            ) {
+                unsafe { nv_rs_bringup_note(pci, NOTE_VOLT_PROBE_FAILED, error.errno() as u32) };
+            }
         }
     }
     let unload = images.unload;

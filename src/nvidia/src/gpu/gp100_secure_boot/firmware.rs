@@ -37,6 +37,7 @@ use crate::{
             DMEMD, DMEM_BOUNDARY, HWCFG, INSTANCE, IRQSCLR, MAILBOX0, TRANSFER_INDEX,
         },
         pmu_surface_size::GV100_SUPER_SURFACE_BYTES,
+        pmu_volt,
         registers::RegisterIo,
     },
     le::{get, idx},
@@ -311,6 +312,36 @@ pub fn request_graphics<H: Host>(
         host.note(note::GRAPHICS_SCTL, value);
     }
     Ok(())
+}
+
+/// Reads the LOGIC rail voltage through the PMU firmware (`RM_PMU_UNIT_VOLT` `0x0e`,
+/// `VOLT_RAIL_GET_VOLTAGE` `0x04`), read-only: no clock, voltage or fan register is written.
+/// The queues' timeout checks still compare the regulator settings against a fresh capture, so a
+/// firmware that moved them stops the PMU as usual. Diagnostic only (module parameter
+/// `p100_volt_probe`); the caller keeps the transport, which is still in use for the engine.
+#[inline(never)]
+pub fn volt_get<H: Host>(
+    host: &mut H,
+    surface: u64,
+    transport: &mut Transport,
+) -> Result<u32, Error> {
+    let before = voltage::before(host)?;
+    let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+    let mut queues = Queues::new(host, surface, &before);
+    let outcome = transport.execute_outcome(&mut queues, &mut rpc);
+    let answered = queues.finish(note::VOLT_GET_STATUS, outcome.status);
+    if answered.is_err() {
+        return Err(Error::PmuFirmware);
+    }
+    if transport.irregular_messages != 0 || transport.rejected_messages != 0 {
+        return Err(Error::PmuFirmware);
+    }
+    let uv = pmu_volt::parse_volt_rail_get_voltage_reply(&rpc);
+    if !pmu_volt::is_valid_pmu_live_volt_uv(uv) {
+        return Err(Error::PmuFirmware);
+    }
+    host.note(note::VOLT_GET_UV, uv);
+    Ok(uv)
 }
 
 /// What the queue has seen: messages with a number or checksum out of order, refused ones, and the
