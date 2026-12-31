@@ -954,7 +954,7 @@ fn volt_params(
         return None;
     };
     if device.kind != nv_rs_core::gpu::gp100_voltage::DEVICE_PSV {
-        stage(guard, 4);
+        stage(guard, 0x400 | u32::from(device.kind));
         return None;
     }
     let Some((period_reg, duty_reg)) = device.pwm_registers() else {
