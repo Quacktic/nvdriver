@@ -151,12 +151,16 @@ impl OpenLoop {
         for (index, word) in boot.iter_mut().enumerate() {
             let request = CLOCKS[index].request;
             *word = io.read32(request)?;
-            // A clock that something else moves, or that an earlier driver left elevated.
-            // Only the NDIV field is compared, within one step: the signed GR start
-            // programs the loops with its own non-NDIV bits (0xf00204 vs the VBIOS
-            // 0x0020020c) and rounds one share up (13 vs 12). `word` preserves every
-            // bit but NDIV on write, and an elevated clock sits far above the window.
-            if ndiv(*word).abs_diff(ndiv(VBIOS[index])) > 1 {
+            // The signed GR start programs the loops with its own non-NDIV bits
+            // (0xf00204 vs the VBIOS 0x0020020c) and keeps the NDIV a previous
+            // settle left, so accept any NDIV from the VBIOS's up to the raised
+            // cap as long as the rest of the word is one we know. A clock that
+            // something else moves, or a word with foreign bits, is refused:
+            // `word` preserves every bit but NDIV on write, and the word found
+            // here is the one `stop()` restores.
+            let shape_ok = *word & !NDIV == VBIOS[index] & !NDIV
+                || (index == 0 && *word & !NDIV == 0xf002_0400 & !NDIV);
+            if !shape_ok || !(ndiv(VBIOS[index])..=MAX_NDIV_RAISED).contains(&ndiv(*word)) {
                 return Err(Error::Request(request, *word));
             }
         }
