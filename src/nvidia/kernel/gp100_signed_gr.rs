@@ -167,6 +167,9 @@ impl Host for LockedGpuRegisters {
     fn voltage_changed(&mut self) {
         publish_voltage_change(self.pci_token());
     }
+    fn vid_lines_host_driven(&self) -> bool {
+        unsafe { nv_rs_p100_vid_code() } != 0
+    }
 }
 
 /// Why this card may not take another firmware step: removed card, its own stop request, or a

@@ -147,6 +147,8 @@ pub struct Card {
     pub load_hangs: bool,
     /// PMU registers the load leaves at 0.
     pub forgotten: &'static [u32],
+    /// The host drives the VID GPIO lines itself (`p100_vid_code`).
+    pub vid_lines_host_driven: bool,
     /// The PMU was started and not reset since.
     pub pmu_live: bool,
     /// What must not happen, whatever fails.
@@ -232,6 +234,7 @@ impl Card {
             stuck: None,
             wrong: Wrong::Nothing,
             stop_at: None,
+            vid_lines_host_driven: false,
             voltage_changes: 0,
             voltage_changed_while_pmu_live: false,
             answers_after: 0,
@@ -646,6 +649,9 @@ impl Host for Card {
     fn voltage_changed(&mut self) {
         self.voltage_changes += 1;
         self.voltage_changed_while_pmu_live |= self.pmu_live;
+    }
+    fn vid_lines_host_driven(&self) -> bool {
+        self.vid_lines_host_driven
     }
 }
 

@@ -81,11 +81,19 @@ pub fn before<H: Host>(host: &mut H) -> Result<Voltage, Error> {
 pub fn compare<H: Host>(host: &mut H, before: &Voltage) -> Result<(), (Error, Result<(), Error>)> {
     let now = words(host);
     let pairs = || now.iter().zip(before);
+    // The seven VID GPIO lines are the last `REGISTERS` entries; when the host
+    // drives them itself, the firmware's reset of them on start is expected.
+    let exempt_lines = host.vid_lines_host_driven();
+    let differs = |index: usize, now: &u32, before: &u32| {
+        *now != *before && *now != UNREADABLE && !(exempt_lines && index >= 4)
+    };
     // `now == *before` may become a call of `memcmp`, which the kernel object cannot make.
-    if pairs().fold(0, |bits, (now, before)| bits | (now ^ before)) == 0 {
+    // Exempt line changes alone do not pass when a guarded register is unreadable.
+    let unreadable = pairs().any(|(now, before)| *now == UNREADABLE && now != before);
+    let changed = pairs().enumerate().any(|(index, (now, before))| differs(index, now, before));
+    if !changed && !unreadable {
         return Ok(());
     }
-    let changed = pairs().any(|(now, before)| now != before && *now != UNREADABLE);
     if changed {
         host.voltage_changed();
     }

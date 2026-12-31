@@ -556,6 +556,23 @@ fn a_voltage_change_stops_the_pmu() {
     }
 }
 
+/// A VID GPIO line moving is expected when the host drives the lines itself
+/// (`p100_vid_code`): the firmware resets them on every start. A PWM channel
+/// moving still stops the card.
+#[test]
+fn vid_line_changes_pass_only_when_host_drives_them() {
+    let mut card = Card::new();
+    let before = voltage::before(&mut card).unwrap();
+    let line = voltage::REGISTERS[4].0;
+    card.set(line, card.get(line) ^ 0x1000);
+    assert!(voltage::compare(&mut card, &before).is_err());
+    card.vid_lines_host_driven = true;
+    assert_eq!(voltage::compare(&mut card, &before), Ok(()));
+    let duty = voltage::REGISTERS[1].0;
+    card.set(duty, card.get(duty) ^ 1);
+    assert!(voltage::compare(&mut card, &before).is_err());
+}
+
 /// FECS names a context size that cannot be, and only the teardown compares the voltage again.
 #[test]
 fn a_voltage_change_behind_another_error_is_known() {

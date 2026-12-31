@@ -185,6 +185,13 @@ pub trait Host: RegisterIo {
     /// reset or any rollback begins. A host that stops every card on such a change
     /// publishes that stop here.
     fn voltage_changed(&mut self) {}
+    /// Whether the host itself drives the VID GPIO lines (module parameter
+    /// `p100_vid_code`). The PMU firmware resets those lines on every start, so
+    /// a change there is expected and must not stop the card; the PWM channels
+    /// stay guarded either way.
+    fn vid_lines_host_driven(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
