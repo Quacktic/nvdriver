@@ -159,7 +159,7 @@ impl OpenLoop {
             // `word` preserves every bit but NDIV on write, and the word found
             // here is the one `stop()` restores.
             let shape_ok = *word & !NDIV == VBIOS[index] & !NDIV
-                || (index == 0 && *word & !NDIV == 0xf002_0400 & !NDIV);
+                || (index == 0 && *word & !NDIV == 0x00f0_0500);
             if !shape_ok || !(ndiv(VBIOS[index])..=MAX_NDIV_RAISED).contains(&ndiv(*word)) {
                 return Err(Error::Request(request, *word));
             }
@@ -607,7 +607,7 @@ mod tests {
         for (request, word) in [
             (CLOCKS[0].request, 0x0020_050c), // left at NDIV 80
             (CLOCKS[0].request, 0x0020_024c), // left after one step
-            (CLOCKS[0].request, 0xf002_0400), // the firmware's own shape
+            (CLOCKS[0].request, 0x00f0_0554), // the firmware's own shape, NDIV 85
             (CLOCKS[3].request, 0x0020_052c), // SYS left at 90% of NDIV 92
         ] {
             let mut card = Card::new();
