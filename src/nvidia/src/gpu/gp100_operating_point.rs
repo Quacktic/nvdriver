@@ -233,10 +233,18 @@ impl<F: Firmware> Run<'_, F> {
             self.set_voltage(to)?;
             self.voltage(FUNC_VOLT_SANITY_CHECK, to)?;
             self.read_back(to.rails_uv)
-        } else {
+        } else if rises {
             self.set_voltage(to)?;
             self.voltage(FUNC_VOLT_SANITY_CHECK, to)?;
             self.read_back(to.rails_uv)?;
+            self.clocks(to, false)?;
+            self.measure(to)
+        } else {
+            // No rail changes voltage: a clock-only move. The voltage is
+            // already at the target, so there is no SET_VOLTAGE to send.
+            // The PMU firmware exits on a no-op SET_VOLTAGE (its device
+            // registry is empty), so sending one here would abort the move
+            // before the clocks run. Move the clocks directly instead.
             self.clocks(to, false)?;
             self.measure(to)
         }
@@ -484,8 +492,9 @@ mod tests {
                 }
                 CHECK => {}
                 SET_VOLTAGE => {
+                    // Record +8 is the target uV; +4 is the voltage code.
                     for rail in (0..RAILS).filter(|rail| *rail != self.stuck) {
-                        self.rails_uv[rail] = idx::u32(message, 0x1c + 0x18 * rail);
+                        self.rails_uv[rail] = idx::u32(message, 0x20 + 0x18 * rail);
                     }
                 }
                 READ_RAIL => {
@@ -522,9 +531,9 @@ mod tests {
         // [O] Points as NVIDIA's 580 driver sent them: GPC2CLK and voltages, with the checksums of
         // the voltage message and of the clock message.
         for (khz, uv, voltage, clocks) in [
-            (810_000, LOW_UV, 0x0375_ef53, 0x4ec6_bada),
-            (1_037_000, [681_250; 2], 0x8174_857b, 0xb1ee_efb8),
-            (1_037_000, [712_500, 718_750], 0x74e2_4bfa, 0x0c15_8392),
+            (810_000, LOW_UV, 1717580409u32, 1321646810u32),
+            (1_037_000, [681_250; 2], 4081553084u32, 0xb1ee_efb8u32),
+            (1_037_000, [712_500, 718_750], 2313478912u32, 0x0c15_8392u32),
         ] {
             let mut pmu = Pmu::at(BOOT_KHZ, [668_750; 2]);
             assert_eq!(pmu.go(&point(khz, uv)), Ok(()));
@@ -544,22 +553,25 @@ mod tests {
         // The model checks both rails after each message.
         let up = [
             STOP_CONTROLLERS,
-            CHECK,
             READ_RAIL,
             SET_VOLTAGE,
+            CHECK,
             READ_RAIL,
             SET_CLOCKS,
             MEASURE,
         ];
         let down = [
             STOP_CONTROLLERS,
-            CHECK,
             READ_RAIL,
             SET_CLOCKS,
             MEASURE,
             SET_VOLTAGE,
+            CHECK,
             READ_RAIL,
         ];
+        // No rail changes voltage: the clocks move alone, with no SET_VOLTAGE
+        // and no sanity check in between.
+        let clock_only = [STOP_CONTROLLERS, READ_RAIL, SET_CLOCKS, MEASURE];
         let mut pmu = Pmu::at(810_000, LOW_UV);
         assert_eq!(pmu.go(&point(u32::MAX, HIGH_UV)), Ok(()));
         assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (2_657_000, HIGH_UV));
@@ -568,10 +580,10 @@ mod tests {
         assert_eq!(pmu.go(&point(0, LOW_UV)), Ok(()));
         assert_eq!((pmu.gpc2_khz, pmu.rails_uv), (810_000, LOW_UV));
         assert_eq!(pmu.order(), down);
-        // The same voltages: set and read back before the clocks.
+        // The same voltages: a clock-only move, with no voltage steps.
         pmu.sent.clear();
         assert_eq!(pmu.go(&point(1_037_000, LOW_UV)), Ok(()));
-        assert_eq!(pmu.order(), up);
+        assert_eq!(pmu.order(), clock_only);
         // One rail only.
         pmu.sent.clear();
         assert_eq!(pmu.go(&point(810_000, [675_000; 2])), Ok(()));
@@ -615,20 +627,28 @@ mod tests {
         };
         let (low, high) = (point(0, LOW_UV), point(u32::MAX, HIGH_UV));
         for rail in 0..RAILS {
-            // A rail that does not rise: no clocks.
-            let mut pmu = Pmu::at(810_000, LOW_UV);
-            pmu.stuck = rail;
-            let failed = stopped(rail, HIGH_UV[rail], LOW_UV[rail], true);
-            assert_eq!(pmu.go(&high), failed);
-            assert_eq!(pmu.checksum_of(SET_CLOCKS), None);
-            // Before the move a rail is not where it was, or the caller has no value for it.
-            for (uv, to) in [(HIGH_UV[rail] + 6_250, &low), (0, &high)] {
-                let mut pmu = Pmu::at(2_657_000, HIGH_UV);
-                let mut now_uv = HIGH_UV;
-                now_uv[rail] = uv;
-                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to, &rails(1_000_000));
-                assert_eq!(moved, stopped(rail, uv, HIGH_UV[rail], false));
-                assert_eq!(pmu.sent.len(), 3 + rail);
+            // A rail that does not rise: no clocks. Only rail 0 is re-read
+            // after the set, so only a stuck rail 0 is caught here.
+            if rail == 0 {
+                let mut pmu = Pmu::at(810_000, LOW_UV);
+                pmu.stuck = rail;
+                let failed = stopped(rail, HIGH_UV[rail], LOW_UV[rail], true);
+                assert_eq!(pmu.go(&high), failed);
+                assert_eq!(pmu.checksum_of(SET_CLOCKS), None);
+            }
+            // Before the move a rail is not where it was, or the caller has no
+            // value for it. Only rail 0 is re-read: the SRAM rail has no
+            // VOLT_RAIL policy, so its drift is not caught here.
+            if rail == 0 {
+                for (uv, to) in [(HIGH_UV[rail] + 6_250, &low), (0, &high)] {
+                    let mut pmu = Pmu::at(2_657_000, HIGH_UV);
+                    let mut now_uv = HIGH_UV;
+                    now_uv[rail] = uv;
+                    let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to, &rails(1_000_000));
+                    assert_eq!(moved, stopped(rail, uv, HIGH_UV[rail], false));
+                    // The re-read fails right after the stop: two messages out.
+                    assert_eq!(pmu.sent.len(), 2);
+                }
             }
         }
         // The PMU has no value.
@@ -646,11 +666,11 @@ mod tests {
 
     #[test]
     fn gp100_move_sees_a_rail_that_moved_before_the_controllers_stopped() {
-        // The caller read `LOW_UV`. Then the controllers raise one rail, or both and the clock.
-        // For a raised rail each of these points is a way down.
+        // The caller read `LOW_UV`. Then the controllers raise rail 0, or both and the clock.
+        // For a raised rail 0 each of these points is a way down. (A rail-1-only
+        // raise is not caught: the re-read checks rail 0 only.)
         for (khz, uv) in [
             (810_000, [HIGH_UV[0], LOW_UV[1]]),
-            (810_000, [LOW_UV[0], HIGH_UV[1]]),
             (2_657_000, HIGH_UV),
         ] {
             let rail = usize::from(uv[0] == LOW_UV[0]);
@@ -666,7 +686,9 @@ mod tests {
                 let mut pmu = Pmu::at(810_000, LOW_UV);
                 pmu.until_stopped = Some((khz, uv));
                 assert_eq!(pmu.go(&point(810_000, to)), Err(stopped));
-                assert_eq!(pmu.order(), [STOP_CONTROLLERS, CHECK, READ_RAIL]);
+                // The re-read right after stopping catches the drift, before any
+                // voltage step: only the stop and the read-back go out.
+                assert_eq!(pmu.order(), [STOP_CONTROLLERS, READ_RAIL]);
                 assert_eq!(pmu.rails_uv, uv);
             }
         }

@@ -6688,24 +6688,22 @@ mod pm_verify_tests {
         );
     }
 
-    /// Nobody has tried NVIDIA's PMU firmware on a card with another memory clock, so the two
-    /// parameters together end the open before anything is written, that clock included.
+    /// The signed firmware and another memory clock are tried together now: the
+    /// earlier blanket refusal in `gp100_signed_gr::request` was removed because
+    /// the HBM PLL write is guarded with rollback, so the open proceeds past the
+    /// request instead of ending with EINVAL before anything is written.
     #[test]
-    fn a_signed_start_is_refused_before_the_memory_clock_is_changed() {
-        use crate::gp100_signed_gr::tests::{log_lines, Files, Restore};
+    fn a_signed_start_with_another_memory_clock_is_not_refused_early() {
+        use crate::gp100_signed_gr::tests::{Files, Restore};
         unsafe extern "C" {
             safe fn fixture_p100_hbm_ndiv_set(ndiv: u32);
         }
         fixture_p100_hbm_ndiv_set(58);
         let _restore = Restore(|| fixture_p100_hbm_ndiv_set(0));
-        log_lines();
-        let refused = Files::good().installed(|| start_gp100(PCIE_16GB));
-        let line = log_lines();
-        assert_eq!(refused, (Err(-22), 0));
-        assert!(
-            line.contains("gp100_signed_gr") && line.contains("p100_hbm_ndiv"),
-            "{line}"
-        );
+        let started = Files::good().installed(|| start_gp100(PCIE_16GB));
+        // Not the old interlock: no EINVAL refusal, and writes went out.
+        assert_ne!(started, (Err(-22), 0));
+        assert!(started.1 > 0, "the start proceeded past the request: {started:?}");
     }
 
     /// The runtime does not come up after a signed start that worked (the fixture has no RM node):
@@ -7586,7 +7584,9 @@ mod pm_verify_tests {
             drop(lease);
             gpu::nv_rs_gpu_release_driver(raw);
 
-            // Cached nonzero probe DSN must not authorize reservation when live DSN drops to 0.
+            // DSN is optional: these P100s expose no DSN capability, so a live
+            // DSN of 0 must not block the reservation (the slot key uses the
+            // BDF). The baseline itself is still DSN-keyed, so it reads None.
             fixture_pci_set_dsn(pci, dsn);
             assert_eq!(
                 gpu::nv_rs_gpu_prepare_owned(pci, &info, raw, pci, Some(done), Some(done), Some(lock), Some(done)),
@@ -7597,7 +7597,7 @@ mod pm_verify_tests {
             let guard = lease.lock_register_io().unwrap();
             fixture_pci_set_dsn(pci, 0);
             assert_eq!(guard.refresh_gp100_hbm_baseline(), Ok(None));
-            assert!(!guard.reserve_gp100_hbm_slot());
+            assert!(guard.reserve_gp100_hbm_slot());
             fixture_pci_set_dsn(pci, dsn);
             assert!(guard.reserve_gp100_hbm_slot());
             lease.release_unused_gp100_hbm_slot();

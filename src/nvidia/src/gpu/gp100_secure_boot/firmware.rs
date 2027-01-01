@@ -538,7 +538,7 @@ fn exec_boardobj<H: Host>(
     transport: &mut Transport,
     unit: u8,
     class: u8,
-    scratch: usize,
+    _scratch: usize,
     step: u32,
 ) -> Result<(), Error> {
     let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit, class, false);

@@ -99,7 +99,7 @@ impl ClockDomains {
             body.get(usize::from(index) * DOMAIN_BYTES)
                 .map(|b| b & 0x1f)
         };
-        let mut domains = &mut out.domains;
+        let domains = &mut out.domains;
         for (index, (record, out)) in body
             .as_chunks::<DOMAIN_BYTES>()
             .0
@@ -256,7 +256,7 @@ impl ClockPrograms {
         }
         let body =
             super::gp100_vbios_tables::records(table, data, 8, PROGRAM_BYTES, usize::from(count))?;
-        let mut programs = &mut out.programs;
+        let programs = &mut out.programs;
         for (index, (record, out)) in body
             .as_chunks::<PROGRAM_BYTES>()
             .0
@@ -429,7 +429,7 @@ impl FllTable {
         let table = Table::Fll;
         let data = rom.clock_table(table, 0x10)?;
         let (header, body, stride) = table_v10(table, data, 6, &[15], MAX_FLLS as u8)?;
-        let mut flls = &mut out.flls;
+        let flls = &mut out.flls;
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let index = index as u8;
@@ -553,7 +553,7 @@ impl VinTable {
         if header[4] >> 4 != 0 {
             return Err(Error::Header(table));
         }
-        let mut vins = &mut out.vins;
+        let vins = &mut out.vins;
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let bad = Error::Record(table, index as u8);
@@ -647,7 +647,7 @@ impl FreqControllers {
         let table = Table::FreqControllers;
         let data = rom.clock_table(table, 0x18)?;
         let (header, body, stride) = table_v10(table, data, 6, &[34, 42], MAX_CONTROLLERS as u8)?;
-        let mut controllers = &mut out.controllers;
+        let controllers = &mut out.controllers;
         let mut ids = 0u32;
         for (index, record) in body.chunks_exact(stride).enumerate() {
             let bad = Error::Record(table, index as u8);

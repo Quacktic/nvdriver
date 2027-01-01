@@ -88,7 +88,7 @@ impl Pstates {
             return Err(Error::Header(table));
         }
         let body = records(table, data, 10, PSTATE_BYTES, usize::from(count))?;
-        let mut pstates = &mut out.pstates;
+        let pstates = &mut out.pstates;
         let mut levels = 0u16;
         for (index, record) in body.as_chunks::<PSTATE_BYTES>().0.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
