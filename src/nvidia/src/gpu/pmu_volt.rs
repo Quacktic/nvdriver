@@ -1458,6 +1458,20 @@ pub fn write_volt_rail_logic_entry(
     boot_uv: u32,
     equations: &VoltRailEquations,
 ) {
+    write_volt_rail_entry(buf, boot_uv, equations, 0x0000_0001, 0x01, 0)
+}
+
+/// Serializes a `VOLT_RAIL` entry for any rail: `dev_mask` is the
+/// `voltDevMask` bit for the rail's device, `volt_domain` the PMU voltage
+/// domain (0x01 = LOGIC, 0x02 = SRAM), `volt_dev_idx` the device index.
+pub fn write_volt_rail_entry(
+    buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES],
+    boot_uv: u32,
+    equations: &VoltRailEquations,
+    dev_mask: u32,
+    volt_domain: u8,
+    volt_dev_idx: u8,
+) {
     le::idx::zero(buf);
     buf[0x00] = 0x02; // super.type = VOLT_RAIL (0x02 accepted by PMU 0x25c82)
                       // Five u16 VFE equation indices (+0x06..+0x0f), 0xffff = none.
@@ -1475,10 +1489,10 @@ pub fn write_volt_rail_logic_entry(
     // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
     // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
     // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
-    le::set::u32(buf, 0x18, 0x0000_0001); // voltDevMask = bit 0
+    le::set::u32(buf, 0x18, dev_mask); // voltDevMask = bit for this rail's device
     le::set::u32(buf, 0x38, boot_uv); // bootVoltageuV
-    buf[0x3c] = 0x01; // voltDomain = LOGIC
-    buf[0x3d] = 0x00; // voltDevIdx = 0
+    buf[0x3c] = volt_domain; // voltDomain
+    buf[0x3d] = volt_dev_idx; // voltDevIdx
     buf[0x3e] = 0x00;
     // VOLT_RAIL_3X (_nv060752rm): +0x44/+0x48 masks = 0, +0x4c adcDevIdx = INVALID.
     le::set::u16(buf, 0x4c, 0xffff);

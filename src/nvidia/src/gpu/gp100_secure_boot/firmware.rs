@@ -341,11 +341,22 @@ pub fn volt_get<H: Host>(
     surface: u64,
     transport: &mut Transport,
 ) -> Result<u32, Error> {
+    volt_get_rail(host, surface, transport, 0)
+}
+
+/// Reads one rail's voltage through the PMU firmware.
+#[inline(never)]
+pub fn volt_get_rail<H: Host>(
+    host: &mut H,
+    surface: u64,
+    transport: &mut Transport,
+    rail: u8,
+) -> Result<u32, Error> {
     if !transport.is_ready() {
         reinit_transport(host, surface, transport)?;
     }
     let before = voltage::before(host)?;
-    let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(0);
+    let mut rpc = pmu_volt::build_volt_rail_get_voltage_rpc(rail);
     let mut queues = Queues::new(host, surface, &before);
     let outcome = transport.execute_outcome(&mut queues, &mut rpc);
     let answered = queues.finish(note::VOLT_GET_STATUS, outcome.status);
@@ -361,6 +372,98 @@ pub fn volt_get<H: Host>(
     }
     host.note(note::VOLT_GET_UV, uv);
     Ok(uv)
+}
+
+/// Moves the card to `target_khz` GPC2CLK through the PMU's operating-point
+/// messages, keeping both rails at their current voltages. The VOLT unit must
+/// already be loaded (`volt_load`); the firmware's own controllers are stopped
+/// by the move itself.
+#[inline(never)]
+pub fn clock_move<H: Host>(
+    host: &mut H,
+    surface: u64,
+    transport: &mut Transport,
+    tables: &crate::gpu::gp100_clock_tables::ClockTables,
+    pstates: &crate::gpu::gp100_perf_tables::Pstates,
+    vtables: &crate::gpu::gp100_voltage::VoltageTables,
+    target_khz: u32,
+    sram_boot_uv: u32,
+    message: &mut [u8],
+) -> Result<(), Error> {
+    if !transport.is_ready() {
+        reinit_transport(host, surface, transport)?;
+    }
+    let plan = crate::gpu::gp100_clock_plan::ClockPlan::from_tables(tables, pstates)
+        .map_err(|_| Error::Firmware)?;
+    host.note(note::CLOCK_MOVE, (1 << 16) | target_khz);
+    let rails = crate::gpu::gp100_operating_point::Rails::new(
+        vtables,
+        [1_200_000; crate::gpu::gp100_operating_point::RAILS],
+    )
+    .ok_or(Error::Firmware)?;
+    // Only the LOGIC rail is readable through VOLT_RAIL_GET_VOLTAGE; the
+    // SRAM rail's current voltage is the boot voltage from the VBIOS parse.
+    let mut now_uv = [0u32; crate::gpu::gp100_operating_point::RAILS];
+    now_uv[0] = volt_get_rail(host, surface, transport, 0)?;
+    host.note(note::CLOCK_MOVE, (0x20 << 16) | now_uv[0]);
+    now_uv[1] = sram_boot_uv;
+    let target_uv = now_uv;
+    host.note(note::VOLT_GET_UV, now_uv[0]);
+    host.note(note::CLOCK_MOVE, (2 << 16) | now_uv[1]);
+    let point = crate::gpu::gp100_operating_point::Point::new(&plan, target_khz, &rails, target_uv)
+        .map_err(|_| Error::PmuFirmware)?;
+    host.note(note::CLOCK_MOVE, (3 << 16) | 1);
+    let mut pmu = ClockPmu {
+        host,
+        surface,
+        transport,
+    };
+
+    match crate::gpu::gp100_operating_point::move_to(&mut pmu, message, now_uv, &point, &rails) {
+        Ok(()) => {
+            host.note(note::CLOCK_MOVE, 4 << 16);
+            Ok(())
+        }
+        Err(stopped) => {
+            host.note(
+                note::CLOCK_MOVE,
+                (5 << 16) | u32::from(stopped.changed),
+            );
+            Err(Error::PmuFirmware)
+        }
+    }
+}
+
+struct ClockPmu<'a, H: Host> {
+    host: &'a mut H,
+    surface: u64,
+    transport: &'a mut Transport,
+}
+
+impl<H: Host> crate::gpu::gp100_operating_point::Firmware for ClockPmu<'_, H> {
+    fn call(&mut self, message: &mut [u8]) -> bool {
+        let before = match voltage::before(self.host) {
+            Ok(before) => before,
+            Err(_) => return false,
+        };
+        let mut queues = Queues::new(self.host, self.surface, &before);
+        let outcome = self.transport.execute_outcome(&mut queues, message);
+        let finished = queues.finish(note::VOLT_GET_STATUS, outcome.status);
+        let ok = finished.is_ok()
+            && self.transport.irregular_messages == 0
+            && self.transport.rejected_messages == 0;
+        if !ok {
+            self.host.note(
+                note::CLOCK_MOVE,
+                (0x40 << 16) | (message[1] as u32) << 8 | message[2] as u32,
+            );
+        }
+        ok
+    }
+
+    fn wait(&mut self) {
+        self.host.delay_us(100_000);
+    }
 }
 
 /// The VBIOS-derived inputs of [`volt_load`]: the LOGIC rail's PWM period and boot
@@ -381,6 +484,9 @@ pub struct VoltLoadParams {
     pub super_08: u32,
     /// The SRAM rail's PWM device, staged as a second VOLT_DEVICE entry.
     pub sram: Option<SramDeviceParams>,
+    /// The SRAM rail's VOLT_RAIL entry inputs (equations + boot voltage),
+    /// staged as the second VOLT_RAIL group.
+    pub sram_rail: Option<(pmu_volt::VoltRailEquations, u32)>,
 }
 
 /// The SRAM rail's PWM VOLT_DEVICE inputs (channel 1, `0x20348`).
@@ -460,6 +566,7 @@ fn stage_volt_devices<H: Host>(
     surface: u64,
     params: &VoltLoadParams,
     bounds: (u32, u32),
+    slot: usize,
 ) -> Result<(), Error> {
     let mut hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     let mut ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
@@ -482,27 +589,17 @@ fn stage_volt_devices<H: Host>(
             bounds,
         );
     }
-    let mask = if params.sram.is_some() { 0x03 } else { 0x01 };
-    pmu_volt::write_volt_device_grp_hdr(&mut hdr, mask);
-    stage_group(
-        host,
-        surface,
-        pmu_volt::SS_OFF_VOLT_DEVICE_SET,
-        pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
-        &hdr,
-        &[&ent],
-    )?;
-    if let Some(sram) = params.sram {
-        pmu_volt::write_volt_device_pwm_entry(
-            &mut ent,
-            sram.raw_period,
-            sram.base_uv,
-            sram.scale_uv,
-            (
-                sram.bounds.0.max(pmu_volt::MIN_SAFE_VOLT_UV),
-                sram.bounds.1.min(pmu_volt::MAX_SAFE_VOLT_UV),
-            ),
-        );
+    pmu_volt::write_volt_device_grp_hdr(&mut hdr, 0x01);
+    if slot == 0 {
+        stage_group(
+            host,
+            surface,
+            pmu_volt::SS_OFF_VOLT_DEVICE_SET,
+            pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
+            &hdr,
+            &[&ent],
+        )
+    } else {
         stage_group_at(
             host,
             surface,
@@ -510,10 +607,40 @@ fn stage_volt_devices<H: Host>(
             pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
             &hdr,
             &[&ent],
-            1,
-        )?;
+            slot,
+        )
     }
-    Ok(())
+}
+
+/// Stages the SRAM PWM VOLT_DEVICE entry as its own single-entry group at slot 0,
+/// before the rails (its type-3 create path needs no pre-existing slot).
+#[inline(never)]
+fn stage_sram_device<H: Host>(
+    host: &mut H,
+    surface: u64,
+    sram: &SramDeviceParams,
+) -> Result<(), Error> {
+    let mut hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
+    let mut ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
+    pmu_volt::write_volt_device_grp_hdr(&mut hdr, 0x01);
+    pmu_volt::write_volt_device_pwm_entry(
+        &mut ent,
+        sram.raw_period,
+        sram.base_uv,
+        sram.scale_uv,
+        (
+            sram.bounds.0.max(pmu_volt::MIN_SAFE_VOLT_UV),
+            sram.bounds.1.min(pmu_volt::MAX_SAFE_VOLT_UV),
+        ),
+    );
+    stage_group(
+        host,
+        surface,
+        pmu_volt::SS_OFF_VOLT_DEVICE_SET,
+        pmu_volt::SS_SIZE_VOLT_DEVICE_SET,
+        &hdr,
+        &[&ent],
+    )
 }
 
 /// Uploads the THERM and VOLT board-object groups the PMU's VOLT unit needs and
@@ -592,7 +719,20 @@ pub fn volt_load<H: Host>(
         pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
         2,
     )?;
-    stage_volt_devices(host, surface, params, bounds)?;
+    if let Some(sram) = params.sram {
+        stage_sram_device(host, surface, &sram)?;
+        exec_boardobj(
+            host,
+            surface,
+            &before,
+            transport,
+            pmu_volt::UNIT_VOLT,
+            pmu_volt::CLASS_VOLT_DEVICE,
+            pmu_volt::VOLT_DEVICE_ENTRY_BYTES,
+            3,
+        )?;
+    }
+    stage_volt_devices(host, surface, params, bounds, 1)?;
     exec_boardobj(
         host,
         surface,
@@ -615,7 +755,33 @@ pub fn volt_load<H: Host>(
         &hdr,
         &[&ent],
     )?;
-    for step in 4..6 {
+    exec_boardobj(
+        host,
+        surface,
+        &before,
+        transport,
+        pmu_volt::UNIT_VOLT,
+        pmu_volt::CLASS_VOLT_RAIL,
+        pmu_volt::VOLT_RAIL_ENTRY_BYTES,
+        4,
+    )?;
+    if let Some((sram_equations, sram_boot_uv)) = params.sram_rail {
+        pmu_volt::write_volt_rail_entry(
+            &mut ent,
+            sram_boot_uv,
+            &sram_equations,
+            0x0000_0002,
+            0x02,
+            1,
+        );
+        stage_group(
+            host,
+            surface,
+            pmu_volt::SS_OFF_VOLT_RAIL_SET,
+            pmu_volt::SS_SIZE_VOLT_RAIL_SET,
+            &hdr,
+            &[&ent],
+        )?;
         exec_boardobj(
             host,
             surface,
@@ -624,7 +790,7 @@ pub fn volt_load<H: Host>(
             pmu_volt::UNIT_VOLT,
             pmu_volt::CLASS_VOLT_RAIL,
             pmu_volt::VOLT_RAIL_ENTRY_BYTES,
-            step,
+            5,
         )?;
     }
     let mut hdr = [0u8; pmu_volt::VOLT_POLICY_HDR_BYTES];

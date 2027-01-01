@@ -49,6 +49,7 @@ unsafe extern "C" {
     fn nv_rs_gp100_signed_gr() -> bool;
     fn nv_rs_p100_volt_probe() -> u32;
     fn nv_rs_p100_vid_code() -> u32;
+    fn nv_rs_p100_clock_move() -> u32;
     fn nv_rs_gp100_check_stopped(pci: *mut c_void) -> i32;
     fn nv_rs_gp100_signed_gr_log(pci: *mut c_void, main: u32, zcull: u32, pm: u32);
     fn nv_rs_pci_signed_gr_begin(pci: *mut c_void) -> i32;
@@ -1198,6 +1199,29 @@ fn volt_params(
         })
     });
     let map_eq = |value: u8| if value == u8::MAX { 0xffff } else { u16::from(value) };
+    // The SRAM rail's boot voltage comes from its own PWM duty/period.
+    let sram_rail = sram_dev.and_then(|sram| {
+        let (period_reg, duty_reg) = sram.pwm_registers()?;
+        let Ok(period_word) = guard.read(period_reg) else { return None };
+        let Ok(duty_word) = guard.read(duty_reg) else { return None };
+        let boot_uv = sram
+            .pwm_uv(duty_word & 0x0fff, period_word & 0x0fff)
+            .filter(|uv| (500_000..=1_200_000).contains(uv))
+            .map(|uv| uv as u32)?;
+        let vfe = &tables.rails()[1].vfe_equations;
+        Some((
+            nv_rs_core::gpu::pmu_volt::VoltRailEquations {
+                reliability: map_eq(vfe[0]),
+                alt_reliability: map_eq(vfe[1]),
+                over_voltage: map_eq(vfe[2]),
+                minimum: map_eq(vfe[4]),
+                margin: map_eq(vfe[5]),
+                leakage: 0,
+                dynamic: 0xff,
+            },
+            boot_uv,
+        ))
+    });
     let vfe = &tables.rails()[0].vfe_equations;
     Some(secure_boot::firmware::VoltLoadParams {
         raw_period,
@@ -1218,6 +1242,7 @@ fn volt_params(
         },
         domain_hal: tables.domain_hal,
         gpio,
+        sram_rail,
     })
 }
 
@@ -1353,6 +1378,52 @@ fn volt_probe(
     }
     if let Err(error) = secure_boot::firmware::volt_get(guard, layout.surface(), transport) {
         fail(error);
+    }
+    let target_khz = unsafe { nv_rs_p100_clock_move() };
+    if target_khz != 0 {
+        // The clock and P-state tables are too large for the kernel stack:
+        // parse them into heap storage and hand the firmware references.
+        let clock_result: Result<(), Error> = (|| {
+            let parsed = nv_rs_core::gpu::gp100_vbios_tables::Gp100Rom::new(&rom.as_slice()[..read_bytes])
+                .map_err(|_| Error::Firmware)?;
+            // SAFETY: all-zero is a valid bit pattern for these tables (every
+            // field is zero-initialized by `from_rom_into`).
+            let mut tables = unsafe { Heap::<nv_rs_core::gpu::gp100_clock_tables::ClockTables>::zeroed() }
+                .ok_or(Error::Memory)?;
+            nv_rs_core::gpu::gp100_clock_tables::ClockTables::from_rom_into(&parsed, tables.get())
+                .map_err(|_| Error::Firmware)?;
+            // SAFETY: same all-zero validity argument.
+            let mut pstates = unsafe { Heap::<nv_rs_core::gpu::gp100_perf_tables::Pstates>::zeroed() }
+                .ok_or(Error::Memory)?;
+            nv_rs_core::gpu::gp100_perf_tables::Pstates::from_rom_into(&parsed, pstates.get())
+                .map_err(|_| Error::Firmware)?;
+            let mut vtables = nv_rs_core::gpu::gp100_voltage::VoltageTables::default();
+            nv_rs_core::gpu::gp100_voltage::VoltageTables::from_rom_into(&parsed, &mut vtables)
+                .map_err(|_| Error::Firmware)?;
+            let mut message = HeapBuf::alloc(
+                nv_rs_core::gpu::gp100_operating_point::MESSAGE_BYTES,
+            )
+            .ok_or(Error::Memory)?;
+            idx::zero(message.as_mut_slice());
+            let sram_boot_uv = params
+                .sram_rail
+                .map(|(_, boot_uv)| boot_uv)
+                .unwrap_or(800_000);
+            secure_boot::firmware::clock_move(
+                guard,
+                layout.surface(),
+                transport,
+                tables.as_ref(),
+                pstates.as_ref(),
+                &vtables,
+                target_khz,
+                sram_boot_uv,
+                message.as_mut_slice(),
+            )
+        })();
+        if let Err(error) = clock_result {
+            fail(error);
+        }
     }
 }
 

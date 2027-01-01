@@ -145,6 +145,9 @@ pub mod note {
     pub const VOLT_LOAD_STEP: u32 = 0x4c47_038c;
     /// `volt_load` completed and `VOLT_LOAD` was accepted.
     pub const VOLT_LOAD_OK: u32 = 0x4c47_038d;
+    /// A `clock_move` phase: `phase << 16 | detail` (1 = plan built, 2 = rails
+    /// read, 3 = point built, 4 = move done, 5 = move refused).
+    pub const CLOCK_MOVE: u32 = 0x4c47_0390;
 }
 
 /// The steps of [`start`] as `note::STAGE` reports them. `Check` comes first; the gaps are steps of

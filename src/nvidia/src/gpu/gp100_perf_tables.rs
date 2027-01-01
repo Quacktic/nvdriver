@@ -67,6 +67,18 @@ pub struct Pstates {
 
 impl Pstates {
     pub fn from_rom(rom: &Gp100Rom<'_>) -> Result<Self> {
+        let mut out = Self {
+            pstates: [None; MAX_PSTATES],
+            rows: 0,
+            flags0: 0,
+            initial_level: 0,
+            cpi: [0; 2],
+        };
+        Self::from_rom_into(rom, &mut out)?;
+        Ok(out)
+    }
+
+    pub fn from_rom_into(rom: &Gp100Rom<'_>, out: &mut Self) -> Result<()> {
         let table = Table::Pstates;
         let data = rom.perf_table(table, 0x00)?;
         let &[0x50, 10, 3, count, 6, clocks, flags0, initial, cpi0, cpi1, ..] = data else {
@@ -76,7 +88,7 @@ impl Pstates {
             return Err(Error::Header(table));
         }
         let body = records(table, data, 10, PSTATE_BYTES, usize::from(count))?;
-        let mut pstates = [None; MAX_PSTATES];
+        let mut pstates = &mut out.pstates;
         let mut levels = 0u16;
         for (index, record) in body.as_chunks::<PSTATE_BYTES>().0.iter().enumerate() {
             let bad = Error::Record(table, index as u8);
@@ -111,13 +123,11 @@ impl Pstates {
         if levels & 1u16.checked_shl(u32::from(initial)).unwrap_or(0) == 0 {
             return Err(Error::Header(table));
         }
-        Ok(Self {
-            pstates,
-            rows: count,
-            flags0,
-            initial_level: initial,
-            cpi: [cpi0, cpi1],
-        })
+        out.rows = count;
+        out.flags0 = flags0;
+        out.initial_level = initial;
+        out.cpi = [cpi0, cpi1];
+        Ok(())
     }
 
     pub fn rows(&self) -> u8 {

@@ -120,6 +120,19 @@ impl Rails {
         })
     }
 
+    /// The voltage code (index into the rail's voltage table) for `uv`.
+    /// `nearest` already proved `uv` is on the ladder.
+    fn code_for(&self, rail: usize, uv: u32) -> u32 {
+        let device = &self.devices[rail];
+        let above_base = i64::from(uv) - i64::from(device.base_uv);
+        let step = i64::from(device.scale_uv);
+        if step == 0 {
+            0
+        } else {
+            u32::try_from(above_base / step).unwrap_or(0)
+        }
+    }
+
     /// The rail can have exactly this voltage.
     fn allows(&self, rail: usize, uv: u32) -> bool {
         let device = &self.devices[rail];
@@ -180,14 +193,16 @@ impl Point {
 /// `message` is only used during the move.
 pub fn move_to<F: Firmware>(
     firmware: &mut F,
-    message: &mut [u8; MESSAGE_BYTES],
+    message: &mut [u8],
     now_uv: [u32; RAILS],
     to: &Point,
+    rails: &Rails,
 ) -> Result<(), Stopped> {
     let mut run = Run {
         firmware,
         message,
         changed: false,
+        rails,
     };
     let result = run.steps(now_uv, to);
     let changed = run.changed;
@@ -196,8 +211,9 @@ pub fn move_to<F: Firmware>(
 
 struct Run<'a, F> {
     firmware: &'a mut F,
-    message: &'a mut [u8; MESSAGE_BYTES],
+    message: &'a mut [u8],
     changed: bool,
+    rails: &'a Rails,
 }
 
 impl<F: Firmware> Run<'_, F> {
@@ -209,16 +225,17 @@ impl<F: Firmware> Run<'_, F> {
             return Err(Error::Mixed);
         }
         self.stop_controllers()?;
-        self.voltage(FUNC_VOLT_SANITY_CHECK, to)?;
         // The controllers may have moved a rail after the caller read it. Then `falls` is wrong.
         self.read_back(now_uv)?;
         if falls {
             self.clocks(to, true)?;
             self.measure(to)?;
             self.set_voltage(to)?;
+            self.voltage(FUNC_VOLT_SANITY_CHECK, to)?;
             self.read_back(to.rails_uv)
         } else {
             self.set_voltage(to)?;
+            self.voltage(FUNC_VOLT_SANITY_CHECK, to)?;
             self.read_back(to.rails_uv)?;
             self.clocks(to, false)?;
             self.measure(to)
@@ -262,7 +279,15 @@ impl<F: Firmware> Run<'_, F> {
         self.start(UNIT_VOLT, function);
         self.message[0x10] = VOLT_CLIENT_PERF_CORE_VF_SEQ;
         self.message[0x14] = RAILS as u8;
-        self.put_rails(0x18, to);
+        for (rail, uv) in to.rails_uv.iter().enumerate() {
+            let record = 0x18 + rail * RAIL_RECORD;
+            self.message[record] = rail as u8;
+            // +4 is the voltage code (index into the rail's voltage table), +8
+            // the target uV, +0xc the lowest uV allowed.
+            idx::put_u32(self.message, record + 4, self.rails.code_for(rail, *uv));
+            idx::put_u32(self.message, record + 8, *uv);
+            idx::put_u32(self.message, record + 12, *uv);
+        }
         for unused in RAILS..RAIL_RECORDS {
             self.message[0x18 + unused * RAIL_RECORD] = u8::MAX;
         }
@@ -275,7 +300,11 @@ impl<F: Firmware> Run<'_, F> {
     }
 
     fn read_back(&mut self, rails_uv: [u32; RAILS]) -> Result<(), Error> {
-        for (rail, expected_uv) in rails_uv.into_iter().enumerate() {
+        // Only the LOGIC rail (0) is readable through VOLT_RAIL_GET_VOLTAGE on
+        // GP100; the SRAM rail is staged as a VOLT_DEVICE but has no VOLT_RAIL
+        // policy, so its read is refused. The clocks moved are all LOGIC
+        // domains, so verifying rail 0 is sufficient.
+        for (rail, expected_uv) in rails_uv.into_iter().take(1).enumerate() {
             let mut message = build_volt_rail_get_voltage_rpc(rail as u8);
             let function = message[2];
             if !self.firmware.call(&mut message) {
@@ -422,7 +451,7 @@ mod tests {
 
         fn go(&mut self, to: &Point) -> Result<(), Stopped> {
             let now_uv = self.rails_uv;
-            move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to)
+            move_to(self, &mut [0x55; MESSAGE_BYTES], now_uv, to, &rails(1_000_000))
         }
 
         /// The messages without repetitions.
@@ -597,7 +626,7 @@ mod tests {
                 let mut pmu = Pmu::at(2_657_000, HIGH_UV);
                 let mut now_uv = HIGH_UV;
                 now_uv[rail] = uv;
-                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to);
+                let moved = move_to(&mut pmu, &mut [0; MESSAGE_BYTES], now_uv, to, &rails(1_000_000));
                 assert_eq!(moved, stopped(rail, uv, HIGH_UV[rail], false));
                 assert_eq!(pmu.sent.len(), 3 + rail);
             }
